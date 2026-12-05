@@ -160,7 +160,7 @@ for (const length of [6, 13]) {
     assert.equal(plan.base, pointName(0));
     assert.deepEqual(plan.chain, Array.from({ length }, (_, i) => pointName(i)));
     assert.deepEqual(chain.statusReads, plan.chain);
-    // 基线目录按 base.json 里固定的 sha256 读
+    // 基线目录按链上 chain.base.catalog 记的 sha256 读
     assert.deepEqual(chain.catalogReads, [file(catalogKey(length - 1)), file(catalogKey(0))]);
     assert.deepEqual(plan.tables.map(({ oid }) => oid), [10]);
     assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", baseSchema: "public", baseName: "items" });
@@ -195,7 +195,7 @@ function chainWithFull() {
         manifest.auth = {
           status: "included", dump: { ...artifact(i, "auth.dump"), bytes: 9, format: "custom" },
           rows: { users: 1, identities: 0 }, passwordHashes: { none: 0, portable: 1, encrypted: 0, unrecognized: 0 },
-          triggers: [], policies: [],
+          triggers: [], policies: [], anonymousUsers: 0, ssoUsers: 0, mfaUsers: null,
         };
       }
     },
@@ -463,6 +463,13 @@ test("each replayed entry says whether it is plain changed rows or column-hashed
   assert.deepEqual(plan.tables[0].replay.map(({ point, format }) => [point, format]), [[pointName(1), "rows"], [pointName(2), "colhash"]]);
 });
 
+test("extra fields in base.json are not read, even a malformed catalog", async () => {
+  const chain = makeChain(3);
+  const descriptor = JSON.parse(chain.texts.get(chain.descriptor));
+  chain.texts.set(chain.descriptor, JSON.stringify({ ...descriptor, base: { ...descriptor.base, catalog: null } }));
+  assert.equal((await chain.plan()).chain.length, 3);
+});
+
 test("the base catalog comes from the chain, must be the base's own, and must agree along the chain", async () => {
   // 目标点把基线目录指到别的点的目录
   const elsewhere = makeChain(3, { changeManifest: (m, i) => { if (i === 2) m.chain.base.catalog = file(catalogKey(1)); } });
@@ -475,7 +482,11 @@ test("the base catalog comes from the chain, must be the base's own, and must ag
   await refusal(consistent.plan(), "parent_mismatch", "not the base's catalog");
 });
 
-test("a v3 Storage location outside the project is refused", async () => {
+test("a v3 Storage location inside the project plans; one outside the project is refused", async () => {
+  const inside = makeChain(3, { changeManifest: (m, i) => {
+    if (i === 2) m.storage = { location: { base: `${root}/point-2` }, fileCount: 0, totalBytes: 0, files: [] };
+  } });
+  assert.equal((await inside.plan()).chain.length, 3);
   const chain = makeChain(3, { changeManifest: (m, i) => {
     if (i === 2) m.storage = { location: { base: "example/other/point-2" }, fileCount: 0, totalBytes: 0, files: [] };
   } });

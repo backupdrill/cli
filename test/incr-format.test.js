@@ -42,6 +42,7 @@ function manifest() {
       rows: { users: 1, identities: 1 }, passwordHashes: { none: 0, portable: 1, encrypted: 0, unrecognized: 0 },
       triggers: [{ table: "users", name: "on_auth_user_created", functionSchema: "public", functionName: "handle_new_user", enabled: "O" }],
       policies: [{ table: "users", name: "self", functionSchemas: ["auth"] }],
+      anonymousUsers: 0, ssoUsers: 0, mfaUsers: null,
     },
     dump: null,
     storage: { location: { base: "demo/point-1" }, fileCount: 1, totalBytes: 7, files: [{ ...file("storage/example"), bucket: "avatars", bytes: 7 }] },
@@ -333,7 +334,7 @@ test("a big-column file only appears in points that declare the column-hash form
 });
 
 test("an included Auth section is checked as strictly as in v2", () => {
-  for (const drop of ["rows", "passwordHashes", "triggers", "policies"]) {
+  for (const drop of ["rows", "passwordHashes", "triggers", "policies", "anonymousUsers", "ssoUsers", "mfaUsers"]) {
     const m = manifest();
     delete m.auth[drop];
     assertMalformed(parseIncrementalManifest, m, `auth.${drop}`);

@@ -115,7 +115,7 @@ async function readDependency<T>(key: string, read: () => Promise<T>): Promise<T
   }
 }
 
-function checkBinding(actual: ChainRef | ChainBase, expected: ChainRef, key: string): void {
+function checkBinding(actual: ChainRef | ChainBase, expected: ChainRef, key: string, fromPoint: boolean): void {
   const a = actual.source;
   const b = expected.source;
   const from = actual.namespace;
@@ -129,8 +129,9 @@ function checkBinding(actual: ChainRef | ChainBase, expected: ChainRef, key: str
     throw new ChainRefusal("parent_mismatch", key);
   }
   checkSha(actual.base.manifestSha256, expected.base.manifestSha256, key);
-  // base.json 只记基线身份和游标;链上的点还要记同一份基线目录
-  if ("catalog" in actual.base && (actual.base.catalog.key !== expected.base.catalog.key || actual.base.catalog.sha256 !== expected.base.catalog.sha256)) {
+  // base.json 只记基线身份和游标(多出来的字段不读);链上的点(已经过格式校验)还要记同一份基线目录
+  const pointBase = (actual as ChainRef).base;
+  if (fromPoint && (pointBase.catalog.key !== expected.base.catalog.key || pointBase.catalog.sha256 !== expected.base.catalog.sha256)) {
     throw new ChainRefusal("parent_mismatch", key);
   }
 }
@@ -199,13 +200,13 @@ async function readChain(
       const baseKey = `${metaRoot}/chains/${binding.chainId}/base.json`;
       const baseText = await readDependency(baseKey, () => src.readManifestText(baseKey));
       const descriptor = parseAncestor(parseChainBase, baseText, baseKey, Number.MAX_SAFE_INTEGER);
-      checkBinding(descriptor, binding, baseKey);
+      checkBinding(descriptor, binding, baseKey, false);
       checkCursor(descriptor.cursor, parent.cursor, baseKey);
       return { points, base, readKeys: [...keys, key, baseKey] };
     }
 
     const manifest = parseAncestor(parseIncrementalManifest, text, key, 3);
-    checkBinding(manifest.chain, binding, key);
+    checkBinding(manifest.chain, binding, key, true);
     checkDepth(manifest.chain.depth, child.depth - 1, key);
     checkCursor(manifest.chain.cursor, parent.cursor, key);
     keys.add(key);
@@ -219,7 +220,8 @@ async function readChain(
  * targetManifestKey 可指向已发布目录,或托管端已提交的 staging 目录。
  * readManifestText 也读取同一命名空间下的 base.json,以便核对基线游标。
  * catalogOf 负责校验工件 SHA-256 并解析目录,缺工件时报 NotFound。
- * 基线 catalog 的引用和 sha256 来自 base.json(写端提交基线时固定)。
+ * 基线 catalog 的引用和 sha256 来自链上每个点的 chain.base.catalog(经目标 manifest 的 sha256 核到,链上必须一致);
+ * base.json 只用来核对基线身份和基线的游标。
  * trusted:调用方自己的配置里这个项目在桶里的位置(前缀和项目目录)。链绑定的命名空间必须和它一致,
  * 每个要读的 key(目标、祖先、base.json、状态文件、工件)都先核对落在这个项目目录下再读。
  */
@@ -251,7 +253,7 @@ export async function planRestore(
   const { points, base, readKeys } = await readChain(src, target, targetManifestKey, metaRoot, locate);
   // v3 的 Storage 文件按 storage.location.base 定位:必须在这个项目目录下,不能借它读别的项目
   const storageBase = (target.manifest.storage as { location?: { base?: string } } | null)?.location?.base;
-  if (storageBase !== undefined && !insideProject(`${storageBase}/`)) {
+  if (storageBase !== undefined && !insideProject(storageBase)) {
     throw new ChainRefusal("parent_mismatch", `${storageBase}: storage outside the trusted project`);
   }
   const baseName = binding.base.name;

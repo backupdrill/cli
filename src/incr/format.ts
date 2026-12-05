@@ -332,6 +332,10 @@ function checkIncrementalManifest(m: Record<string, unknown>): IncrementalManife
       requireCount(rows.identities, "auth.rows.identities");
       const hashes = requireObject(auth.passwordHashes, "auth.passwordHashes");
       for (const kind of ["none", "portable", "encrypted", "unrecognized"]) requireCount(hashes[kind], `auth.passwordHashes.${kind}`);
+      // 恢复时的提醒要用这几个数(匿名用户、SSO 用户;MFA 读不到时是 null)
+      requireCount(auth.anonymousUsers, "auth.anonymousUsers");
+      requireCount(auth.ssoUsers, "auth.ssoUsers");
+      if (auth.mfaUsers !== null) requireCount(auth.mfaUsers, "auth.mfaUsers");
       requireArray(auth.triggers, "auth.triggers").forEach((entry, i) => {
         const trigger = requireObject(entry, `auth.triggers[${i}]`);
         for (const field of ["table", "name", "functionSchema", "functionName"]) requireName(trigger[field], `auth.triggers[${i}].${field}`);
