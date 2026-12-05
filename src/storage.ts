@@ -37,26 +37,60 @@ function sourceClient(cfg: SupabaseStorageConfig): S3Client {
   });
 }
 
+/**
+ * signal 触发,或者过了 ms,就取消;用完调 clear()。自己拼而不用 AbortSignal.any:
+ * engines 写的是 Node 20,20.3 之前没有它。SDK 被取消时一律抛 AbortError(describeStorageError 记成 "timed out")。
+ */
+function withTimeout(signal: AbortSignal | undefined, ms: number): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController();
+  const follow = () => controller.abort(signal?.reason);
+  if (signal?.aborted) follow();
+  else signal?.addEventListener("abort", follow, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error(`no response within ${Math.round(ms / 1000)}s`)), ms);
+  return {
+    signal: controller.signal,
+    clear: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", follow);
+    },
+  };
+}
+
+/** 发一个请求,signal 之外再加一个只管这一个请求的时限 */
+async function sendWithin<T>(ms: number, signal: AbortSignal | undefined, run: (abortSignal: AbortSignal) => Promise<T>): Promise<T> {
+  const limit = withTimeout(signal, ms);
+  try {
+    return await run(limit.signal);
+  } finally {
+    limit.clear();
+  }
+}
+
+// 列举的每个请求最多等 requestMs(syncStorage 传读取停滞的时限):没设时间预算(CLI 默认)时,
+// 卡住的列举也不能让备份一直挂着、数据库转储等不到 manifest
 async function resolveBuckets(
   client: S3Client,
-  override?: string[],
+  override: string[] | undefined,
+  requestMs: number,
   signal?: AbortSignal
 ): Promise<string[]> {
   if (override && override.length) return override;
-  const res = await client.send(new ListBucketsCommand({}), { abortSignal: signal });
+  const res = await sendWithin(requestMs, signal, (abortSignal) =>
+    client.send(new ListBucketsCommand({}), { abortSignal })
+  );
   return (res.Buckets ?? []).map((b) => b.Name!).filter(Boolean);
 }
 
 async function* listObjects(
   client: S3Client,
   bucket: string,
+  requestMs: number,
   signal?: AbortSignal
 ): AsyncGenerator<{ key: string; size: number }> {
   let token: string | undefined;
   do {
-    const res = await client.send(
-      new ListObjectsV2Command({ Bucket: bucket, ContinuationToken: token }),
-      { abortSignal: signal }
+    const res = await sendWithin(requestMs, signal, (abortSignal) =>
+      client.send(new ListObjectsV2Command({ Bucket: bucket, ContinuationToken: token }), { abortSignal })
     );
     for (const obj of res.Contents ?? []) {
       if (obj.Key) yield { key: obj.Key, size: obj.Size ?? 0 };
@@ -99,11 +133,11 @@ export async function measureStorage(
   cfg: SupabaseStorageConfig
 ): Promise<{ fileCount: number; totalBytes: number; buckets: string[] }> {
   const client = sourceClient(cfg);
-  const buckets = await resolveBuckets(client, cfg.buckets);
+  const buckets = await resolveBuckets(client, cfg.buckets, STORAGE_STALL_MS);
   let fileCount = 0;
   let totalBytes = 0;
   for (const bucket of buckets) {
-    for await (const obj of listObjects(client, bucket)) {
+    for await (const obj of listObjects(client, bucket, STORAGE_STALL_MS)) {
       fileCount += 1;
       totalBytes += obj.size;
     }
@@ -136,7 +170,7 @@ export interface StorageSyncOptions {
    * 省略 = 不设时间预算(CLI 默认)。托管服务传"任务期限 − 30 分钟"。
    */
   deadline?: Date;
-  /** 读取停滞多久中止这个文件;默认 STORAGE_STALL_MS */
+  /** 读取停滞多久中止这个文件,也是列举时单个请求的时限;默认 STORAGE_STALL_MS */
   stallMs?: number;
   /** 源读完后、截止之后再等目标确认多久;默认 STORAGE_COMMIT_GRACE_MS(只在设了 deadline 时有意义) */
   commitGraceMs?: number;
@@ -158,6 +192,11 @@ export interface StorageSyncResult {
   partial: StoragePartial | null;
   /** 本次复制发往目标的请求数 */
   writeRequests: number;
+  /**
+   * 其中 onWriteRequests 没确认收下的数(回报失败,或最后一批 30 秒内没回来);没传 onWriteRequests 时为 0。
+   * 调用方据此补记。最后一批超时的那次回调可能之后才落下,补记要能认出重复。
+   */
+  writeRequestsUnconfirmed: number;
 }
 
 export interface StoragePartial {
@@ -193,7 +232,8 @@ export function describeStorageError(error: unknown): string {
     return "access denied";
   }
   if (code === "NoSuchBucket") return "bucket not found";
-  if (code === "SlowDown" || status === 429 || status === 503) return "rate limited";
+  if (code === "SlowDown" || status === 429) return "rate limited";
+  if (status === 503) return "storage service unavailable (HTTP 503)";
   if (code === "AbortError" || code === "TimeoutError") return "timed out";
   if (typeof e?.code === "string" && /^(ECONNRESET|ECONNREFUSED|ENOTFOUND|EPIPE|ETIMEDOUT|EAI_AGAIN)$/.test(e.code)) {
     return "network error";
@@ -220,7 +260,8 @@ export async function syncStorage(
   const stallMs = opts.stallMs ?? STORAGE_STALL_MS;
   const src = sourceClient(cfg);
 
-  // 1. 基准集合:开始复制之前先列完。设了 deadline 时列举也在预算之内:列不完就算这次 Storage 失败
+  // 1. 基准集合:开始复制之前先列完。设了 deadline 时列举也在预算之内:列不完就算这次 Storage 失败;
+  //    不管设没设,每个列举请求 stallMs 内没回来也算失败
   const listed: { bucket: string; key: string; size: number }[] = [];
   let buckets: string[];
   const listing = new AbortController();
@@ -228,9 +269,9 @@ export async function syncStorage(
     ? setTimeout(() => listing.abort(), Math.max(0, opts.deadline.getTime() - Date.now()))
     : null;
   try {
-    buckets = await resolveBuckets(src, cfg.buckets, listing.signal);
+    buckets = await resolveBuckets(src, cfg.buckets, stallMs, listing.signal);
     for (const bucket of buckets) {
-      for await (const obj of listObjects(src, bucket, listing.signal)) listed.push({ bucket, ...obj });
+      for await (const obj of listObjects(src, bucket, stallMs, listing.signal)) listed.push({ bucket, ...obj });
     }
   } catch (error) {
     if (listing.signal.aborted) {
@@ -263,12 +304,18 @@ export async function syncStorage(
     });
   };
   const counterName = `backupdrill-storage-write-counter-${randomUUID()}`;
-  // 只数这次复制往 <base>/storage/ 下写的请求:同一个客户端上别的读写(或并发的另一次复制)不算进来
+  // 只数这次复制往目标桶 <base>/storage/ 下写的请求:同一个客户端上别的读写(或并发的另一次复制,
+  // 哪怕前缀相同、桶不同)不算进来
   const storagePrefix = `${target.base}/storage/`;
   target.client.middlewareStack.add(
     (next, context) => async (args) => {
-      const key = (args.input as { Key?: unknown })?.Key;
-      if (WRITE_COMMANDS.has(String(context.commandName)) && typeof key === "string" && key.startsWith(storagePrefix)) {
+      const input = args.input as { Bucket?: unknown; Key?: unknown };
+      if (
+        WRITE_COMMANDS.has(String(context.commandName)) &&
+        input?.Bucket === target.bucket &&
+        typeof input?.Key === "string" &&
+        input.Key.startsWith(storagePrefix)
+      ) {
         writeRequests += 1;
         report(false);
       }
@@ -341,7 +388,16 @@ export async function syncStorage(
     : null;
 
   // buckets 含空 bucket(files 推不出来)——manifest v2 的 bucket 属性采集要按它查
-  return { fileCount: files.length, totalBytes, files, buckets, vanished, partial, writeRequests };
+  return {
+    fileCount: files.length,
+    totalBytes,
+    files,
+    buckets,
+    vanished,
+    partial,
+    writeRequests,
+    writeRequestsUnconfirmed: opts.onWriteRequests ? writeRequests - confirmed : 0,
+  };
 }
 
 type CopyOutcome =
@@ -353,11 +409,15 @@ type CopyOutcome =
 export const STORAGE_COMMIT_GRACE_MS = 60_000;
 /** 没设 deadline 时(CLI 默认),源读完后最多等目标确认多久 */
 export const STORAGE_CONFIRM_TIMEOUT_MS = 15 * 60_000;
+/** 发往目标的单个写请求(一片或一次 PutObject)最多等多久;超时算写目标出错 */
+export const STORAGE_WRITE_REQUEST_MS = 15 * 60_000;
 
 /**
  * 复制一个文件。目标写请求都带同一个取消信号(不用 lib-storage:它的中止不会传到已经发出的请求上)。
  *  - 源还在读的时候到点或停滞:取消读取和写入。正文没发完,S3 / R2 不会存下这个对象;
  *    分片上传会被 AbortMultipartUpload 撤掉(没撤成的未完成分片由桶的生命周期清理)。
+ *  - 分片上传时,一片在发往目标、读取停下来等它(背压)的那段时间不算读取停滞;停滞计时只在等源的字节时走。
+ *    目标的每个写请求另有 STORAGE_WRITE_REQUEST_MS 的时限,超时算写目标出错。
  *  - 源已经读完、在等目标确认:慢的目标不算"读取停滞";设了截止就等到截止 + commitGraceMs,没设就等
  *    STORAGE_CONFIRM_TIMEOUT_MS,还没确认就取消并记"没复制"。只有目标确认了才算复制成功 —— 不靠事后
  *    按大小猜。(极少数情况下目标其实已经存下、只是确认没回来,这个对象会作为清单之外的多余文件留在
@@ -380,6 +440,18 @@ async function copyOne(
     controller.abort();
   };
   let lastByteAt = Date.now();
+  // 正在发往目标的写请求数:大于 0 时读取是在等目标(背压),不是源停滞
+  let writesInFlight = 0;
+  const destination = {
+    begin: () => {
+      writesInFlight += 1;
+    },
+    end: () => {
+      writesInFlight -= 1;
+      // 目标请求结束后读取才接着走:停滞从这时重新计
+      lastByteAt = Date.now();
+    },
+  };
   const readTimers: NodeJS.Timeout[] = [];
   let confirmTimer: NodeJS.Timeout | null = null;
   if (limits.deadline) {
@@ -387,7 +459,7 @@ async function copyOne(
   }
   readTimers.push(
     setInterval(() => {
-      if (Date.now() - lastByteAt > limits.stallMs) stop("read_stalled");
+      if (writesInFlight === 0 && Date.now() - lastByteAt > limits.stallMs) stop("read_stalled");
     }, Math.min(5000, Math.max(50, Math.floor(limits.stallMs / 4))))
   );
 
@@ -432,7 +504,7 @@ async function copyOne(
     try {
       await Promise.all([
         copy,
-        putWithCancel(target.client, target.bucket, targetKey, meter, size, controller.signal),
+        putWithCancel(target.client, target.bucket, targetKey, meter, size, controller.signal, destination),
       ]);
     } catch (error) {
       meter.destroy();
@@ -469,38 +541,54 @@ async function putWithCancel(
   key: string,
   body: Readable,
   size: number,
-  signal: AbortSignal
+  signal: AbortSignal,
+  destination: { begin: () => void; end: () => void }
 ): Promise<void> {
+  // 每个写请求:带上整体的取消信号和自己的时限,并让调用方知道"现在在等目标"
+  const write = async <T>(run: (abortSignal: AbortSignal) => Promise<T>): Promise<T> => {
+    destination.begin();
+    try {
+      return await sendWithin(STORAGE_WRITE_REQUEST_MS, signal, run);
+    } finally {
+      destination.end();
+    }
+  };
   const parts = chunksOf(body, partSizeFor(size))[Symbol.asyncIterator]();
   const first = await parts.next();
   const second = first.done ? first : await parts.next();
   if (second.done) {
-    await client.send(
-      new PutObjectCommand({ Bucket: bucket, Key: key, Body: first.done ? Buffer.alloc(0) : first.value }),
-      { abortSignal: signal }
+    await write((abortSignal) =>
+      client.send(
+        new PutObjectCommand({ Bucket: bucket, Key: key, Body: first.done ? Buffer.alloc(0) : first.value }),
+        { abortSignal }
+      )
     );
     return;
   }
-  const created = await client.send(new CreateMultipartUploadCommand({ Bucket: bucket, Key: key }), {
-    abortSignal: signal,
-  });
+  const created = await write((abortSignal) =>
+    client.send(new CreateMultipartUploadCommand({ Bucket: bucket, Key: key }), { abortSignal })
+  );
   const uploadId = created.UploadId!;
   try {
     const done: { ETag?: string; PartNumber: number }[] = [];
     const upload = async (chunk: Buffer) => {
       const partNumber = done.length + 1;
-      const res = await client.send(
-        new UploadPartCommand({ Bucket: bucket, Key: key, UploadId: uploadId, PartNumber: partNumber, Body: chunk }),
-        { abortSignal: signal }
+      const res = await write((abortSignal) =>
+        client.send(
+          new UploadPartCommand({ Bucket: bucket, Key: key, UploadId: uploadId, PartNumber: partNumber, Body: chunk }),
+          { abortSignal }
+        )
       );
       done.push({ ETag: res.ETag, PartNumber: partNumber });
     };
     await upload(first.value as Buffer);
     await upload(second.value as Buffer);
     for (let next = await parts.next(); !next.done; next = await parts.next()) await upload(next.value);
-    await client.send(
-      new CompleteMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: uploadId, MultipartUpload: { Parts: done } }),
-      { abortSignal: signal }
+    await write((abortSignal) =>
+      client.send(
+        new CompleteMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: uploadId, MultipartUpload: { Parts: done } }),
+        { abortSignal }
+      )
     );
   } catch (error) {
     await client

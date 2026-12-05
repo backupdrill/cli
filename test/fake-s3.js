@@ -12,7 +12,7 @@ const xmlEscape = (s) =>
  * opts.pageSize:每页最多多少条(CommonPrefixes + Contents 合计),用来测分页。
  * 返回 { s3, endpoint, objects, requests, fail, close }:
  *  - objects:Map<key, Buffer>,测试直接往里放对象
- *  - requests:每个请求的 { method, key, query, ifNoneMatch }
+ *  - requests:每个请求的 { method, bucket, key, query, ifNoneMatch }
  *  - fail(fn):fn(req) 返回 { status, code } 时按它回错误;返回 "hang" 时不回应;返回 { delayMs } 时照常处理、晚一点回应;
  *    { storeThenHang: true }(PUT)存下对象但不回应;{ partialThenHang: n }(GET)发出响应头和前 n 个字节后不再发
  */
@@ -29,6 +29,7 @@ export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) 
     const key = decodeURIComponent(rest.join("/"));
     const record = {
       method: req.method,
+      bucket: reqBucket,
       key,
       query: Object.fromEntries(url.searchParams),
       ifNoneMatch: req.headers["if-none-match"] ?? null,

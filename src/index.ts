@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import { loadConfig, resolvePingUrl, type LoadedBackupConfig } from "./config.js";
-import { backupSummary, createPinger, drillOutcome, pingMessageOf, sensitiveValuesOf } from "./ping.js";
+import { backupSummary, createPinger, drillOutcome, incompleteBackupSummary, pingMessageOf, sensitiveValuesOf } from "./ping.js";
 import { runBackup } from "./backup.js";
 import { runEstimate, type EgressPricing } from "./estimate.js";
 import { runDrill } from "./drill.js";
@@ -107,9 +107,13 @@ program
         },
       });
       const manifest = await runBackup(config);
-      const storageNote = manifest.storage
-        ? ` + ${manifest.storage.fileCount} Storage files`
-        : " (database only)";
+      const storageNote = manifest.storageFailure
+        ? " (Storage files not copied)"
+        : manifest.storage?.partial
+          ? ` + ${manifest.storage.partial.copied} of ${manifest.storage.partial.total} Storage files`
+          : manifest.storage
+            ? ` + ${manifest.storage.fileCount} Storage files`
+            : " (database only)";
       log.ok(
         `Backup complete — ${manifest.database.tableCount} tables` +
           `${storageNote}.`
@@ -137,21 +141,10 @@ program
             : { ok: true, manifest }
         ) + "\n"
       );
-      if (authRequiredButMissing) {
+      if (authRequiredButMissing || storageIncomplete) {
         process.exitCode = 3;
         await ping.fail(
-          `${backupSummary(manifest)}. Auth users were required but not backed up: ` +
-            `${manifest.auth?.reason ?? "unknown reason"}`,
-          sensitiveValuesOf(config, opts.databaseUrl)
-        );
-      } else if (storageIncomplete) {
-        process.exitCode = 3;
-        // 通知开头先说要处理的事,再说数据库已经保存
-        const storageNews = manifest.storageFailure
-          ? `Storage backup failed (${manifest.storageFailure.reason})`
-          : `copied ${manifest.storage?.partial?.copied} of ${manifest.storage?.partial?.total} Storage files`;
-        await ping.fail(
-          `backupdrill ${TOOL_VERSION}: ${storageNews}. Database saved: ${backupSummary(manifest).replace(/^backupdrill \S+: backup complete, /, "")}`,
+          incompleteBackupSummary(manifest, authRequiredButMissing),
           sensitiveValuesOf(config, opts.databaseUrl)
         );
       } else {
@@ -310,8 +303,8 @@ program
   .option("--storage-dir <path>", "local directory to write Storage files to (when not uploading)")
   .option(
     "--from-dir <path>",
-    "restore from a backup downloaded with the BackupDrill download script instead of from a bucket " +
-      "(the dump, Auth archive and Storage files are checked against the manifest before the target is touched)"
+    "restore from the folder the BackupDrill download script created, instead of from a bucket. Files are checked " +
+      "against the manifest before anything is written; with --finish, only the database dump is checked"
   )
   .option("--snapshot <timestamp>", "which snapshot to restore (default: latest)")
   .option("--bucket <name>", "bucket the backups live in")
@@ -321,6 +314,7 @@ program
   .option("--project-name <name>", "project name used in the object key")
   .action(async (opts) => {
     let prepared: PreparedDownload | null = null;
+    let stopHandlingSignals: (() => void) | undefined;
     try {
       // restore --status / --finish:只针对带 Auth 的恢复,按这台机器上的恢复记录查结果、接着做。
       // --status 只读、只要目标连接串,放在读配置之前:不需要桶的凭据
@@ -375,7 +369,9 @@ program
           overrides: { ...overrides, databaseUrl: NO_SOURCE_DATABASE },
         });
       }
-      // --from-dir:写任何东西之前把下载的文件固定下来、逐个核对(dry-run 也核对:预检要回答"这份下载能不能用")
+      // --from-dir:写任何东西之前把下载的文件固定下来、逐个核对(dry-run 也核对:预检要回答"这份下载能不能用")。
+      // 暂存副本在系统临时目录:Ctrl+C / SIGTERM 时也要删掉,所以这时接管信号(删完以 130/143 退出)
+      if (opts.fromDir) stopHandlingSignals = exitCleanlyOnSignals("restore");
       prepared = opts.fromDir
         ? await prepareDownloadedSnapshot(opts.fromDir, { scope: opts.finish ? "database" : "all" })
         : null;
@@ -457,6 +453,7 @@ program
     } finally {
       // 核对过的暂存副本在系统临时目录里,恢复结束就删
       await prepared?.cleanup();
+      stopHandlingSignals?.();
     }
   });
 

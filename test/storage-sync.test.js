@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { startFakeS3 } from "./fake-s3.js";
-import { syncStorage, StorageSyncError, STORAGE_KEY_MAX_BYTES } from "../dist/storage.js";
+import { syncStorage, describeStorageError, StorageSyncError, STORAGE_KEY_MAX_BYTES } from "../dist/storage.js";
 
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 
@@ -250,7 +250,9 @@ test("asynchronous write-count reports are all settled before the copy returns",
     const r = await syncStorage(cfg, dest, {
       onWriteRequests: (d) => new Promise((res) => setTimeout(() => { recorded.push(d); res(); }, 50)),
     });
-    assert.equal(recorded.reduce((a, b) => a + b, 0), r.writeRequests);
+    assert.equal(r.writeRequests, 3, "one PutObject per small file");
+    assert.equal(recorded.reduce((a, b) => a + b, 0), 3);
+    assert.equal(r.writeRequestsUnconfirmed, 0);
   });
 });
 
@@ -268,9 +270,72 @@ test("a write-count report that fails is carried into the next report, so nothin
         recorded.push(d);
       },
     });
-    // 3 个文件 → 3 次写;第一次回报失败,没有丢:要么下一次连同新增一起报上,要么留给调用方
-    assert.ok(recorded.reduce((a, b) => a + b, 0) <= r.writeRequests);
+    // 3 个文件 → 3 次写,只有结束时那一次回报,它失败了:没报上的 3 次交给调用方补记
+    assert.equal(r.writeRequests, 3);
+    assert.deepEqual(recorded, []);
+    assert.equal(r.writeRequestsUnconfirmed, 3);
   });
+});
+
+test("without a report callback nothing is left unconfirmed", async () => {
+  await withBuckets(async ({ source, cfg, dest }) => {
+    source.objects.set("a.txt", Buffer.from("a"));
+    const r = await syncStorage(cfg, dest);
+    assert.equal(r.writeRequests, 1);
+    assert.equal(r.writeRequestsUnconfirmed, 0);
+  });
+});
+
+test("two copies sharing one target client each count only their own writes, even with the same prefix", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    for (let i = 0; i < 3; i++) source.objects.set(`f${i}.txt`, Buffer.from(String(i)));
+    // 第一份复制的第一个文件晚一点确认,保证第二份的写请求发出时它的计数器还挂着
+    target.fail((req) => (req.method === "PUT" && req.bucket === "backups" && req.key.endsWith("/f0.txt") ? { delayMs: 300 } : null));
+    const first = syncStorage(cfg, dest);
+    await new Promise((res) => setTimeout(res, 100));
+    // 第二份写往另一个桶(假桶里不存在,写一次就失败),前缀相同
+    const second = syncStorage(cfg, { ...dest, bucket: "other" });
+    const [a, b] = await Promise.allSettled([first, second]);
+    assert.equal(b.status, "rejected");
+    assert.ok(target.requests.some((q) => q.method === "PUT" && q.bucket === "other"), "the second copy did write");
+    assert.equal(a.status, "fulfilled");
+    assert.equal(a.value.writeRequests, target.requests.filter((q) => q.method === "PUT" && q.bucket === "backups").length);
+    assert.equal(a.value.writeRequests, 3);
+  });
+});
+
+test("a listing request that gets no answer fails the Storage step even without a deadline", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    source.objects.set("a.txt", Buffer.from("a"));
+    source.fail((req) => (req.method === "GET" && !req.key ? "hang" : null));
+    const started = Date.now();
+    await assert.rejects(
+      () => syncStorage(cfg, dest, { stallMs: 300 }),
+      (e) => e instanceof StorageSyncError && /could not list Storage files: timed out/.test(e.message)
+    );
+    assert.ok(Date.now() - started < 5000);
+    assert.equal(target.objects.size, 0);
+  });
+});
+
+test("a slow target during a multipart upload is not mistaken for a stalled read", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    const big = Buffer.alloc(12 * 1024 * 1024, 7);
+    source.objects.set("big.bin", big);
+    // 第 1 片的确认比读取停滞的时限慢得多:这段时间读取在等目标(背压),不算源停滞
+    target.fail((req) => (req.method === "PUT" && req.query.partNumber === "1" ? { delayMs: 1200 } : null));
+    const r = await syncStorage(cfg, dest, { stallMs: 300 });
+    assert.equal(r.partial, null);
+    assert.equal(r.files[0].sha256, sha(big));
+    assert.deepEqual(target.objects.get(`${dest.base}/storage/avatars/big.bin`), big);
+  });
+});
+
+test("503 is reported as the service being unavailable; only SlowDown and 429 count as rate limiting", () => {
+  assert.equal(describeStorageError({ $metadata: { httpStatusCode: 503 } }), "storage service unavailable (HTTP 503)");
+  assert.equal(describeStorageError({ name: "ServiceUnavailable", $metadata: { httpStatusCode: 503 } }), "storage service unavailable (HTTP 503)");
+  assert.equal(describeStorageError({ name: "SlowDown", $metadata: { httpStatusCode: 503 } }), "rate limited");
+  assert.equal(describeStorageError({ $metadata: { httpStatusCode: 429 } }), "rate limited");
 });
 
 test("a file larger than one part goes up as a multipart upload and arrives intact", async () => {

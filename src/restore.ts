@@ -215,12 +215,19 @@ export function assertRequestApplies(
         "Storage files to download."
     );
   }
-  // 部分复制、一个文件也没复制进来的快照,本地下载同样无事可做:不能把空操作报成一次成功恢复
-  // (Storage 本来就是空的完整快照不在此列,照旧下载 0 个文件)
-  if (!wantsDatabase && !wantsStorageUpload && manifest.storage?.partial && manifest.storage.files.length === 0) {
+  // 部分复制、一个文件也没复制进来的快照:本地下载无事可做;上传到目标时,没记下 bucket 设置也无事可做
+  // (没文件也能建 bucket)。不能把空操作报成一次成功恢复。Storage 本来就是空的完整快照不在此列
+  const nothingCopied = Boolean(manifest.storage?.partial) && manifest.storage!.files.length === 0;
+  if (!wantsDatabase && !wantsStorageUpload && nothingCopied) {
     throw new Error(
       "nothing to do: no database restore was requested (--database) and none of this snapshot's " +
         "Storage files were copied when it was taken."
+    );
+  }
+  if (!wantsDatabase && wantsStorageUpload && nothingCopied && !manifest.storage!.buckets?.length) {
+    throw new Error(
+      "nothing to do: no database restore was requested (--database), none of this snapshot's Storage " +
+        "files were copied when it was taken, and its bucket settings were not recorded."
     );
   }
 }

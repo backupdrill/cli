@@ -960,16 +960,17 @@ async function verifyStorage(
     sample.length === files.length
       ? `all ${files.length} files`
       : `random sample of ${sample.length} of ${files.length} files`;
-  // 部分复制的快照(2.12.0):抽样只在已复制的文件里做,结论照旧;报告写明这份快照里 Storage 是部分的
+  // 部分复制的快照(2.12.0):抽样只在已复制的文件里做,结论照旧;覆盖范围写在最前面,先于"all"
   const partial = manifest.storage?.partial;
-  const partialNote = partial ? ` (Storage partial: ${partial.copied} of ${partial.total} files in this snapshot)` : "";
+  const coverage = partial ? `backup copied ${partial.copied} of ${partial.total} Storage files; ` : "";
   return {
     name: "storage file integrity",
     pass: mismatches.length === 0,
     detail:
+      coverage +
       (mismatches.length === 0
         ? `${scope} match their manifest checksums`
-        : `${mismatches.length} failed in ${scope}: ${mismatches.slice(0, 5).join(", ")}`) + partialNote,
+        : `${mismatches.length} failed in ${scope}: ${mismatches.slice(0, 5).join(", ")}`),
   };
 }
 
@@ -1321,17 +1322,18 @@ export async function runDrill(
 
     // 这份快照里 Storage 没备上(整体失败),或一个文件也没复制进来:报告里写明,不影响演练结论
     // (演练验的是快照里有的东西能不能恢复)
+    // (名字不叫 "storage files":打勾的是"演练照常",不是"文件验过了",说明里第一句就是没验)
     if (manifest.storageFailure) {
       preChecks.push({
-        name: "storage files",
+        name: "storage backup status",
         pass: true,
-        detail: `verification skipped: no Storage files were copied into this backup (${manifest.storageFailure.reason})`,
+        detail: `verification skipped; Storage backup failed (${manifest.storageFailure.reason})`,
       });
     } else if (manifest.storage?.partial && manifest.storage.files.length === 0) {
       preChecks.push({
-        name: "storage files",
+        name: "storage backup status",
         pass: true,
-        detail: `verification skipped: 0 of ${manifest.storage.partial.total} Storage files were copied into this backup`,
+        detail: `verification skipped; the backup copied 0 of ${manifest.storage.partial.total} Storage files`,
       });
     }
     // Storage 文件完整性(备份含 Storage 时才校验)

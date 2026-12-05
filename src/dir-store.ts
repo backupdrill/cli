@@ -5,6 +5,7 @@ import { chmod, copyFile, lstat, mkdtemp, readFile, realpath, rm } from "node:fs
 import { tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
 import type { Readable } from "node:stream";
+import { onInterrupt } from "./interrupt.js";
 import { parseManifest, type Manifest } from "./manifest.js";
 import type { SnapshotReader, SnapshotStore, StorageObjectSource } from "./snapshot-store.js";
 
@@ -144,19 +145,32 @@ export async function prepareDownloadedSnapshot(
   const snapshot = index.snapshot;
 
   const staging = await mkdtemp(join(tmpdir(), "backupdrill-restore-"));
-  await chmod(staging, 0o700);
-  const cleanup = () => rm(staging, { recursive: true, force: true });
+  // Ctrl+C / SIGTERM 时也删(CLI 装了信号处理才会跑;正常结束走 cleanup)
+  const forgetOnInterrupt = onInterrupt(() => rm(staging, { recursive: true, force: true }));
+  const cleanup = async () => {
+    forgetOnInterrupt();
+    await rm(staging, { recursive: true, force: true });
+  };
+  // 核对没过时的报错:逐个列问题,补救办法只在末尾说一次
+  const stopped = (problems: string[]) =>
+    new Error(
+      `restore stopped while checking the downloaded backup; nothing was written to the target:\n  ` +
+        problems.slice(0, 5).join("\n  ") +
+        (problems.length > 5 ? `\n  …and more` : "") +
+        `\nRerun the download script to replace missing or mismatched files, then retry.`
+    );
   try {
+    await chmod(staging, 0o700);
     const staged = new Map<string, string>();
     const stage = async (key: string): Promise<string> => {
       const already = staged.get(key);
       if (already) return already;
       const entry = byKey.get(key);
-      if (!entry) throw new Error(`the download is missing ${key} — run the download script again to finish it`);
+      if (!entry) throw new Error(`Missing ${key} (not listed in ${DOWNLOAD_INDEX_FILE}).`);
       const src = join(root, entry.path);
       const st = await lstat(src).catch(() => null);
-      if (!st) throw new Error(`the download is missing ${key} (${entry.path}) — run the download script again to finish it`);
-      if (st.isSymbolicLink() || !st.isFile()) throw new Error(`${entry.path} is not a regular file — download the backup again`);
+      if (!st) throw new Error(`Missing ${key} (${entry.path}).`);
+      if (st.isSymbolicLink() || !st.isFile()) throw new Error(`${entry.path} is not a regular file.`);
       const dest = join(staging, String(staged.size + 1));
       // 独立的一份(克隆或复制),不和原件共用存储:原件之后被就地改写也不影响它
       await copyFile(src, dest, fsConstants.COPYFILE_FICLONE);
@@ -164,7 +178,12 @@ export async function prepareDownloadedSnapshot(
       return dest;
     };
 
-    const manifestText = await readFile(await stage(snapshotKey(snapshot, "manifest.json")), "utf8");
+    const manifestText = await readFile(
+      await stage(snapshotKey(snapshot, "manifest.json")).catch((error: Error) => {
+        throw stopped([error.message]);
+      }),
+      "utf8"
+    );
     const manifest = parseManifest(manifestText);
     const expected: { key: string; bytes: number; sha256: string }[] = [
       { key: snapshotKey(snapshot, basename(manifest.dump.key)), bytes: manifest.dump.bytes, sha256: manifest.dump.sha256 },
@@ -181,20 +200,13 @@ export async function prepareDownloadedSnapshot(
     for (const e of expected) {
       try {
         const got = await hashFile(await stage(e.key));
-        if (got.bytes !== e.bytes || got.sha256 !== e.sha256) problems.push(`${e.key} does not match the backup's checksum`);
+        if (got.bytes !== e.bytes || got.sha256 !== e.sha256) problems.push(`${e.key} has the wrong size or SHA-256.`);
       } catch (error) {
         problems.push((error as Error).message);
       }
       if (problems.length >= 20) break;
     }
-    if (problems.length) {
-      throw new Error(
-        `restore stopped while checking the downloaded backup; nothing was written to the target:\n  ` +
-          problems.slice(0, 5).join("\n  ") +
-          (problems.length > 5 ? `\n  …and more` : "") +
-          `\nIf a file is missing or doesn't match, run the download script again, then retry.`
-      );
-    }
+    if (problems.length) throw stopped(problems);
 
     const pathOf = (key: string): string => {
       const p = staged.get(key);

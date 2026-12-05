@@ -108,10 +108,10 @@ test("prepare: a complete download passes; a changed or missing file stops the r
 
     const storageFile = entries.find((e) => e.key.startsWith("snap/storage/"));
     await writeFile(join(dir, storageFile.path), "PNH");
-    await assert.rejects(() => prepareDownloadedSnapshot(dir), /does not match the backup's checksum.*run the download script again/s);
+    await assert.rejects(() => prepareDownloadedSnapshot(dir), /has the wrong size or SHA-256\..*Rerun the download script/s);
 
     await rm(join(dir, storageFile.path));
-    await assert.rejects(() => prepareDownloadedSnapshot(dir), /missing snap\/storage\/avatars\/x\/y\.png/);
+    await assert.rejects(() => prepareDownloadedSnapshot(dir), /Missing snap\/storage\/avatars\/x\/y\.png/);
     assert.deepEqual((await readdir(dir)).filter((n) => n.startsWith(".")), [], "a failed check leaves nothing behind in the download folder");
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -262,7 +262,7 @@ test("prepare works on a read-only download folder, and --finish needs only the 
     await chmod(join(dir, "files"), 0o555);
     await chmod(dir, 0o555);
     // 全量核对缺了 Storage 文件就停;只做收尾时只核对 manifest 和数据库归档
-    await assert.rejects(() => prepareDownloadedSnapshot(dir), /missing snap\/storage/);
+    await assert.rejects(() => prepareDownloadedSnapshot(dir), /Missing snap\/storage/);
     const forFinish = await prepareDownloadedSnapshot(dir, { scope: "database" });
     assert.equal(forFinish.files, 1);
     await forFinish.cleanup();
