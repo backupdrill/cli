@@ -333,7 +333,7 @@ test(
         await assert.rejects(
           runBackup({ projectName: "old", databaseUrl: url, schemas: ["public"], auth }, { store }),
           (error) => {
-            assert.match(error.message, /This database runs PostgreSQL 10\.\d+\. BackupDrill backs up PostgreSQL 11 or newer \(12 or newer to also back up Auth users\)/);
+            assert.match(error.message, /This database runs PostgreSQL 10\.\d+\. BackupDrill backs up PostgreSQL 11 or newer \(12 or newer for a separate auth\.dump\)/);
             assert.doesNotMatch(error.message, /does not exist/);
             return true;
           }

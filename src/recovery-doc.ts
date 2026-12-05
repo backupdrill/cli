@@ -8,7 +8,7 @@
 //    不把部分恢复表述成完整项目恢复(PRD §2.2 禁用表述)。
 import type { Manifest } from "./manifest.js";
 import { recoveryGrantsSql } from "./grants.js";
-import { AUTH_TABLES, plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
+import { plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
 import { authRestoreNotes, CLEAR_PENDING_AUTH_SQL } from "./auth-restore.js";
 
 /**
@@ -59,7 +59,7 @@ const AUTH_NOT_INCLUDED_TEXT: Record<string, string> = {
     "one of the selected schema names blocks `auth.dump`. Each name must start with `a`–`z` or `_` and use only `a`–`z`, `0`–`9` and `_`. The database dump excludes `auth`",
   too_large: "the Auth archive was larger than 2 GiB",
   snapshot_unavailable: "a consistent snapshot for the Auth export couldn't be set up",
-  server_too_old: "the source database runs PostgreSQL 11, and backing up Auth users needs PostgreSQL 12 or newer",
+  server_too_old: "the source database runs PostgreSQL 11, and a separate `auth.dump` requires PostgreSQL 12 or newer",
 };
 
 /** POSIX 安全的 shell 值引用:项目名/前缀里合法的空格与元字符不得拆散或改写命令。 */
@@ -83,20 +83,15 @@ export interface AuthRecoveryText {
 /**
  * RECOVERY.md 里和 Auth 用户有关的段落(2.10.0 起)。S3 版(renderRecoveryDoc)和托管 worker 的
  * Google Drive 版共用这一份:单事务恢复脚本里的空目标检查、清理待处理链接、行数核对,两边不能各写各的。
- * 没有 auth 字段的快照:included 为 null;contentsLine 只在主 dump 带着两张 Auth 表时有一行(见 authInMainDump),否则为空,手册和 2.10.0 之前一样
+ * 没有 auth 字段的快照:included 为 null;contentsLine 只在备份范围选了 auth 时有一行(见 authMaybeInMainDump),否则为空,手册和 2.10.0 之前一样
  */
 /**
- * 没有 auth.dump 的快照,Auth 用户是不是在主 dump 里。只有 manifest 的表清单里确实有 auth.users 和 auth.identities
- * 才算 confirmed:备份范围里有 auth,表清单就是转储前在这个 schema 里查到的表。schemas_include_auth 却查不到这两张表的
- * (2.12.1 之前的快照只看 schema 列表里写没写 auth,大小写不同时表清单是空的)算 unconfirmed,让读者自己去查
+ * 没有 auth.dump、备份范围却选了 auth 的快照:Auth 用户可能在主 dump 里。manifest 的表清单是转储前查的,
+ * 证明不了归档里有(表归扩展所有、分区落在范围外、转储期间被删都会让归档里没有),手册只告诉读者怎么查,不担保
  */
-export function authInMainDump(manifest: Manifest): "confirmed" | "unconfirmed" | null {
-  if (manifest.auth?.status === "included") return null;
-  const listed = AUTH_TABLES.every((name) =>
-    manifest.database.tables.some((table) => table.schema === "auth" && table.name === name)
-  );
-  if (manifest.database.schemas.includes("auth") && listed) return "confirmed";
-  return manifest.auth?.reason === "schemas_include_auth" ? "unconfirmed" : null;
+export function authMaybeInMainDump(manifest: Manifest): boolean {
+  if (manifest.auth?.status === "included") return false;
+  return manifest.database.schemas.includes("auth") || manifest.auth?.reason === "schemas_include_auth";
 }
 
 export function authRecoveryText(manifest: Manifest, place: RecoveryDocPlace): AuthRecoveryText {
@@ -112,11 +107,8 @@ export function authRecoveryText(manifest: Manifest, place: RecoveryDocPlace): A
     ? `- **Supabase Auth users**: ${authListing}
   (pg_dump custom format, ${mb(auth.dump!.bytes)} MB, sha256 \`${auth.dump!.sha256}\`) — ${auth.rows!.users.toLocaleString("en-US")} users, ${auth.rows!.identities.toLocaleString("en-US")} sign-in identities
 `
-    : authInMainDump(manifest) === "confirmed"
-      ? `- **Supabase Auth users**: the database dump contains \`auth.users\` and \`auth.identities\`. This snapshot has no separate \`auth.dump\`.
-`
-      : authInMainDump(manifest) === "unconfirmed"
-      ? `- **Supabase Auth users**: the schema list selected \`auth\`, but this snapshot doesn't record whether \`auth.users\` and \`auth.identities\` are in the database dump. Check with \`pg_restore --list dump.pgcustom\` before you rely on it. This snapshot has no separate \`auth.dump\`.
+    : authMaybeInMainDump(manifest)
+      ? `- **Supabase Auth users**: this snapshot has no separate \`auth.dump\`. The schema list selected \`auth\`, so the database dump may hold them. Before restoring Auth users, run \`pg_restore --list dump.pgcustom\` and look for \`TABLE DATA\` entries for \`auth.users\` and \`auth.identities\`.
 `
       : manifest.auth
       ? `- **Supabase Auth users**: not in this snapshot (${AUTH_NOT_INCLUDED_TEXT[manifest.auth.reason ?? ""] ?? markdownCode(manifest.auth.reason ?? "not captured")})
@@ -295,19 +287,13 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
     `  --confirm-target <target-ref>`,
   ].join("\n");
 
-  // 没有 Auth 的快照:以下两段与 2.10.0 之前逐字一致。Auth 用户在主 dump 里(或可能在)的快照另说,
-  // 不能再写"不在快照里",只列真缺的东西
-  const inMainDump = authInMainDump(manifest);
+  // 没有 Auth 的快照:以下两段与 2.10.0 之前逐字一致。备份范围选了 auth 的快照另说:Auth 用户可能在主 dump 里,
+  // 这里只列确实缺的东西,怎么查写在清单那一行
   const notCovered = auth
     ? auth.notCovered
-    : inMainDump
+    : authMaybeInMainDump(manifest)
     ? `Secret values, Edge Function code and most platform settings are **NOT in this
-snapshot**. After restoring, reconfigure them by hand.${
-        inMainDump === "unconfirmed"
-          ? `
-Check whether the database dump has the Auth users (see "What this snapshot contains").`
-          : ""
-      }
+snapshot**. After restoring, reconfigure them by hand.
 `
     : `Supabase **Auth users/sessions, secret values, Edge Function code and most
 platform settings are NOT in this snapshot**. After restoring, reconfigure them

@@ -80,5 +80,5 @@ test("PostgreSQL 11: the database is backed up; Auth users need 12, and the mani
   assert.ok(!required.queries.some((q) => q.includes("attgenerated") || q.includes("pg_export_snapshot")));
 
   const doc = renderRecoveryDoc(required.manifest, { snapshot: "s", bucket: "target", prefix: "backupdrill", projectName: "pg11" });
-  assert.match(doc, /not in this snapshot \(the source database runs PostgreSQL 11, and backing up Auth users needs PostgreSQL 12 or newer\)/);
+  assert.match(doc, /not in this snapshot \(the source database runs PostgreSQL 11, and a separate `auth.dump` requires PostgreSQL 12 or newer\)/);
 });

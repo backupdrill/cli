@@ -99,7 +99,7 @@ async function inspectDatabase(
     if (Number(versionNum.rows[0].server_version_num) < MIN_SERVER_VERSION_NUM) {
       throw new Error(
         `This database runs PostgreSQL ${version.rows[0].server_version}. BackupDrill backs up PostgreSQL 11 or newer ` +
-          `(12 or newer to also back up Auth users).`
+          `(12 or newer for a separate auth.dump).`
       );
     }
     const schemas = await resolveSchemaPatterns(client, patterns);
@@ -406,8 +406,8 @@ const AUTH_SKIP_TEXT: Record<string, string> = {
   too_large: "the Auth archive is larger than 2 GiB",
   snapshot_unavailable: "a consistent snapshot for the Auth export couldn't be set up",
   server_too_old:
-    "backing up Auth users needs PostgreSQL 12 or newer (BackupDrill checks auth.users with a column added in 12); " +
-    "the database itself is backed up",
+    "the source database runs PostgreSQL 11, and a separate auth.dump requires PostgreSQL 12 or newer " +
+    "(BackupDrill checks auth.users with a column added in 12); the database itself is backed up",
 };
 
 /** 报错只留第一行、截短:pg_dump / 上传的错误不该把大段原文(更不能是行值)带进 manifest 和告警 */
