@@ -38,7 +38,7 @@ function manifest() {
     sequences: file("sequences"),
     auth: { status: "included", dump: file("auth.dump") },
     dump: null,
-    storage: { location: { base: "demo/point-1" }, files: [{ ...file("storage/example"), bucket: "avatars" }] },
+    storage: { location: { base: "demo/point-1" }, fileCount: 1, totalBytes: 7, files: [{ ...file("storage/example"), bucket: "avatars", bytes: 7 }] },
   };
 }
 
@@ -124,7 +124,7 @@ test("v3 manifest 的每个必填字段都拒绝缺失和错型", () => {
 
 test("v3 manifest 拒绝未知枚举和重复 OID", () => {
   for (const [path, invalid] of [
-    ["schemaVersion", 4], ["kind", "full"], ["chain.hashVersion", 2],
+    ["kind", "full"], ["chain.hashVersion", 2],
     ["chain.formats.digests", "decimal-string-v2"], ["chain.formats.colhash", 2],
     ["auth.dump.format", "plain"],
   ]) {
@@ -274,4 +274,34 @@ test("所有工件解析器拒绝坏 JSON 和非对象根节点", () => {
     assert.throws(() => parse("{not json"), /is not valid JSON/);
     for (const invalid of ["null", "[]", "1"]) assert.throws(() => parse(invalid), /malformed: root/);
   }
+});
+
+test("v3 manifest from a newer writer raises a structured upgrade error", async () => {
+  const { UnsupportedManifestVersion } = await import("../dist/incr/format.js");
+  const input = manifest();
+  input.schemaVersion = 4;
+  assert.throws(() => parseIncrementalManifest(JSON.stringify(input)), (e) => e instanceof UnsupportedManifestVersion && e.version === 4);
+});
+
+test("v3 storage must list its files and reconcile count and bytes, like v2", () => {
+  for (const [mutate, path] of [
+    [(m) => { delete m.storage.files; }, "storage.files"],
+    [(m) => { m.storage.fileCount = 2; }, "storage.fileCount"],
+    [(m) => { m.storage.totalBytes = 8; }, "storage.totalBytes"],
+  ]) {
+    const input = manifest();
+    mutate(input);
+    assertMalformed(parseIncrementalManifest, input, path);
+  }
+});
+
+test("row counts in digests cannot be negative; signed hash sums can", () => {
+  const negativeBucketCount = structuredClone(digests);
+  negativeBucketCount.tables[10].buckets["-1"].n = "-1";
+  assertMalformed(parseDigests, negativeBucketCount, "n");
+  const negativeTruthCount = structuredClone(digests);
+  negativeTruthCount.truth[10][4095].n = "-5";
+  assertMalformed(parseDigests, negativeTruthCount, "n");
+  // pk1/pk2 和删除桶号本来就有符号
+  assert.doesNotThrow(() => parseDigests(JSON.stringify(digests)));
 });

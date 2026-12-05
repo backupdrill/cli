@@ -155,6 +155,13 @@ function oneOf(value: unknown, path: string, allowed: readonly unknown[]): void 
   if (!allowed.includes(value)) malformed(path, allowed.map((v) => JSON.stringify(v)).join(" or "));
 }
 
+/** 行数这类计数:十进制字符串,不能为负(删除桶号、pk1/pk2 这些有符号值用 decimal) */
+function nonNegativeDecimal(value: unknown, path: string): bigint {
+  const n = decimal(value, path);
+  if (n < 0n) malformed(path, "a nonnegative canonical decimal string");
+  return n;
+}
+
 function decimal(value: unknown, path: string): bigint {
   if (typeof value !== "string") malformed(path, "a canonical decimal string");
   try {
@@ -250,7 +257,27 @@ function checkTable(value: unknown, path: string, seen: Set<number>): void {
   }
 }
 
+/** manifest 的格式版本比这个 CLI 认识的新:调用方据此提示升级,而不是当成损坏或被篡改 */
+export class UnsupportedManifestVersion extends Error {
+  constructor(public version: number, public supported: number) {
+    super(`This restore point uses manifest schema version ${version}, but this BackupDrill understands up to ${supported}. Upgrade the CLI (npm i -g backupdrill@latest) to read it.`);
+    this.name = "UnsupportedManifestVersion";
+  }
+}
+
+/** 只读出 schemaVersion(不做其他校验),用来在解析前区分"版本太新"和"内容损坏" */
+export function manifestVersionOf(json: string): number | null {
+  try {
+    const v = (JSON.parse(json) as { schemaVersion?: unknown }).schemaVersion;
+    return typeof v === "number" && Number.isSafeInteger(v) ? v : v === undefined ? 1 : null;
+  } catch {
+    return null;
+  }
+}
+
 export function parseIncrementalManifest(json: string): IncrementalManifest {
+  const version = manifestVersionOf(json);
+  if (version !== null && version > 3) throw new UnsupportedManifestVersion(version, 3);
   return readJson(json, "manifest.json", checkIncrementalManifest);
 }
 
@@ -283,8 +310,14 @@ function checkIncrementalManifest(m: Record<string, unknown>): IncrementalManife
   if (m.storage !== null) {
     const storage = requireObject(m.storage, "storage");
     requireName(requireObject(storage.location, "storage.location").base, "storage.location.base");
-    if (storage.files !== undefined) {
-      requireArray(storage.files, "storage.files").forEach((entry, i) => {
+    // 与 v2 相同:清单必填,文件数和总字节数要和清单对上,截断的清单不能通过
+    const files = requireArray(storage.files, "storage.files");
+    const fileCount = requireCount(storage.fileCount, "storage.fileCount");
+    const totalBytes = requireCount(storage.totalBytes, "storage.totalBytes");
+    if (fileCount !== files.length) malformed("storage.fileCount", "the number of storage.files");
+    {
+      let byteSum = 0;
+      files.forEach((entry, i) => {
         const f = requireFile(entry, `storage.files[${i}]`);
         // 与 v2 相同的路径穿越防线:bucket/key 会被拼进恢复时的本地写路径和目标上传路径(manifest.ts)
         requireName(f.bucket, `storage.files[${i}].bucket`);
@@ -296,7 +329,9 @@ function checkIncrementalManifest(m: Record<string, unknown>): IncrementalManife
             (f.key as string).includes("\\") || (f.key as string).includes("\0")) {
           malformed(`storage.files[${i}].key`, "a path without empty, . or .. segments");
         }
+        byteSum += requireCount(f.bytes, `storage.files[${i}].bytes`);
       });
+      if (byteSum !== totalBytes) malformed("storage.totalBytes", "the sum of storage.files[].bytes");
     }
   }
   return m as unknown as IncrementalManifest;
@@ -330,7 +365,7 @@ function checkCatalog(c: Record<string, unknown>): Catalog {
       const bucket = requireObject(table.bucketing, `${path}.bucketing`);
       oneOf(bucket.kind, `${path}.bucketing.kind`, ["int_shift20", "md5_4096"]);
     }
-    decimal(table.rowCount, `${path}.rowCount`);
+    nonNegativeDecimal(table.rowCount, `${path}.rowCount`);
     requireArray(table.checks, `${path}.checks`).forEach((entry, j) => {
       const checkPath = `${path}.checks[${j}]`;
       const check = requireObject(entry, checkPath);
@@ -360,7 +395,7 @@ function bucketSums(value: unknown, path: string): Record<string, BucketSum> {
     decimal(key, entryPath);
     const sum = requireObject(entry, entryPath);
     return {
-      n: decimal(sum.n, `${entryPath}.n`),
+      n: nonNegativeDecimal(sum.n, `${entryPath}.n`),
       pk1: decimal(sum.pk1, `${entryPath}.pk1`),
       pk2: decimal(sum.pk2, `${entryPath}.pk2`),
     };
@@ -388,7 +423,7 @@ function decodeDigests(d: Record<string, unknown>): Digests {
       const index = decimal(bucket, bucketPath);
       if (index < 0n || index > 4095n) malformed(bucketPath, "a truth bucket between 0 and 4095");
       const sum = requireObject(value, bucketPath);
-      const n = decimal(sum.n, `${bucketPath}.n`);
+      const n = nonNegativeDecimal(sum.n, `${bucketPath}.n`);
       const h = sum.h;
       // 统一小写,让写端和核对端可直接比较同一个异或结果。
       if (typeof h !== "string" || !/^[0-9a-f]{32}$/.test(h)) {

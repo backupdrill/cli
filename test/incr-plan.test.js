@@ -73,7 +73,7 @@ function makeChain(length, {
     storage: null,
   };
   changeBase?.(baseManifest);
-  const baseText = `${JSON.stringify(baseManifest, null, 2)}\n`;
+  const baseText = `${JSON.stringify(baseManifest, null, 2)}\n`.replaceAll(`"${root}/`, `"${objectRoot}/`);
   const base = { name: pointName(0), manifestKey: keyAt(0), manifestSha256: sha(baseText) };
   texts.set(base.manifestKey, baseText);
   texts.set(locate(descriptorKey), JSON.stringify({ chainId, base, cursor: cursor(0), ...binding }));
@@ -93,13 +93,15 @@ function makeChain(length, {
           digests: file(`${root}/.incr/meta/${pointName(i)}/digests.json.gz`),
         },
       },
-      database: { schemas: ["public"], tableCount: tables.length, grants: [], extensions: [] },
+      // 写端记的是目标点目录里的全部表(包括这一点没有改动条目的表)
+      database: { schemas: ["public"], tableCount: (i === last && targetOids ? targetOids : tables.map(({ oid }) => oid)).length, grants: [], extensions: [] },
       tables, sequences: artifact(i, "sequences.sql"),
       auth: null, dump: null, storage: null,
     };
     changeManifest?.(manifest, i);
     manifests[i] = manifest;
-    const text = `${JSON.stringify(manifest, null, 2)}\n`;
+    // 换了项目根目录时,manifest 里所有对象键都在新根目录下(和写端一致)
+    const text = `${JSON.stringify(manifest, null, 2)}\n`.replaceAll(`"${root}/`, `"${objectRoot}/`);
     texts.set(keyAt(i), text);
     catalogs.set(locate(catalogKey(i)), makeCatalog(i === last && targetOids ? targetOids : tables.map(({ oid }) => oid)));
     parent = { name: nameAt(i), manifestKey: keyAt(i), manifestSha256: sha(text) };
@@ -148,7 +150,7 @@ for (const length of [6, 13]) {
     assert.deepEqual(chain.statusReads, plan.chain);
     assert.deepEqual(chain.catalogReads, [file(catalogKey(length - 1)), { key: catalogKey(0), sha256: null }]);
     assert.deepEqual(plan.tables.map(({ oid }) => oid), [10]);
-    assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", file: null });
+    assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", baseSchema: "public", baseName: "items" });
     assert.deepEqual(plan.tables[0].replay.map(({ point }) => point), plan.chain.slice(1));
     const target = chain.manifests[length - 1];
     const expected = [
@@ -383,4 +385,28 @@ test("其他防篡改分支:基线描述绑定、状态文件点名、基线来�
 
   // 父点名字写成基线的名字、键却不是基线的键
   await refusal(makeChain(3, { changeManifest(m, i) { if (i === 2) m.chain.parent.name = pointName(0); } }).plan, "parent_mismatch", manifestKey(1));
+});
+
+test("目录漏掉目标点没有改动条目的表时拒绝,不悄悄少装一张表", async () => {
+  // manifest 说目标点有 3 张表,目录只列了 2 张
+  const short = makeChain(2, { baseOids: [10, 11], targetOids: [10, 11], tablesAt: () => [], changeManifest(m) { m.database.tableCount = 3; } });
+  await refusal(short.plan, "parent_mismatch", "manifest says 3");
+});
+
+test("链上工件的对象键必须在链绑定的项目目录下", async () => {
+  const chain = makeChain(2, { changeManifest(m) { m.sequences = { key: "other-project/point-1/sequences.sql", sha256: "a".repeat(64) }; } });
+  await refusal(chain.plan, "parent_mismatch", "outside");
+});
+
+test("增量祖先或目标的格式版本比 CLI 新时提示升级", async () => {
+  const ancestor = makeChain(3, { changeManifest(m, i) { if (i === 1) m.schemaVersion = 4; } });
+  await refusal(ancestor.plan, "unsupported_version", "Upgrade");
+  const target = makeChain(2, { changeManifest(m) { m.schemaVersion = 4; } });
+  await refusal(target.plan, "unsupported_version", "Upgrade");
+});
+
+test("从基线起步的表带上基线时的 schema 和表名,改名后仍能定位基线 dump 里的条目", async () => {
+  const chain = makeChain(2, { baseOids: [10], targetOids: [10], tablesAt: () => [] });
+  const plan = await chain.plan();
+  assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", baseSchema: "public", baseName: "items" });
 });

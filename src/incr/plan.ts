@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { parseManifest, type Manifest } from "../manifest.js";
 import {
+  manifestVersionOf,
   parseChainBase,
   parseIncrementalManifest,
+  UnsupportedManifestVersion,
   type Catalog,
   type ChainBase,
   type ChainRef,
@@ -19,10 +21,20 @@ export interface ChainSource {
   readStatus(key: string): Promise<PointStatus | null>;
 }
 
+type RowsEntry = Extract<TableEntry, { mode: "rows" }>;
+type FullEntry = Extract<TableEntry, { mode: "full" }>;
+
 export interface PlannedTable {
   oid: number;
-  start: { point: string; kind: "base" | "full"; file: FileRef | null };
-  replay: Array<{ point: string; rows: FileRef; pk: FileRef; big?: FileRef }>;
+  /**
+   * 起点镜像。base:从基线 dump 的 TABLE DATA 装,用基线目录里这张表当时的 schema 和表名定位条目
+   * (表之后可能改名或换 schema,回放写进目标点的名字);full:整表文件,带 COPY 列清单。
+   */
+  start:
+    | { point: string; kind: "base"; baseSchema: string; baseName: string }
+    | { point: string; kind: "full"; file: FullEntry["full"] };
+  /** 起点之后要回放的 rows,带列清单和不等桶(回放 SQL 要用) */
+  replay: Array<{ point: string; rows: RowsEntry["rows"]; pk: RowsEntry["pk"]; big?: FileRef }>;
 }
 
 export interface RestorePlan {
@@ -107,15 +119,18 @@ function checkDepth(actual: number, expected: number, key: string): void {
   if (actual !== expected) throw new ChainRefusal("depth_mismatch", key);
 }
 
-function parseAncestor<T>(parse: (text: string) => T, text: string, key: string): T {
+/** newest:这个位置的工件这个 CLI 认识的最高版本(基线 2、增量 3) */
+function parseAncestor<T>(parse: (text: string) => T, text: string, key: string, newest: number): T {
+  // 先只读版本号:版本比这个 CLI 新就提示升级,不说成链被篡改(不依赖报错文本)
+  const version = manifestVersionOf(text);
+  if (version !== null && version > newest) {
+    throw new ChainRefusal("unsupported_version", `${key}: ${new UnsupportedManifestVersion(version, newest).message}`);
+  }
   try {
     return parse(text);
   } catch (error) {
-    const message = (error as Error).message;
-    // 祖先用了这个 CLI 不认识的格式版本:要提示升级,而不是说链被篡改
-    if (/schema version|upgrade/i.test(message)) throw new ChainRefusal("unsupported_version", `${key}: ${message}`);
     // 哈希匹配也不代表对象就是这个位置要求的格式,保留解析器给的字段路径。
-    throw new ChainRefusal("parent_mismatch", `${key}: ${message}`);
+    throw new ChainRefusal("parent_mismatch", `${key}: ${(error as Error).message}`);
   }
 }
 
@@ -144,7 +159,7 @@ async function readChain(
     checkSha(sha, parent.manifestSha256, key);
     if (isBase) {
       checkSha(sha, binding.base.manifestSha256, key);
-      const base = parseAncestor(parseManifest, text, key);
+      const base = parseAncestor(parseManifest, text, key, 2);
       if (base.schemaVersion !== 2 || base.dump.format !== "custom" ||
           !/^[0-9a-f]{64}$/.test(base.dump.sha256) ||
           !Number.isSafeInteger(base.dump.bytes) || base.dump.bytes < 0 ||
@@ -154,13 +169,13 @@ async function readChain(
       // v2 必须保持原样,最后一跳的游标只能从独立的链基线记录核对。
       const baseKey = `${metaRoot}/chains/${binding.chainId}/base.json`;
       const baseText = await readDependency(baseKey, () => src.readManifestText(baseKey));
-      const descriptor = parseAncestor(parseChainBase, baseText, baseKey);
+      const descriptor = parseAncestor(parseChainBase, baseText, baseKey, Number.MAX_SAFE_INTEGER);
       checkBinding(descriptor, binding, baseKey);
       checkCursor(descriptor.cursor, parent.cursor, baseKey);
       return { points, base };
     }
 
-    const manifest = parseAncestor(parseIncrementalManifest, text, key);
+    const manifest = parseAncestor(parseIncrementalManifest, text, key, 3);
     checkBinding(manifest.chain, binding, key);
     checkDepth(manifest.chain.depth, child.depth - 1, key);
     checkCursor(manifest.chain.cursor, parent.cursor, key);
@@ -175,7 +190,7 @@ async function readChain(
  * targetManifestKey 可指向已发布目录,或托管端已提交的 staging 目录。
  * readManifestText 也读取同一命名空间下的 base.json,以便核对基线游标。
  * catalogOf 负责校验工件 SHA-256 并解析目录,缺工件时报 NotFound。
- * 基线 catalog 只有固定路径,故 catalogOf 此时收到 sha256: "" 表示格式未记录哈希。
+ * 基线 catalog 只有固定路径,故 catalogOf 此时收到 sha256: null 表示格式未记录哈希。
  */
 export async function planRestore(
   src: ChainSource,
@@ -188,7 +203,7 @@ export async function planRestore(
   if (targetManifestSha256 !== null) checkSha(hashText(text), targetManifestSha256, targetManifestKey);
   const targetName = pointNameOf(targetManifestKey);
   if (!targetName) throw new ChainRefusal("parent_mismatch", targetManifestKey);
-  const target = point(targetName, parseIncrementalManifest(text));
+  const target = point(targetName, parseAncestor(parseIncrementalManifest, text, targetManifestKey, 3));
   const { chain: binding } = target.manifest;
   const { prefix, project } = binding.namespace;
   // 与现有写端完全相同的拼法(snapshot-store.ts、worker 的恢复与盘点):空前缀时键以 "/" 开头,不另做猜测
@@ -211,7 +226,19 @@ export async function planRestore(
     if (status.state !== "ok") unavailable.push(status);
   }
 
+  // 所有要读的工件都必须在这条链绑定的项目目录下:manifest 是"从桶里来的数据",
+  // 不能借它让持有多项目读权限的凭据读到别的项目(交叉审查)
+  const insideProject = (key: string) => key.startsWith(`${projectRoot}/`) && !key.split("/").some((seg) => seg === "." || seg === "..");
+  for (const { manifest } of points) {
+    for (const ref of [manifest.chain.meta.schema, manifest.chain.meta.catalog, manifest.chain.meta.digests, manifest.sequences]) {
+      if (!insideProject(ref.key)) throw new ChainRefusal("parent_mismatch", `${ref.key}: outside ${projectRoot}`);
+    }
+  }
   const catalog = await readDependency(binding.meta.catalog.key, () => catalogOf(binding.meta.catalog));
+  // 目录必须恰好列出目标点的全部表:漏掉一张"目标点没有增量条目"的表,规划照样成功,恢复时就少装这张表的数据
+  if (catalog.tables.length !== target.manifest.database.tableCount) {
+    throw new ChainRefusal("parent_mismatch", `${binding.meta.catalog.key}: ${catalog.tables.length} tables, manifest says ${target.manifest.database.tableCount}`);
+  }
   const targetOids = new Set(catalog.tables.map((table) => table.oid));
   for (const oid of target.tables.keys()) {
     // 目录决定要建哪些表,但目标点有工件而目录缺表意味着两份元数据不一致。
@@ -228,7 +255,7 @@ export async function planRestore(
   }
 
   const baseCatalog = { key: `${metaRoot}/meta/${baseName}/catalog.json.gz`, sha256: null };
-  let baseOids: Set<number> | undefined;
+  let baseTables: Map<number, { schema: string; name: string }> | undefined;
   for (const { oid } of catalog.tables) {
     let start: PlannedTable["start"] | undefined;
     const replay: PlannedTable["replay"] = [];
@@ -248,10 +275,11 @@ export async function planRestore(
       }
     }
     if (!start) {
-      // v2 的表清单只有名字,按名字判断会把改名或同名重建的表认错。
-      baseOids ??= new Set((await readDependency(baseCatalog.key, () => catalogOf(baseCatalog))).tables.map((t) => t.oid));
-      if (!baseOids.has(oid)) throw new ChainRefusal("missing_start_image", `${target.name}: OID ${oid}`);
-      start = { point: baseName, kind: "base", file: null };
+      // v2 的表清单只有名字,按名字判断会把改名或同名重建的表认错;按 OID 找,同时记下基线时的 schema 和表名
+      baseTables ??= new Map((await readDependency(baseCatalog.key, () => catalogOf(baseCatalog))).tables.map((t) => [t.oid, { schema: t.schema, name: t.name }]));
+      const atBase = baseTables.get(oid);
+      if (!atBase) throw new ChainRefusal("missing_start_image", `${target.name}: OID ${oid}`);
+      start = { point: baseName, kind: "base", baseSchema: atBase.schema, baseName: atBase.name };
       dependOn(base.dump);
     }
     tables.push({ oid, start, replay: replay.reverse() });
@@ -265,9 +293,13 @@ export async function planRestore(
   const auth = target.manifest.auth as { status?: unknown; dump?: FileRef } | null;
   if (auth?.status === "included" && auth.dump) dependOn(auth.dump);
 
+  for (const ref of dependencies.values()) {
+    if (!insideProject(ref.key)) throw new ChainRefusal("parent_mismatch", `${ref.key}: outside ${projectRoot}`);
+  }
+
   for (const status of unavailable) {
     // 基线目录在规划时已读,回放不再下载;如果用它决定了起点,仍要检查其离线状态。
-    const failed = status.failedObjects.find((key) => dependencies.has(key) || (baseOids !== undefined && key === baseCatalog.key));
+    const failed = status.failedObjects.find((key) => dependencies.has(key) || (baseTables !== undefined && key === baseCatalog.key));
     if (failed !== undefined) throw new ChainRefusal("unavailable_dependency", `${status.point}: ${failed}`);
   }
 
