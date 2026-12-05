@@ -68,12 +68,30 @@ function point(name: string, manifest: IncrementalManifest): Point {
   return { name, manifest, tables: new Map(manifest.tables.map((table) => [table.oid, table])) };
 }
 
-function pointNameOf(key: string): string | undefined {
-  const parts = key.split("/");
-  const directory = parts.at(-2);
-  if (parts.at(-4) !== ".incr" || parts.at(-3) !== "staging") return directory;
-  // 托管端能读已提交但未发布的点。状态按 UTC 点名查,尝试令牌只区分上传目录。
-  return /^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)-.+$/.exec(directory ?? "")?.[1];
+/**
+ * key 在项目目录下的路径段。不在项目目录下,或者有空段(`//`)、`.`、`..` 的,一律不认(返回 null):
+ * key 来自桶里的 manifest,规划只读严格落在这个项目目录里的对象
+ */
+export function projectSegments(key: string, projectRoot: string): string[] | null {
+  if (!key.startsWith(`${projectRoot}/`)) return null;
+  const segments = key.slice(projectRoot.length + 1).split("/");
+  return segments.some((segment) => segment === "" || segment === "." || segment === "..") ? null : segments;
+}
+
+/**
+ * 一个点的 manifest 在项目目录下的位置,只认两种布局(和写端一致),"是不是 staging"和点名都从这一处来:
+ * - 已发布:`<点名>/manifest.json`
+ * - 已提交未发布:`.incr/staging/<点名>-<尝试令牌>/<点名>/manifest.json`(staging 下按正常目录的相对路径放)
+ */
+export function locatePoint(key: string, projectRoot: string): { name: string; staged: boolean } | null {
+  const segments = projectSegments(key, projectRoot);
+  if (!segments || segments.at(-1) !== "manifest.json") return null;
+  if (segments.length === 2) return { name: segments[0], staged: false };
+  if (segments.length === 5 && segments[0] === ".incr" && segments[1] === "staging" &&
+      segments[2].startsWith(`${segments[3]}-`) && segments[2].length > segments[3].length + 1) {
+    return { name: segments[3], staged: true };
+  }
+  return null;
 }
 
 function checkSha(actual: string, expected: string, key: string): void {
@@ -141,7 +159,7 @@ function parseAncestor<T>(parse: (text: string) => T, text: string, key: string,
 }
 
 async function readChain(
-  src: ChainSource, target: Point, targetKey: string, metaRoot: string, inside: (key: string) => boolean,
+  src: ChainSource, target: Point, targetKey: string, metaRoot: string, locate: (key: string) => { name: string; staged: boolean } | null,
 ): Promise<{ points: Point[]; base: Manifest; readKeys: string[] }> {
   const binding = target.manifest.chain;
   const points = [target];
@@ -151,14 +169,17 @@ async function readChain(
   for (;;) {
     const parent = child.parent;
     const key = parent.manifestKey;
-    if (keys.has(key) || names.has(parent.name) || pointNameOf(key) !== parent.name ||
+    // manifest 是从桶里来的数据:父引用必须是这个项目目录里一个点的 manifest,读之前就核对
+    const located = locate(key);
+    if (!located) throw new ChainRefusal("parent_mismatch", `${key}: not a point manifest in the trusted project`);
+    if (keys.has(key) || names.has(parent.name) || located.name !== parent.name ||
         (key === binding.base.manifestKey) !== (parent.name === binding.base.name)) {
       throw new ChainRefusal("parent_mismatch", key);
     }
 
-    // manifest 是从桶里来的数据:父引用指向调用方信任的项目目录之外时不读
-    if (!inside(key)) throw new ChainRefusal("parent_mismatch", `${key}: outside the trusted project`);
     const isBase = key === binding.base.manifestKey;
+    // 基线就是那天的全量,只会在正常目录里
+    if (isBase && located.staged) throw new ChainRefusal("parent_mismatch", `${key}: a base is never staged`);
     if (isBase) checkDepth(child.depth, 1, key);
     else if (child.depth <= 1) throw new ChainRefusal("depth_mismatch", key);
 
@@ -213,13 +234,13 @@ export async function planRestore(
   // 与现有写端完全相同的拼法(snapshot-store.ts、worker 的恢复与盘点):空前缀时键以 "/" 开头,不另做猜测
   const projectRoot = `${trusted.prefix}/${trusted.project}`;
   const metaRoot = `${projectRoot}/.incr`;
-  const insideProject = (key: string) => key.startsWith(`${projectRoot}/`) && !key.split("/").some((seg) => seg === "." || seg === "..");
-  if (!insideProject(targetManifestKey)) throw new ChainRefusal("parent_mismatch", `${targetManifestKey}: outside the trusted project`);
-  const targetName = pointNameOf(targetManifestKey);
-  if (!targetName) throw new ChainRefusal("parent_mismatch", targetManifestKey);
+  const insideProject = (key: string) => projectSegments(key, projectRoot) !== null;
+  const locate = (key: string) => locatePoint(key, projectRoot);
+  const located = locate(targetManifestKey);
+  if (!located) throw new ChainRefusal("parent_mismatch", `${targetManifestKey}: not a point manifest in the trusted project`);
+  const targetName = located.name;
   // 提交了还没发布的点在 staging 里,谁都能往那儿写:必须带提交时记下的 sha256 才能拿它当目标
-  const staged = targetManifestKey.slice(projectRoot.length + 1).startsWith(".incr/staging/");
-  if (staged && targetManifestSha256 === null) throw new ChainRefusal("sha_mismatch", `${targetManifestKey}: a staged target needs its committed sha256`);
+  if (located.staged && targetManifestSha256 === null) throw new ChainRefusal("sha_mismatch", `${targetManifestKey}: a staged target needs its committed sha256`);
   const text = await readDependency(targetManifestKey, () => src.readManifestText(targetManifestKey));
   if (targetManifestSha256 !== null) checkSha(hashText(text), targetManifestSha256, targetManifestKey);
   const target = point(targetName, parseAncestor(parseIncrementalManifest, text, targetManifestKey, 3));
@@ -227,7 +248,7 @@ export async function planRestore(
   if (binding.namespace.prefix !== trusted.prefix || binding.namespace.project !== trusted.project) {
     throw new ChainRefusal("parent_mismatch", `${targetManifestKey}: chain bound to another project`);
   }
-  const { points, base, readKeys } = await readChain(src, target, targetManifestKey, metaRoot, insideProject);
+  const { points, base, readKeys } = await readChain(src, target, targetManifestKey, metaRoot, locate);
   // v3 的 Storage 文件按 storage.location.base 定位:必须在这个项目目录下,不能借它读别的项目
   const storageBase = (target.manifest.storage as { location?: { base?: string } } | null)?.location?.base;
   if (storageBase !== undefined && !insideProject(`${storageBase}/`)) {

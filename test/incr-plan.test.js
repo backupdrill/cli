@@ -61,7 +61,8 @@ function makeChain(length, {
   binding.namespace.prefix = objectRoot.split("/").slice(0, -1).join("/");
   const nameAt = (i) => staging && i > 0 ? `2026-01-0${i}T00-00-00-000Z` : pointName(i);
   const keyAt = (i) => locate(staging && i > 0
-    ? `${root}/.incr/staging/${nameAt(i)}-attempt-1/manifest.pending.json`
+    // 和写端一样:staging 下按正常目录的相对路径放
+    ? `${root}/.incr/staging/${nameAt(i)}-attempt-1/${nameAt(i)}/manifest.json`
     : manifestKey(i));
   const baseManifest = {
     schemaVersion: 2, tool: "backupdrill-cli", toolVersion: "1.0.0",
@@ -431,7 +432,7 @@ test("从基线起步的表带上基线时的 schema 和表名,改名后仍能�
 test("the caller's project folder is the only one the planner reads from", async () => {
   // 目标不在信任的项目目录下:一个字节都不读
   const chain = makeChain(3);
-  await refusal(chain.plan(undefined, { prefix: "example", project: "other" }), "parent_mismatch", "outside the trusted project");
+  await refusal(chain.plan(undefined, { prefix: "example", project: "other" }), "parent_mismatch", "not a point manifest in the trusted project");
   assert.deepEqual(chain.manifestReads, []);
   // 链绑定的是另一个项目(目标键在信任目录下,但 manifest 说自己属于别处)
   const foreign = makeChain(3, { changeManifest: (m) => { m.chain.namespace.project = "other"; } });
@@ -490,5 +491,38 @@ test("a table renamed after the base starts from the base under its old name", a
   const chain = makeChain(3, { renameAtBase: { oid: 10, as: { schema: "legacy", name: "old_items" } } });
   const plan = await chain.plan();
   assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", baseSchema: "legacy", baseName: "old_items" });
+});
+
+test("only the two writer layouts name a point; empty segments, dot segments and stray staging paths are refused before reading", async () => {
+  const staged = makeChain(3, { staging: true });
+  const good = staged.keyAt(2);
+  assert.match(good, /\.incr\/staging\/2026-01-02T00-00-00-000Z-attempt-1\/2026-01-02T00-00-00-000Z\/manifest\.json$/);
+  const crafted = [
+    good.replace("/.incr/staging/", "/.incr//staging/"),                    // 重复斜杠
+    good.replace(`${root}/`, `${root}//`),                                    // 项目目录后空段
+    good.replace("/.incr/staging/", "/x/.incr/staging/"),                     // staging 段出现在别处
+    good.replace("-attempt-1/2026-01-02T00-00-00-000Z/", "/"),                // 少了尝试令牌那一层
+    good.replace("2026-01-02T00-00-00-000Z-attempt-1", "2026-01-09T00-00-00-000Z-attempt-1"), // 令牌目录和点名对不上
+    good.replace("2026-01-02T00-00-00-000Z-attempt-1", "2026-01-02T00-00-00-000Z-"),          // 空令牌
+    `${root}/./point-2/manifest.json`,
+    `${root}/point-1/../point-2/manifest.json`,
+    `${root}/point-2/sub/manifest.json`,
+  ];
+  for (const key of crafted) {
+    const reads = [];
+    const src = { readManifestText: async (k) => { reads.push(k); throw Object.assign(new Error(k), { name: "NotFound" }); }, readStatus: async () => null };
+    await assert.rejects(planRestore(src, key, "a".repeat(64), async () => { throw new Error("no catalog"); }, staged.trusted),
+      (error) => error instanceof ChainRefusal && error.reason === "parent_mismatch", key);
+    assert.deepEqual(reads, [], `${key} must not be read`);
+  }
+  // 父引用指向这些位置同样在读之前拒绝
+  for (const bad of crafted.slice(0, 3)) {
+    const chain = makeChain(3, { staging: true, changeManifest: (m, i) => { if (i === 2) m.chain.parent.manifestKey = bad; } });
+    await refusal(chain.plan(), "parent_mismatch", "not a point manifest");
+    assert.ok(!chain.manifestReads.includes(bad));
+  }
+  // 工件 key 里有空段或 .. 也不读
+  const dotted = makeChain(3, { changeManifest: (m, i) => { if (i === 2) m.sequences.key = `${root}/point-2//sequences.sql`; } });
+  await refusal(dotted.plan(null), "parent_mismatch", "outside");
 });
 
