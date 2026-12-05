@@ -1,6 +1,6 @@
 import { spawn, execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { Transform, type Readable } from "node:stream";
+import { PassThrough, Transform, type Readable } from "node:stream";
 import { promisify } from "node:util";
 import type { BackupConfig } from "./config.js";
 import { s3SnapshotStore, type DumpUpload, type SnapshotStore, type SnapshotWriter } from "./snapshot-store.js";
@@ -170,6 +170,32 @@ async function waitAtMost(p: Promise<unknown>, ms: number): Promise<void> {
 }
 
 /**
+ * 增量备份的调用方(托管 worker 的影子期与基线,PRD 增补《大库增量备份》§3.2)给引擎的钩子。不传时备份与之前逐字节一致。
+ */
+export interface IncrementalHooks {
+  /** 调用方已导出并一直持有的快照:主 dump(开了 Auth 时 Auth dump 也是)导入它。快照的生命周期归调用方 */
+  snapshotId: string;
+  /**
+   * 主 dump 字节流的副本(和上传的是同一批字节、同样的顺序),调用方用来在途解析真值,不落盘、不多读源库。
+   * 每次尝试导出都会调用一次;那次失败时交出去的流会带错结束,只有最后一次成功的那份算数。
+   * 不施加背压:调用方必须消费得比上传快(pg_restore 解析每秒数百 MB,远快于网络)
+   */
+  tap?: (copy: Readable) => void;
+  /** 主 dump 最终导入了这个快照(snapshot),还是回退成了普通导出(plain,这份全量不能入链,PRD §3.2) */
+  onDumpMode?: (mode: "snapshot" | "plain") => void;
+}
+
+/** 给一次主 dump 尝试开一个副本流;没有钩子时返回 undefined */
+function openTap(hooks: IncrementalHooks | undefined): PassThrough | undefined {
+  if (!hooks?.tap) return undefined;
+  const copy = new PassThrough();
+  // 副本那一侧出错不能连累备份本身:错误只交给调用方自己的消费者
+  copy.on("error", () => {});
+  hooks.tap(copy);
+  return copy;
+}
+
+/**
  * 流式跑 pg_dump,边写快照边算 sha256 与字节数。返回校验和与大小。
  * onFirstByte:pg_dump 先导入快照才会吐出第一个字节,调用方据此尽早释放导出快照的连接。
  * maxBytes:超过就中止(只用于 auth.dump)。
@@ -190,6 +216,8 @@ async function streamPgDump(opts: {
    * 字节数、sha256、大小上限都按改写后的内容算,和桶里的文件一致。要求同时传 endOnlyOnSuccess
    */
   rewrite?: (stdout: Readable) => Readable;
+  /** 字节流副本(增量备份的在途解析用,见 IncrementalHooks.tap):成功才正常结束,失败带错结束 */
+  tap?: PassThrough;
 }): Promise<{ bytes: number; sha256: string }> {
   const hash = createHash("sha256");
   let bytes = 0;
@@ -198,6 +226,7 @@ async function streamPgDump(opts: {
       if (bytes === 0) opts.onFirstByte?.();
       hash.update(chunk);
       bytes += chunk.length;
+      opts.tap?.write(chunk);
       if (opts.maxBytes !== undefined && bytes > opts.maxBytes) {
         cb(new AuthDumpTooLarge(`archive is larger than ${opts.maxBytes} bytes`));
         return;
@@ -294,7 +323,9 @@ async function streamPgDump(opts: {
     const finished = Promise.all([dumpDone, upload.done]);
     finished.catch(() => {}); // 被叫停后它可能才失败,不能变成没人接的 rejection
     await Promise.race([finished, stopped]);
+    opts.tap?.end();
   } catch (error) {
+    opts.tap?.destroy(error instanceof Error ? error : new Error(String(error)));
     dumpDone.catch(() => {}); // 没走到 Promise.all 时,被杀的 pg_dump 的退出也得有人接住
     dump.kill("SIGKILL");
     meter.destroy();
@@ -366,7 +397,7 @@ type AuthPlan =
  * 决定这次要不要、能不能另外备 Auth。任何"不能"都在这里落成 skipped/failed,不抛错——
  * 主 dump 永远不因 Auth 受影响。返回 dump 时,共享快照已经导出,调用方负责释放。
  */
-async function planAuth(config: BackupConfig, writer: SnapshotWriter, mode: AuthMode): Promise<AuthPlan> {
+async function planAuth(config: BackupConfig, writer: SnapshotWriter, mode: AuthMode, hooks?: IncrementalHooks): Promise<AuthPlan> {
   // 2.11.1 起只有 auth.dump 抹掉待处理 token;schemas 里明写了 auth 时,主 dump 里的 Auth 表还是原样(含 token),
   // 每次备份提醒一句。不管 Auth 备份开没开都提醒:主 dump 的内容和它无关
   if (authInSchemas(config.schemas) === "yes") {
@@ -393,7 +424,7 @@ async function planAuth(config: BackupConfig, writer: SnapshotWriter, mode: Auth
   // 不能让数据库备份陪着等。到点就按"快照不可用"放弃,并立刻断开 Auth 的两条连接
   // (不管它们还在排队还是在跑查询),把连接让给主 dump
   const stop = new AbortController();
-  const prepared = prepareAuthDump(config, writer, mode, stop.signal);
+  const prepared = prepareAuthDump(config, writer, mode, stop.signal, hooks);
   prepared.catch(() => {});
   let deadline: NodeJS.Timeout | undefined;
   const timedOut = new Promise<AuthPlan>((resolve) => {
@@ -412,9 +443,13 @@ async function prepareAuthDump(
   config: BackupConfig,
   writer: SnapshotWriter,
   mode: AuthMode,
-  signal: AbortSignal
+  signal: AbortSignal,
+  hooks?: IncrementalHooks
 ): Promise<AuthPlan> {
-  const shared = await exportSharedSnapshot(config.databaseUrl, signal);
+  // 增量备份的调用方已经导出并持有快照:Auth 和主 dump 都导入它,不另开一个(释放归调用方,这里什么都不做)
+  const shared: SharedSnapshot | null = hooks
+    ? { id: hooks.snapshotId, release: async () => {} }
+    : await exportSharedSnapshot(config.databaseUrl, signal);
   if (!shared) return { kind: "settled", section: authNotDone(mode, "snapshot_unavailable") };
   let inspection: Awaited<ReturnType<typeof inspectAuth>>;
   try {
@@ -457,7 +492,8 @@ async function dumpWithAuth(
   pgDumpBin: string,
   relationBytes: number | null,
   mode: AuthMode,
-  plan: Extract<AuthPlan, { kind: "dump" }>
+  plan: Extract<AuthPlan, { kind: "dump" }>,
+  hooks?: IncrementalHooks
 ): Promise<{ main: { bytes: number; sha256: string }; auth: AuthSection }> {
   const { shared, inspection } = plan;
   let mainStarted = false;
@@ -500,6 +536,7 @@ async function dumpWithAuth(
       pgDumpBin,
       args: mainDumpArgs(config.schemas, shared.id),
       upload: (body) => writer.uploadDump(body, relationBytes),
+      tap: openTap(hooks),
       onFirstByte: () => {
         mainStarted = true;
         clearTimeout(mainStartWatchdog);
@@ -522,13 +559,15 @@ async function dumpWithAuth(
     // 重导再失败,就是今天也会失败的情况,照常报错
     if (!mainStarted) {
       log.warn(`The database dump couldn't start alongside the Auth export (${shortReason(error)}); dumping it the usual way.`);
-      const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes);
+      const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks);
+      hooks?.onDumpMode?.("plain");
       return { main: plain, auth: authNotDone(mode, "snapshot_unavailable") };
     }
     throw error;
   }
 
   clearTimeout(mainStartWatchdog);
+  hooks?.onDumpMode?.("snapshot");
   // 主 dump 已经完成:Auth 两张表通常几秒就导完。万一那边卡住,最多再等这么久就放弃,
   // 不能让整份备份(以及 worker 的串行队列)陪着它挂住。到点就立刻判失败往下走,
   // 不再等 authRun 收尾——卡住的可能正是它
@@ -577,7 +616,8 @@ async function plainDumpAfterAuthReleased(
   config: BackupConfig,
   writer: SnapshotWriter,
   pgDumpBin: string,
-  relationBytes: number | null
+  relationBytes: number | null,
+  hooks?: IncrementalHooks
 ): Promise<{ bytes: number; sha256: string }> {
   const delays = [1000, 3000];
   for (let attempt = 0; ; attempt++) {
@@ -588,6 +628,7 @@ async function plainDumpAfterAuthReleased(
         pgDumpBin,
         args: mainDumpArgs(config.schemas),
         upload: (body) => writer.uploadDump(body, relationBytes),
+        tap: openTap(hooks),
         onFirstByte: () => (started = true),
         endOnlyOnSuccess: true,
         boundedCleanup: true,
@@ -637,11 +678,48 @@ function logAuthOutcome(auth: AuthSection, schemas: string[]): void {
   }
 }
 
+/**
+ * 不备 Auth 时,增量备份的主 dump:导入调用方的快照。一个字节都没写出就失败(多半是导入快照失败)时,
+ * 按今天的方式重导一次,并告诉调用方这份全量没有导入快照、不能入链(PRD §3.2"共享快照建不起来时")。
+ */
+async function dumpUnderCallerSnapshot(
+  config: BackupConfig,
+  writer: SnapshotWriter,
+  pgDumpBin: string,
+  relationBytes: number | null,
+  hooks: IncrementalHooks
+): Promise<{ bytes: number; sha256: string }> {
+  let started = false;
+  try {
+    const result = await streamPgDump({
+      databaseUrl: config.databaseUrl,
+      pgDumpBin,
+      args: mainDumpArgs(config.schemas, hooks.snapshotId),
+      upload: (body) => writer.uploadDump(body, relationBytes),
+      tap: openTap(hooks),
+      onFirstByte: () => (started = true),
+      // 可能重来、写同一个键:失败的这次绝不能正常结束上传,免得晚到的空上传盖掉重来的那份
+      endOnlyOnSuccess: true,
+      boundedCleanup: true,
+    });
+    hooks.onDumpMode?.("snapshot");
+    return result;
+  } catch (error) {
+    if (started) throw error;
+    log.warn(`The database dump couldn't import the incremental snapshot (${shortReason(error)}); dumping it the usual way.`);
+    const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks);
+    hooks.onDumpMode?.("plain");
+    return plain;
+  }
+}
+
 export async function runBackup(
   config: BackupConfig,
   opts: {
     /** 快照写到哪;省略 = config.storage 指的 S3 兼容桶 */
     store?: SnapshotStore;
+    /** 增量备份的调用方用(见 IncrementalHooks);不传时与之前逐字节一致 */
+    incremental?: IncrementalHooks;
   } = {}
 ): Promise<Manifest> {
   // 源身份先于一切传输(评审第 12 轮):①连接串不许带 ?host=/user= 覆盖——否则
@@ -701,16 +779,19 @@ export async function runBackup(
   // Auth 用户另备一份(2.10.0 起,见 auth-backup.ts)。库调用方没传 = 关闭,下面走的就是之前的那条路,
   // 参数、文件、manifest 都和之前一样。共享快照在转储前一刻才导出,尽量少占连接
   const authMode: AuthMode = config.auth ?? "off";
-  const authPlan = await planAuth(config, writer, authMode);
+  const hooks = opts.incremental;
+  const authPlan = await planAuth(config, writer, authMode, hooks);
   let auth: AuthSection | undefined = authPlan.kind === "settled" ? authPlan.section : undefined;
 
   log.step(`Dumping → ${writer.describe("dump.pgcustom")}`);
   let bytes: number;
   let sha256: string;
   if (authPlan.kind === "dump") {
-    const result = await dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, authPlan);
+    const result = await dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, authPlan, hooks);
     ({ bytes, sha256 } = result.main);
     auth = result.auth;
+  } else if (hooks) {
+    ({ bytes, sha256 } = await dumpUnderCallerSnapshot(config, writer, pgDumpBin, db.relationBytes, hooks));
   } else {
     ({ bytes, sha256 } = await streamPgDump({
       databaseUrl: config.databaseUrl,
