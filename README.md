@@ -77,8 +77,8 @@ All recognized variables:
 |---|---|---|
 | `BACKUPDRILL_DATABASE_URL` | Source connection string (falls back to `DATABASE_URL`) | — (required) |
 | `BACKUPDRILL_PROJECT_NAME` | Readable name used in object keys and the manifest | `supabase` |
-| `BACKUPDRILL_SCHEMAS` | Comma-separated schema patterns for the dump. As with `pg_dump --schema`, unquoted ASCII letters fold to lowercase, and `*` and `?` are wildcards outside double quotes. Use `"Sales"` for an exact match, and leave out the database name. A name with a comma can't go in this variable; pass it with `--schema` or the config file's `schemas` array. `manifest.json` records the schema names the patterns matched, with their tables and grants. If nothing matches, or a pattern matches PostgreSQL's own schemas (`pg_catalog`, `information_schema`), the backup stops before it writes anything. If a pattern matches `auth`, `dump.pgcustom` includes the Auth tables in that schema with any pending password-reset and confirmation tokens intact, and BackupDrill skips the separate `auth.dump`. It also skips `auth.dump` unless every matched schema name starts with a lowercase ASCII letter or underscore and contains only those and digits. When BackupDrill writes a separate `auth.dump`, it clears those tokens before upload | `public` |
-| `BACKUPDRILL_AUTH` | Supabase Auth users (`auth.users` + `auth.identities`) go into `auth.dump` next to the database dump whenever the role can read them. `off` skips the separate `auth.dump`; the schema patterns still decide what goes into `dump.pgcustom`. With `on`, a backup that ends up with neither `auth.dump` nor both Auth tables in `dump.pgcustom` exits with code 3, for example when a pattern matches `auth` but `auth.users` or `auth.identities` is missing; the database backup still completes either way. Also `--auth` / `--no-auth`, or `"auth": true/false` in the config file | on when possible |
+| `BACKUPDRILL_SCHEMAS` | Comma-separated `pg_dump --schema` patterns, such as `public,app_*`. See [Choosing schemas](#choosing-schemas) | `public` |
+| `BACKUPDRILL_AUTH` | Supabase Auth users (`auth.users` + `auth.identities`) go into `auth.dump` next to the database dump whenever the role can read them. `off` skips the separate `auth.dump`; the schema patterns still decide what goes into `dump.pgcustom`. With `on`, BackupDrill requires either `auth.dump` or both `auth.users` and `auth.identities` in `dump.pgcustom`. If the database backup succeeds without either, BackupDrill saves it and exits with code 3. Also `--auth` / `--no-auth`, or `"auth": true/false` in the config file | on when possible |
 | `BACKUPDRILL_S3_ENDPOINT` | S3-compatible endpoint (R2/B2/self-hosted; omit for AWS S3) | — |
 | `BACKUPDRILL_S3_REGION` | Destination bucket region | `auto` |
 | `BACKUPDRILL_S3_BUCKET` | Destination bucket | — (required) |
@@ -87,10 +87,18 @@ All recognized variables:
 | `BACKUPDRILL_S3_FORCE_PATH_STYLE` | `true`/`false` — path-style addressing (R2/MinIO) | `true` when an endpoint is set |
 | `BACKUPDRILL_SUPABASE_STORAGE_*` | Storage-file source (endpoint/region/keys/buckets) — see [Backing up Storage files](#backing-up-storage-files-too) | — |
 | `BACKUPDRILL_PG_DUMP` | Path to the `pg_dump` binary to use | `pg_dump` on `PATH` |
-| `BACKUPDRILL_PG_RESTORE` | Path to `pg_restore` (used by `drill` and `restore`) | next to `BACKUPDRILL_PG_DUMP`, else `pg_restore` on `PATH` |
+| `BACKUPDRILL_PG_RESTORE` | Path to `pg_restore` (used by `drill` and `restore`, and by `backup` to check the archive) | next to `BACKUPDRILL_PG_DUMP`, else `pg_restore` on `PATH` |
 | `BACKUPDRILL_PSQL` | Path to `psql`, which `restore` uses for snapshots with Auth users | next to `pg_restore`, else `psql` on `PATH` |
 | `BACKUPDRILL_STATE_DIR` | Where `restore` keeps its record of restores with Auth users, for `--status` and `--finish` | `~/.backupdrill/restores` |
 | `BACKUPDRILL_PING_URL` | Healthchecks.io ping URL for `backup` and `drill` — see [Alerts with Healthchecks.io](#alerts-with-healthchecksio) | — |
+
+### Choosing schemas
+
+`BACKUPDRILL_SCHEMAS` and `--schema` take `pg_dump --schema` patterns. Outside double quotes, ASCII letters become lowercase and `*` and `?` act as wildcards, so `app_*` matches every schema whose name starts with `app_`. To match `Sales` exactly, quote it: `export BACKUPDRILL_SCHEMAS='"Sales"'`. Leave out the database name. A name containing a comma can't go in the variable; use `--schema` or the config file's `schemas` array.
+
+`manifest.json` lists the schemas the patterns matched, with their tables and grants. Before it creates a snapshot, BackupDrill checks that at least one schema matches and that none of them are PostgreSQL system schemas such as `pg_catalog` or `information_schema`. After the dump it checks the archive's table list against the manifest (using `pg_restore`, found next to `pg_dump` or through `BACKUPDRILL_PG_RESTORE`), and fails the backup if they differ, which happens when schemas change while the backup runs.
+
+If your patterns select `auth`, BackupDrill skips `auth.dump` and lets `pg_dump` export the `auth` schema. If `dump.pgcustom` includes `auth.users`, any pending password-reset and confirmation tokens stay intact. BackupDrill also skips `auth.dump` unless every matched schema name starts with a lowercase ASCII letter or `_` and contains only lowercase ASCII letters, digits and `_`. When BackupDrill writes a separate `auth.dump`, it clears those tokens before upload.
 
 ### Config file
 

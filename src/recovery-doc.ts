@@ -52,12 +52,11 @@ const AUTH_NOT_INCLUDED_TEXT: Record<string, string> = {
   no_permission: "the backup role couldn't read every row of the Auth tables",
   no_auth_schema: "the source database has no Supabase auth schema",
   unsupported_destination: "this destination couldn't hold the Auth archive",
-  schemas_include_auth: "the auth schema is part of the database dump",
   // 2.12.1 之前的快照:用了模式写法,算不清选中了哪些 schema
   schemas_not_plain:
     "the schema list used a pattern or a quoted name; the Auth users are in the database dump only if one of those patterns matched auth",
   schema_names_not_plain:
-    "a backed-up schema name wasn't a plain lowercase identifier, so BackupDrill didn't write a separate Auth archive, and auth wasn't among the backed-up schemas",
+    "the main dump excluded `auth`, and a selected schema name fell outside the naming rule for `auth.dump`. Names must start with a lowercase ASCII letter or `_`. The rest can contain lowercase ASCII letters, digits, or `_`",
   too_large: "the Auth archive was larger than 2 GiB",
   snapshot_unavailable: "a consistent snapshot for the Auth export couldn't be set up",
 };
@@ -98,7 +97,10 @@ export function authRecoveryText(manifest: Manifest, place: RecoveryDocPlace): A
     ? `- **Supabase Auth users**: ${authListing}
   (pg_dump custom format, ${mb(auth.dump!.bytes)} MB, sha256 \`${auth.dump!.sha256}\`) — ${auth.rows!.users.toLocaleString("en-US")} users, ${auth.rows!.identities.toLocaleString("en-US")} sign-in identities
 `
-    : manifest.auth
+    : manifest.auth?.reason === "schemas_include_auth"
+      ? `- **Supabase Auth users**: in the database dump with the rest of the \`auth\` schema, not in a separate \`auth.dump\`
+`
+      : manifest.auth
       ? `- **Supabase Auth users**: not in this snapshot (${AUTH_NOT_INCLUDED_TEXT[manifest.auth.reason ?? ""] ?? markdownCode(manifest.auth.reason ?? "not captured")})
 `
       : "";
@@ -227,7 +229,9 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
   const storage = manifest.storage;
   // 授权 SQL 里有取自源库的 schema 和对象名,可能带反引号:围栏比 SQL 里最长的一串反引号还长,名字关不掉它
   const grantsSql = recoveryGrantsSql(db);
-  const sqlFence = "`".repeat(Math.max(3, ...[...grantsSql.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+  let longestBacktickRun = 0;
+  for (const run of grantsSql.matchAll(/`+/g)) longestBacktickRun = Math.max(longestBacktickRun, run[0].length);
+  const sqlFence = "`".repeat(Math.max(3, longestBacktickRun + 1));
   const mb = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
   // 归档格式跟随 dump 工具版本(允许比服务端新):pg_restore 必须 ≥ 两者较大值,
   // 只按服务端版本指引会让 PG17 的 pg_restore 读不了 PG18 pg_dump 写的归档。

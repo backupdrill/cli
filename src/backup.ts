@@ -1,4 +1,5 @@
 import { spawn, execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { Transform, type Readable } from "node:stream";
 import { promisify } from "node:util";
@@ -14,6 +15,7 @@ import {
   inspectAuth,
   manualAuthObjects,
   plainSchemaName,
+  quotedName,
   redactValues,
   type AuthMode,
   type SharedSnapshot,
@@ -24,7 +26,7 @@ import { inspectBucketAttrs } from "./storage-catalog.js";
 import { projectRefOf, refFromStorageEndpoint, assertNoHostOverride } from "./restore-engine.js";
 import { log } from "./log.js";
 import { TOOL_VERSION } from "./version.js";
-import { parsePgDumpMajor } from "./pgbin.js";
+import { parsePgDumpMajor, resolvePgRestoreBin } from "./pgbin.js";
 import { relationBytes } from "./estimate.js";
 import { captureIdentifiedGrants, grantsHeldThroughout, type IdentifiedGrants } from "./grants.js";
 import { resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
@@ -76,6 +78,10 @@ interface DbFacts {
   /** 主 dump 会带上的 Auth 表(auth.users / auth.identities 里的哪几张);auth 不在 schemas 里时为空 */
   authTablesDumped: string[];
   tables: TableStat[];
+  /** 每张表的 OID,以及它是不是扩展的成员(pg_dump 不导出扩展成员的表定义);拿来和归档目录对照,不进 manifest */
+  tableOids: Array<{ oid: string; extensionMember: boolean }>;
+  /** 源库的字符编码:pg_dump 默认按它读命令行里的模式 */
+  serverEncoding: string;
   extensions: ExtensionInfo[];
   /** 要转储的表的磁盘占用;量不出来时为 null(只影响分片大小,不影响备份本身) */
   relationBytes: number | null;
@@ -107,11 +113,15 @@ async function inspectDatabase(
     // 用同一查询——两端口径不同曾导致含 matview 的库演练必然误报 FAIL。
     // 行数估算仍取 n_live_tup(planner 统计);分区父表本身不存行,天然为 0。
     const tables = await client.query<{
+      oid: string;
+      extension_member: boolean;
       schema: string;
       name: string;
       estimated_rows: string;
     }>(
-      `select n.nspname as schema, c.relname as name,
+      `select c.oid::text as oid, n.nspname as schema, c.relname as name,
+              exists (select 1 from pg_depend d
+                       where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e') as extension_member,
               coalesce(s.n_live_tup, 0) as estimated_rows
          from pg_class c
          join pg_namespace n on n.oid = c.relnamespace
@@ -122,14 +132,15 @@ async function inspectDatabase(
       [schemas]
     );
     // 备份范围带上 auth 时,两张 Auth 表会不会进主 dump 决定这次算不算备了 Auth 用户(见 planAuth)。
-    // 和 inspectAuth 同一口径:按名字查普通表或分区表,物化视图不算;扩展自己的表 pg_dump 不导出,也不算
+    // 只算普通表:分区表的行在各个分区里,分区可以建在备份范围之外的 schema,pg_dump 只按 schema 导出;
+    // 扩展自己的表 pg_dump 不导出,也不算。Supabase 的这两张表都是普通表
     const authTablesDumped = schemas.includes("auth")
       ? (
           await client.query<{ name: string }>(
             `select c.relname as name
                from pg_class c
                join pg_namespace n on n.oid = c.relnamespace
-              where n.nspname = 'auth' and c.relname = any($1::text[]) and c.relkind in ('r', 'p')
+              where n.nspname = 'auth' and c.relname = any($1::text[]) and c.relkind = 'r'
                 and not exists (select 1 from pg_depend d
                                  where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')`,
             [[...AUTH_TABLES]]
@@ -160,6 +171,8 @@ async function inspectDatabase(
       serverVersionNum: Number(versionNum.rows[0].server_version_num),
       schemas,
       authTablesDumped,
+      tableOids: tables.rows.map((r) => ({ oid: r.oid, extensionMember: r.extension_member })),
+      serverEncoding: (await client.query<{ server_encoding: string }>("show server_encoding")).rows[0].server_encoding,
       tables: tables.rows.map((r) => ({
         schema: r.schema,
         name: r.name,
@@ -183,18 +196,70 @@ async function readSchemaNames(databaseUrl: string, patterns: string[]): Promise
 }
 
 /**
- * pg_dump 按客户端编码读命令行里的模式,BackupDrill 的连接用 UTF-8。PGCLIENTENCODING 设成别的编码、
- * 模式里又有非 ASCII 字符时,两边匹配到的 schema 可能不一样,manifest 就对不上转储:动手之前拦下
+ * pg_dump 按客户端编码读命令行里的模式(没设 PGCLIENTENCODING 时就是源库的编码),BackupDrill 的连接用 UTF-8。
+ * 两边不是同一种编码、模式里又有非 ASCII 字符时,匹配到的 schema 可能不一样,manifest 就对不上转储:动手之前拦下
  */
-function assertPatternsReadAlike(patterns: string[]): void {
-  const encoding = process.env.PGCLIENTENCODING?.trim();
-  if (!encoding || /^(utf-?8|unicode)$/i.test(encoding)) return;
+function assertPatternsReadAlike(patterns: string[], serverEncoding: string): void {
+  const fromEnv = process.env.PGCLIENTENCODING?.trim();
+  const encoding = fromEnv || serverEncoding;
+  if (/^(utf-?8|unicode)$/i.test(encoding)) return;
   const nonAscii = patterns.filter((p) => /[^\x00-\x7f]/.test(p));
   if (nonAscii.length) {
     throw new Error(
-      `PGCLIENTENCODING is ${JSON.stringify(encoding)}, so pg_dump would read the schema pattern(s) ` +
-        `${nonAscii.map((p) => JSON.stringify(p)).join(", ")} differently from BackupDrill. ` +
-        `Unset PGCLIENTENCODING or set it to UTF8.`
+      `pg_dump would read the schema pattern(s) ${nonAscii.map((p) => JSON.stringify(p)).join(", ")} as ${encoding} ` +
+        `(${fromEnv ? "PGCLIENTENCODING" : "the database's encoding"}), not UTF-8, so it could select different schemas ` +
+        `than BackupDrill records. Use ASCII patterns${fromEnv ? ", or unset PGCLIENTENCODING or set it to UTF8" : ""}.`
+    );
+  }
+}
+
+/**
+ * 归档目录(`pg_restore --list`)和 manifest 对得上:manifest 记的每张表(扩展成员除外,pg_dump 不导出它们)
+ * 都在归档里,归档里也没有落在备份范围之外的表。按 OID 比,不看名字:转储期间改了名、又改回去的 schema
+ * 在两次解析里看着一样,在归档里却会缺表。对不上就让备份失败,不写 manifest
+ */
+async function assertDumpMatchesManifest(databaseUrl: string, toc: string, db: DbFacts): Promise<void> {
+  const inArchive = new Set<string>();
+  for (const line of toc.split("\n")) {
+    const match = line.match(/^\d+; 1259 (\d+) (?:TABLE|MATERIALIZED VIEW) /);
+    if (match) inArchive.add(match[1]);
+  }
+  const key = (schema: string, name: string) => `${schema}\u0000${name}`;
+  const known = new Set(db.tableOids.map((t) => t.oid));
+  const extra = [...inArchive].filter((oid) => !known.has(oid));
+  // 归档里多出来的表现在叫什么。在备份范围内的不算问题(转储期间新建的,或删了又建的同名表);
+  // 范围之外的才说明 pg_dump 选中的 schema 和记下的不一样
+  let extraNow: Array<{ schema: string; name: string }> = [];
+  if (extra.length) {
+    const client = await connectPg(databaseUrl);
+    try {
+      extraNow = (
+        await client.query<{ schema: string; name: string }>(
+          `select n.nspname as schema, c.relname as name
+             from pg_class c join pg_namespace n on n.oid = c.relnamespace
+            where c.oid = any($1::oid[]) order by 1, 2`,
+          [extra]
+        )
+      ).rows;
+    } finally {
+      await client.end();
+    }
+  }
+  const outside = extraNow.filter((r) => !db.schemas.includes(r.schema)).map((r) => quotedName(`${r.schema}.${r.name}`));
+  // manifest 按名字记表:原来那张被删了、归档里是同名的新表,manifest 说的仍然是对的
+  const recreated = new Set(extraNow.map((r) => key(r.schema, r.name)));
+  const missing = db.tableOids.flatMap((t, i) => {
+    const { schema, name } = db.tables[i];
+    if (t.extensionMember || inArchive.has(t.oid) || recreated.has(key(schema, name))) return [];
+    return [quotedName(`${schema}.${name}`)];
+  });
+  if (missing.length || outside.length) {
+    const show = (names: string[]) => names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "");
+    throw new Error(
+      "The dump doesn't hold what this backup recorded for it" +
+        (missing.length ? ` (missing: ${show(missing)})` : "") +
+        (outside.length ? ` (from schemas outside the backup: ${show(outside)})` : "") +
+        ". Tables or schemas probably changed while the backup ran. Run the backup again."
     );
   }
 }
@@ -239,6 +304,66 @@ async function waitAtMost(p: Promise<unknown>, ms: number): Promise<void> {
  * onFirstByte:pg_dump 先导入快照才会吐出第一个字节,调用方据此尽早释放导出快照的连接。
  * maxBytes:超过就中止(只用于 auth.dump)。
  */
+interface MainDumpResult {
+  bytes: number;
+  sha256: string;
+  /** listContents 时:`pg_restore --list` 读出的归档目录;读不了为 null */
+  toc?: string | null;
+}
+
+/**
+ * 把 pg_dump 的输出同时交给 `pg_restore --list`。不等它(不管背压):它读完开头的目录就退出,之后的写入直接丢掉。
+ * 找不到 pg_restore、版本读不了这个归档,都只是"没核对",由调用方决定怎么说
+ */
+function startTocLister(): { write: (chunk: Buffer) => void; stop: () => void; finish: () => Promise<string | null> } {
+  // 从 BACKUPDRILL_PG_DUMP 同目录推出来的路径不存在时(比如它指向一个包装脚本),退回 PATH 上的 pg_restore
+  const resolved = resolvePgRestoreBin();
+  const bin =
+    !process.env.BACKUPDRILL_PG_RESTORE && resolved.includes("/") && !existsSync(resolved) ? "pg_restore" : resolved;
+  const proc = spawn(bin, ["--list"], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, LC_ALL: "C" } });
+  let open = true;
+  let out = "";
+  let errText = "";
+  let tocListError = "";
+  proc.stdout.on("data", (d: Buffer) => (out += d.toString()));
+  proc.stderr.on("data", (d: Buffer) => (errText += d.toString()));
+  proc.stdin.on("error", () => (open = false)); // 读完目录就退出了,之后写会 EPIPE
+  const done = new Promise<string | null>((resolve) => {
+    proc.on("error", (error: NodeJS.ErrnoException) => {
+      open = false;
+      tocListError = error.code === "ENOENT" ? "not found" : error.message;
+      resolve(null);
+    });
+    proc.on("close", (code) => {
+      open = false;
+      if (code !== 0 && !tocListError) tocListError = errText.trim().split("\n")[0] || `pg_restore exited with code ${code}`;
+      resolve(code === 0 ? out : null);
+    });
+  });
+  return {
+    write: (chunk) => {
+      if (open && proc.stdin.writable) proc.stdin.write(chunk);
+    },
+    stop: () => {
+      open = false;
+      proc.kill("SIGKILL");
+    },
+    finish: async () => {
+      if (proc.stdin.writable) proc.stdin.end();
+      // 正常情况下它早就退出了;归档一字节都没有之类的怪情况也不能挂住备份
+      const listing = await Promise.race([done, new Promise<null>((r) => setTimeout(() => r(null), 30_000).unref())]);
+      if (listing === null) {
+        proc.kill("SIGKILL");
+        log.warn(
+          `Couldn't read the dump's table list with ${bin} (${tocListError || "not found or no answer"}), ` +
+            `so this backup's manifest wasn't checked against the dump. Install pg_restore next to pg_dump, or set BACKUPDRILL_PG_RESTORE.`
+        );
+      }
+      return listing;
+    },
+  };
+}
+
 async function streamPgDump(opts: {
   databaseUrl: string;
   pgDumpBin: string;
@@ -255,14 +380,21 @@ async function streamPgDump(opts: {
    * 字节数、sha256、大小上限都按改写后的内容算,和桶里的文件一致。要求同时传 endOnlyOnSuccess
    */
   rewrite?: (stdout: Readable) => Readable;
-}): Promise<{ bytes: number; sha256: string }> {
+  /**
+   * 主 dump 用:边上传边把同一份字节交给 `pg_restore --list`,读出归档的目录(custom 格式的目录在最前面,
+   * 读完它 pg_restore 就退出,不用等也不用落盘)。结果放在 toc 里;pg_restore 找不到或读不了时为 null
+   */
+  listContents?: boolean;
+}): Promise<MainDumpResult> {
   const hash = createHash("sha256");
   let bytes = 0;
+  const lister = opts.listContents ? startTocLister() : null;
   const meter = new Transform({
     transform(chunk: Buffer, _enc, cb) {
       if (bytes === 0) opts.onFirstByte?.();
       hash.update(chunk);
       bytes += chunk.length;
+      lister?.write(chunk);
       if (opts.maxBytes !== undefined && bytes > opts.maxBytes) {
         cb(new AuthDumpTooLarge(`archive is larger than ${opts.maxBytes} bytes`));
         return;
@@ -360,6 +492,7 @@ async function streamPgDump(opts: {
     finished.catch(() => {}); // 被叫停后它可能才失败,不能变成没人接的 rejection
     await Promise.race([finished, stopped]);
   } catch (error) {
+    lister?.stop();
     dumpDone.catch(() => {}); // 没走到 Promise.all 时,被杀的 pg_dump 的退出也得有人接住
     dump.kill("SIGKILL");
     meter.destroy();
@@ -378,7 +511,7 @@ async function streamPgDump(opts: {
     opts.signal?.removeEventListener("abort", onAbort);
   }
 
-  return { bytes, sha256: hash.digest("hex") };
+  return { bytes, sha256: hash.digest("hex"), ...(lister ? { toc: await lister.finish() } : {}) };
 }
 
 type ReadableAuth = Extract<Awaited<ReturnType<typeof inspectAuth>>, { readable: true }>;
@@ -539,7 +672,7 @@ async function dumpWithAuth(
   relationBytes: number | null,
   mode: AuthMode,
   plan: Extract<AuthPlan, { kind: "dump" }>
-): Promise<{ main: { bytes: number; sha256: string }; auth: AuthSection }> {
+): Promise<{ main: MainDumpResult; auth: AuthSection }> {
   const { shared, inspection } = plan;
   let mainStarted = false;
   let markMainStarted!: () => void;
@@ -574,12 +707,13 @@ async function dumpWithAuth(
     void shared.release();
   }, AUTH_TIMEOUTS.mainStartGraceMs);
 
-  let main: { bytes: number; sha256: string };
+  let main: MainDumpResult;
   try {
     main = await streamPgDump({
       databaseUrl: config.databaseUrl,
       pgDumpBin,
       args: mainDumpArgs(config.schemas, shared.id),
+      listContents: true,
       upload: (body) => writer.uploadDump(body, relationBytes),
       onFirstByte: () => {
         mainStarted = true;
@@ -659,7 +793,7 @@ async function plainDumpAfterAuthReleased(
   writer: SnapshotWriter,
   pgDumpBin: string,
   relationBytes: number | null
-): Promise<{ bytes: number; sha256: string }> {
+): Promise<MainDumpResult> {
   const delays = [1000, 3000];
   for (let attempt = 0; ; attempt++) {
     let started = false;
@@ -668,6 +802,7 @@ async function plainDumpAfterAuthReleased(
         databaseUrl: config.databaseUrl,
         pgDumpBin,
         args: mainDumpArgs(config.schemas),
+        listContents: true,
         upload: (body) => writer.uploadDump(body, relationBytes),
         onFirstByte: () => (started = true),
         endOnlyOnSuccess: true,
@@ -752,8 +887,8 @@ export async function runBackup(
   const pgDumpBin = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
 
   log.step("Inspecting database…");
-  assertPatternsReadAlike(config.schemas);
   const db = await inspectDatabase(config.databaseUrl, config.schemas);
+  assertPatternsReadAlike(config.schemas, db.serverEncoding);
   // 授权、Auth 判断、manifest 用解析出来的 schema 名字;pg_dump 拿原样的模式(见 schema-patterns.ts)
   const serverMajor = majorOf(db.serverVersionNum);
   log.ok(
@@ -798,15 +933,17 @@ export async function runBackup(
   log.step(`Dumping → ${writer.describe("dump.pgcustom")}`);
   let bytes: number;
   let sha256: string;
+  let toc: string | null | undefined;
   if (authPlan.kind === "dump") {
     const result = await dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, authPlan);
-    ({ bytes, sha256 } = result.main);
+    ({ bytes, sha256, toc } = result.main);
     auth = result.auth;
   } else {
-    ({ bytes, sha256 } = await streamPgDump({
+    ({ bytes, sha256, toc } = await streamPgDump({
       databaseUrl: config.databaseUrl,
       pgDumpBin,
       args: mainDumpArgs(config.schemas),
+      listContents: true,
       upload: (body) => writer.uploadDump(body, db.relationBytes),
     }));
   }
@@ -823,6 +960,7 @@ export async function runBackup(
         `so this snapshot's manifest might not match its dump. Run the backup again.`
     );
   }
+  if (toc) await assertDumpMatchesManifest(config.databaseUrl, toc, db);
   const grants = grantsHeldThroughout(grantsBeforeDump, await readGrants(config.databaseUrl, db.schemas));
 
   // Storage 文件同步(源配置存在才做;否则只备数据库)。2.12.0 起 Storage 失败不拖累数据库:

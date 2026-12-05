@@ -442,6 +442,9 @@ function dollarQuoteTag(base: string, contents: string[]): string {
 }
 
 function sqlLiteral(value: string): string {
+  // 名字可能取自源库(schema 名),什么字符都可能有。有反斜杠时用 E'' 写法并把反斜杠加倍:
+  // 它的含义不随会话的 standard_conforming_strings 变,不会被读成转义序列
+  if (value.includes("\\")) return `E'${value.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
   return `'${value.replace(/'/g, "''")}'`;
 }
 

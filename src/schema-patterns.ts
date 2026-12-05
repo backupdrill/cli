@@ -94,8 +94,8 @@ export async function resolveSchemaPatterns(client: Client, patterns: string[]):
   const system = names.filter(isSystemSchema);
   if (system.length) {
     throw new Error(
-      `The schema patterns select PostgreSQL's own schemas (${schemaNamesText(system)}), ` +
-        `and a backup that holds them can't be restored. List your schemas by name, or narrow the wildcard.`
+      `Your schema patterns match PostgreSQL system schemas (${schemaNamesText(system)}). ` +
+        `List the schemas you want by name or narrow your patterns to leave these out.`
     );
   }
   if (names.length === 0) {

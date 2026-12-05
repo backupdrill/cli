@@ -139,7 +139,7 @@ test("RECOVERY.md: an Auth backup skipped for a non-plain schema name doesn't cl
   // 2.12.1 之前的快照:用了模式写法,主 dump 里可能有 auth,说法照旧
   assert.match(notPlain, /only if one of those patterns matched auth/);
   const notPlainName = renderRecoveryDoc({ ...baseManifest(), auth: { status: "skipped", reason: "schema_names_not_plain" } }, ctx);
-  assert.match(notPlainName, /schema name wasn't a plain lowercase identifier, so BackupDrill didn't write a separate Auth archive, and auth wasn't among the backed-up schemas/);
+  assert.match(notPlainName, /the main dump excluded `auth`, and a selected schema name fell outside the naming rule for `auth.dump`/);
   assert.doesNotMatch(notPlain, /the auth schema is part of the database dump/);
   const included = renderRecoveryDoc(
     { ...baseManifest(), auth: { ...includedAuth(), passwordHashes: { none: 1, portable: 1, encrypted: 0, unrecognized: 2 } } },
@@ -286,6 +286,15 @@ test(
       await sql(admin, "create database extowned");
       const extOwnedUrl = `postgresql://postgres:pw@127.0.0.1:${port}/extowned`;
       await sql(extOwnedUrl, `${AUTH_DDL}; create extension citext; alter extension citext add table auth.identities;`);
+      await sql(admin, "create database partitioned");
+      const partitionedUrl = `postgresql://postgres:pw@127.0.0.1:${port}/partitioned`;
+      await sql(
+        partitionedUrl,
+        `create schema auth; create schema elsewhere;
+         create table auth.users (id uuid not null) partition by hash (id);
+         create table elsewhere.users_p0 partition of auth.users for values with (modulus 1, remainder 0);
+         create table auth.identities (id uuid);`
+      );
       const okUrl = `postgresql://reader_ok:r@127.0.0.1:${port}/postgres`;
       const noRlsUrl = `postgresql://reader_norls:r@127.0.0.1:${port}/postgres`;
       const plainUrl = `postgresql://postgres:pw@127.0.0.1:${port}/plain`;
@@ -479,7 +488,7 @@ test(
           withEnv({ BACKUPDRILL_PG_DUMP: wrapper }, () =>
             runBackup({ projectName: "star", schemas: ["*"], databaseUrl: okUrl, auth: "default" }, { store: mem.store })
           ),
-          /select PostgreSQL's own schemas \(.*pg_catalog.*\), and a backup that holds them can't be restored/
+          /Your schema patterns match PostgreSQL system schemas \(.*pg_catalog.*\)\. List the schemas you want by name/
         );
         assert.deepEqual([...mem.files.keys()], []);
       });
@@ -499,6 +508,9 @@ test(
         // auth.identities 归扩展所有:pg_dump 不导出它,主 dump 里的 Auth 用户不全
         const owned = await run("ext-owned-on", { databaseUrl: extOwnedUrl, auth: "on", schemas: ["public", "auth"] });
         assert.deepEqual(owned.manifest.auth, { status: "failed", reason: "no_auth_schema" });
+        // auth.users 是分区表:行在分区里,分区不一定在备份范围里,不算备上
+        const parted = await run("partitioned-on", { databaseUrl: partitionedUrl, auth: "on", schemas: ["public", "auth"] });
+        assert.deepEqual(parted.manifest.auth, { status: "failed", reason: "no_auth_schema" });
         // 两张表都在主 dump 里:Auth 用户备上了,不算失败
         const sure = await run("auth-on", { databaseUrl: okUrl, auth: "on", schemas: ["public", "auth"] });
         assert.deepEqual(sure.manifest.auth, { status: "skipped", reason: "schemas_include_auth" }, "auth is in the main dump");

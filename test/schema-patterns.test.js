@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import pg from "pg";
 import { runBackup } from "../dist/backup.js";
 import { readableMemoryStore, sql, startPostgres } from "./auth-fixtures.js";
 
@@ -246,7 +247,7 @@ test(
         const { created, store } = countingStore();
         await assert.rejects(
           runBackup({ projectName: "system", databaseUrl: url, schemas: ["public", "information_*"] }, { store }),
-          /select PostgreSQL's own schemas \(information_schema\)/
+          /Your schema patterns match PostgreSQL system schemas \(information_schema\)/
         );
         assert.equal(created(), 0);
       });
@@ -278,13 +279,71 @@ test(
         }
       });
 
+      await t.test("a schema renamed away and back while pg_dump runs: the dump's table list catches it", {
+        skip: canRunPsql ? false : "requires psql",
+      }, async () => {
+        // 改名发生在解析之后、pg_dump 取快照之前,pg_dump 跑完再改回来:前后两次解析一样,归档里却没有 app_two
+        const wrapper = join(work, "pg_dump_away_and_back");
+        writeFileSync(
+          wrapper,
+          `#!/bin/sh\ncase "$*" in *--schema=*) psql "${url}" -q -c "alter schema app_two rename to zz_two" >/dev/null ;; esac\n` +
+            `"${realPgDump}" "$@"\nstatus=$?\n` +
+            `case "$*" in *--schema=*) psql "${url}" -q -c "alter schema zz_two rename to app_two" >/dev/null ;; esac\nexit $status\n`
+        );
+        chmodSync(wrapper, 0o755);
+        const { mem, store } = countingStore();
+        await assert.rejects(
+          withEnv({ BACKUPDRILL_PG_DUMP: wrapper, BACKUPDRILL_PG_RESTORE: pgRestore }, () =>
+            runBackup({ projectName: "away-and-back", databaseUrl: url, schemas: ["APP_*"] }, { store })
+          ),
+          /The dump doesn't hold what this backup recorded for it \(missing: "app_two\.t2"\)\. Tables or schemas probably changed while the backup ran/
+        );
+        assert.equal(mem.manifest(), undefined, "no manifest written");
+      });
+
+      await t.test("a table that belongs to an extension isn't dumped by pg_dump and doesn't fail the check", async () => {
+        await sql(url, "create extension if not exists citext; create schema extmember; create table extmember.owned (x int); alter extension citext add table extmember.owned; create table extmember.mine (x int);");
+        const { store } = countingStore();
+        const manifest = await runBackup({ projectName: "ext", databaseUrl: url, schemas: ["extmember"] }, { store });
+        assert.deepEqual(manifest.database.tables.map((tbl) => tbl.name).sort(), ["mine", "owned"]);
+      });
+
+      await t.test("grant SQL in RECOVERY.md keeps a backslash in a schema name literal, whatever standard_conforming_strings is", async () => {
+        const { recoveryGrantsSql } = await import("../dist/grants.js");
+        const name = "a\\b'c\\n";
+        const grantsSql = recoveryGrantsSql({ schemas: [name], grants: [] });
+        const literal = grantsSql.match(/array\[(.*?)\]::text\[\]/)[1];
+        for (const setting of ["on", "off"]) {
+          const client = new pg.Client({ connectionString: url });
+          await client.connect();
+          try {
+            await client.query(`set standard_conforming_strings = ${setting}`);
+            const { rows } = await client.query(`select (${literal})::text as v`);
+            assert.equal(rows[0].v, name, setting);
+          } finally {
+            await client.end();
+          }
+        }
+      });
+
+      await t.test("a non-ASCII pattern on a LATIN1 database: refused before anything is written", async () => {
+        await sql(url, "create database latin1db encoding 'LATIN1' lc_collate 'C' lc_ctype 'C' template template0");
+        const latinUrl = `postgresql://postgres:pw@127.0.0.1:${port}/latin1db`;
+        const { created, store } = countingStore();
+        await assert.rejects(
+          runBackup({ projectName: "latin1db", databaseUrl: latinUrl, schemas: ["public", "café_*"] }, { store }),
+          /pg_dump would read the schema pattern\(s\) "café_\*" as LATIN1 \(the database's encoding\), not UTF-8/
+        );
+        assert.equal(created(), 0);
+      });
+
       await t.test("a non-ASCII pattern with a non-UTF-8 PGCLIENTENCODING: refused before anything is written", async () => {
         const { created, store } = countingStore();
         await assert.rejects(
           withEnv({ PGCLIENTENCODING: "LATIN1" }, () =>
             runBackup({ projectName: "latin1", databaseUrl: url, schemas: ["public", "café_*"] }, { store })
           ),
-          /PGCLIENTENCODING is "LATIN1", so pg_dump would read the schema pattern\(s\) "café_\*" differently/
+          /pg_dump would read the schema pattern\(s\) "café_\*" as LATIN1 \(PGCLIENTENCODING\), not UTF-8/
         );
         assert.equal(created(), 0);
         // ASCII 模式不受客户端编码影响,照常备份
@@ -331,6 +390,54 @@ test(
         );
         assert.equal(created(), 0, "no snapshot started");
       }
+    } finally {
+      for (const id of ids) await x("docker", ["rm", "-f", "-v", id]).catch(() => {});
+    }
+  }
+);
+
+test(
+  "restore of a quoted schema: the empty-target check and the grant replay use the resolved name",
+  { skip: canRun ? false : "requires Docker + pg_dump + pg_restore", timeout: 240_000 },
+  async () => {
+    const ids = [];
+    try {
+      const [sourcePort, targetPort] = await Promise.all([startPostgres(ids), startPostgres(ids)]);
+      const sourceUrl = `postgresql://postgres:pw@127.0.0.1:${sourcePort}/postgres`;
+      const targetUrl = `postgresql://postgres:pw@localhost:${targetPort}/postgres`;
+      const roles = "create role anon nologin; create role authenticated nologin; create role service_role nologin;";
+      await sql(
+        sourceUrl,
+        `${roles}
+         create schema "Sales"; create table "Sales".orders (id int primary key, total int);
+         insert into "Sales".orders values (1, 10), (2, 20);
+         grant usage on schema "Sales" to anon; grant select on "Sales".orders to anon;`
+      );
+      await sql(targetUrl, roles);
+      const { mem, store } = countingStore();
+      const manifest = await runBackup({ projectName: "sales", databaseUrl: sourceUrl, schemas: ['"Sales"'] }, { store });
+      assert.deepEqual(manifest.database.schemas, ["Sales"]);
+
+      const { runRestore } = await import("../dist/restore.js");
+      const config = { databaseUrl: sourceUrl, projectName: "sales", schemas: ['"Sales"'], storage: { bucket: "unused" } };
+      const restore = () => runRestore(config, { store: mem.store, targetDatabaseUrl: targetUrl, confirmTarget: "localhost" });
+
+      // 目标的 "Sales" 里已经有东西:按解析出的真实名字查,拦下来
+      await sql(targetUrl, `create schema "Sales"; create table "Sales".leftover (x int);`);
+      await assert.rejects(restore(), /target schema\(s\) "Sales" contain 1 existing object\(s\)/);
+      await sql(targetUrl, `drop schema "Sales" cascade`);
+
+      const done = await restore();
+      assert.equal(done.restoredToDatabase, true);
+      const rows = await sql(targetUrl, `select count(*)::int as n from "Sales".orders`);
+      assert.equal(rows.rows[0].n, 2);
+      const granted = await sql(
+        targetUrl,
+        `select has_schema_privilege('anon', 'Sales', 'USAGE') as usage,
+                has_table_privilege('anon', '"Sales".orders', 'SELECT') as can_select,
+                has_table_privilege('authenticated', '"Sales".orders', 'SELECT') as other_role`
+      );
+      assert.deepEqual(granted.rows[0], { usage: true, can_select: true, other_role: false });
     } finally {
       for (const id of ids) await x("docker", ["rm", "-f", "-v", id]).catch(() => {});
     }
