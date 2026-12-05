@@ -116,39 +116,3 @@ export async function resolveSchemaPatterns(client: Client, patterns: string[]):
 export function schemaNamesText(names: string[]): string {
   return names.map((name) => (/^[a-z_][a-z0-9_]*$/.test(name) ? name : quotedName(name))).join(", ");
 }
-
-/**
- * pg_dump 按它那条连接的客户端编码读命令行里的模式,BackupDrill 自己的连接用 UTF-8。两边编码不同、模式里又有
- * 非 ASCII 字符时,匹配到的 schema 可能不一样,manifest 就对不上转储:动手之前拦下(backup 和 estimate 都查)。
- * libpq 取客户端编码的顺序:连接串里的 client_encoding,其次 PGCLIENTENCODING;都没有时 options / PGOPTIONS
- * 里的 `-c client_encoding=` 会在服务端生效,再没有就是源库的编码。拿不准的(auto、写了好几处)一律算作可能不是 UTF-8
- */
-export function assertPatternsReadAlike(patterns: string[], serverEncoding: string, databaseUrl: string): void {
-  const nonAscii = patterns.filter((p) => /[^\x00-\x7f]/.test(p));
-  if (!nonAscii.length) return;
-  let params: URLSearchParams | null = null;
-  try {
-    params = new URL(databaseUrl).searchParams;
-  } catch {
-    // 不是 URL 形式的连接串:不查这一项,别的照查
-  }
-  const fromOptions = (options: string | null | undefined) =>
-    [...(options ?? "").matchAll(/client_encoding\s*=\s*'?([A-Za-z0-9_-]+)/gi)].map((m) => m[1]);
-  const settings: Array<{ source: string; encoding: string }> = [
-    ...(params?.getAll("client_encoding") ?? []).map((encoding) => ({ source: "client_encoding in the connection string", encoding })),
-    ...(process.env.PGCLIENTENCODING?.trim() ? [{ source: "PGCLIENTENCODING", encoding: process.env.PGCLIENTENCODING.trim() }] : []),
-    ...fromOptions(params?.get("options")).map((encoding) => ({ source: "options in the connection string", encoding })),
-    ...fromOptions(process.env.PGOPTIONS).map((encoding) => ({ source: "PGOPTIONS", encoding })),
-  ];
-  const candidates = settings.length ? settings : [{ source: "the database's default encoding", encoding: serverEncoding }];
-  const notUtf8 = candidates.filter((c) => !/^(utf-?8|unicode)$/i.test(c.encoding));
-  if (!notUtf8.length) return;
-  throw new Error(
-    `pg_dump could read the schema pattern(s) ${nonAscii.map((p) => JSON.stringify(p)).join(", ")} as ` +
-      `${notUtf8.map((c) => `${c.encoding} (${c.source})`).join(", ")} instead of UTF-8, and pick different schemas than ` +
-      `BackupDrill records. Use ASCII-only schema patterns, or make the connection use UTF-8: ` +
-      (settings.length
-        ? "set client_encoding=UTF8 in the connection string, or set PGCLIENTENCODING=UTF8 and remove any other client_encoding setting."
-        : "set PGCLIENTENCODING=UTF8.")
-  );
-}

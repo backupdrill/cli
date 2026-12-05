@@ -40,7 +40,6 @@ async function pgDumpInvocationFor(databaseUrl) {
       if (sql === "show server_version_num") return { rows: [{ server_version_num: "170002" }] };
       // 备份范围先在库上解析成 schema 名字(schema-patterns.ts)
       if (typeof sql === "string" && sql.includes("pg_catalog.pg_namespace")) return { rows: [{ name: "public" }] };
-      if (sql === "show server_encoding") return { rows: [{ server_encoding: "UTF8" }] };
       if (sql.includes("pg_total_relation_size")) return { rows: [{ bytes: "1024" }] };
       return { rows: [] };
     }),

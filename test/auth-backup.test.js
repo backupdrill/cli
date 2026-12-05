@@ -141,15 +141,32 @@ test("RECOVERY.md: an Auth backup skipped for a non-plain schema name doesn't cl
   const notPlainName = renderRecoveryDoc({ ...baseManifest(), auth: { status: "skipped", reason: "schema_names_not_plain" } }, ctx);
   assert.match(notPlainName, /one of the selected schema names blocks `auth.dump`. Each name must start with `a`–`z` or `_`/);
   assert.doesNotMatch(notPlain, /the auth schema is part of the database dump/);
-  // Auth 随 auth schema 进了主 dump:清单和"Not covered"两处说法一致,不再说 Auth 用户不在快照里
-  const inDump = renderRecoveryDoc(
-    { ...baseManifest(), database: { ...baseManifest().database, schemas: ["auth", "public"] }, auth: { status: "skipped", reason: "schemas_include_auth" } },
+  // 主 dump 带着两张 Auth 表(表清单里有):清单和"Not covered"两处说法一致,不再说 Auth 用户不在快照里
+  const authTables = [
+    { schema: "auth", name: "identities", estimatedRows: 1 },
+    { schema: "auth", name: "users", estimatedRows: 1 },
+  ];
+  const withAuthTables = (auth) => ({
+    ...baseManifest(),
+    database: { ...baseManifest().database, schemas: ["auth", "public"], tables: authTables },
+    ...(auth ? { auth } : {}),
+  });
+  for (const inDump of [
+    renderRecoveryDoc(withAuthTables({ status: "skipped", reason: "schemas_include_auth" }), ctx),
+    renderRecoveryDoc(withAuthTables(null), ctx), // --no-auth 的快照没有 auth 段,表照样在主 dump 里
+  ]) {
+    assert.match(inDump, /the database dump contains `auth.users` and `auth.identities`\. This snapshot has no separate `auth.dump`/);
+    assert.match(inDump, /## Not covered — plan for these separately\n\nSecret values, Edge Function code and most platform settings are \*\*NOT in this\nsnapshot\*\*\. After restoring, reconfigure them by hand\.\n\n/);
+    assert.doesNotMatch(inDump, /Auth users\/sessions/);
+  }
+  // 2.12.1 之前的快照只看 schema 列表里写没写 auth:表清单里没有这两张表时不替它担保,让读者自己查
+  const unconfirmed = renderRecoveryDoc(
+    { ...baseManifest(), database: { ...baseManifest().database, schemas: ["AUTH", "public"] }, auth: { status: "skipped", reason: "schemas_include_auth" } },
     ctx
   );
-  assert.match(inDump, /`auth.users` and `auth.identities` are in the database dump above/);
-  assert.match(inDump, /## Not covered — plan for these separately\n\nSecret values, Edge Function code and most platform settings are \*\*NOT in this\nsnapshot\*\*/);
-  assert.doesNotMatch(inDump, /Auth users\/sessions/);
-  assert.doesNotMatch(inDump, /Supabase Auth users\*\*: not in this snapshot/);
+  assert.match(unconfirmed, /doesn't record whether `auth.users` and `auth.identities` are in the database dump\. Check with `pg_restore --list dump.pgcustom`/);
+  assert.match(unconfirmed, /Check whether the database dump has the Auth users/);
+  assert.doesNotMatch(unconfirmed, /the database dump contains `auth.users`/);
   const included = renderRecoveryDoc(
     { ...baseManifest(), auth: { ...includedAuth(), passwordHashes: { none: 1, portable: 1, encrypted: 0, unrecognized: 2 } } },
     ctx

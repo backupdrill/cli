@@ -13,7 +13,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
 import { runBackup } from "../dist/backup.js";
-import { runEstimate } from "../dist/estimate.js";
 import { readableMemoryStore, sql, startPostgres } from "./auth-fixtures.js";
 
 const x = promisify(execFile);
@@ -280,29 +279,7 @@ test(
         }
       });
 
-      await t.test("a schema renamed away and back while pg_dump runs: the dump's table list catches it", {
-        skip: canRunPsql ? false : "requires psql",
-      }, async () => {
-        // 改名发生在解析之后、pg_dump 取快照之前,pg_dump 跑完再改回来:前后两次解析一样,归档里却没有 app_two
-        const wrapper = join(work, "pg_dump_away_and_back");
-        writeFileSync(
-          wrapper,
-          `#!/bin/sh\ncase "$*" in *--schema=*) psql "${url}" -q -c "alter schema app_two rename to zz_two" >/dev/null ;; esac\n` +
-            `"${realPgDump}" "$@"\nstatus=$?\n` +
-            `case "$*" in *--schema=*) psql "${url}" -q -c "alter schema zz_two rename to app_two" >/dev/null ;; esac\nexit $status\n`
-        );
-        chmodSync(wrapper, 0o755);
-        const { mem, store } = countingStore();
-        await assert.rejects(
-          withEnv({ BACKUPDRILL_PG_DUMP: wrapper, BACKUPDRILL_PG_RESTORE: pgRestore }, () =>
-            runBackup({ projectName: "away-and-back", databaseUrl: url, schemas: ["APP_*"] }, { store })
-          ),
-          /The dump's table list doesn't match the backup manifest \(missing: "app_two\.t2"\)\. Tables or schemas probably changed while the backup ran/
-        );
-        assert.equal(mem.manifest(), undefined, "no manifest written");
-      });
-
-      await t.test("a table that belongs to an extension isn't dumped by pg_dump and doesn't fail the check", async () => {
+      await t.test("a table that belongs to an extension is still listed in the manifest with its schema", async () => {
         await sql(url, "create extension if not exists citext; create schema extmember; create table extmember.owned (x int); alter extension citext add table extmember.owned; create table extmember.mine (x int);");
         const { store } = countingStore();
         const manifest = await runBackup({ projectName: "ext", databaseUrl: url, schemas: ["extmember"] }, { store });
@@ -327,77 +304,6 @@ test(
         }
       });
 
-      await t.test("a non-ASCII pattern on a LATIN1 database: refused before anything is written", async () => {
-        await sql(url, "create database latin1db encoding 'LATIN1' lc_collate 'C' lc_ctype 'C' template template0");
-        const latinUrl = `postgresql://postgres:pw@127.0.0.1:${port}/latin1db`;
-        const { created, store } = countingStore();
-        await assert.rejects(
-          runBackup({ projectName: "latin1db", databaseUrl: latinUrl, schemas: ["public", "café_*"] }, { store }),
-          /pg_dump could read the schema pattern\(s\) "café_\*" as LATIN1 \(the database's default encoding\) instead of UTF-8.*set PGCLIENTENCODING=UTF8\./
-        );
-        assert.equal(created(), 0);
-      });
-
-      await t.test("a non-ASCII pattern with a non-UTF-8 PGCLIENTENCODING: refused before anything is written", async () => {
-        const { created, store } = countingStore();
-        await assert.rejects(
-          withEnv({ PGCLIENTENCODING: "LATIN1" }, () =>
-            runBackup({ projectName: "latin1", databaseUrl: url, schemas: ["public", "café_*"] }, { store })
-          ),
-          /pg_dump could read the schema pattern\(s\) "café_\*" as LATIN1 \(PGCLIENTENCODING\) instead of UTF-8/
-        );
-        assert.equal(created(), 0);
-        // ASCII 模式不受客户端编码影响,照常备份
-        const ok = countingStore();
-        const manifest = await withEnv({ PGCLIENTENCODING: "LATIN1" }, () =>
-          runBackup({ projectName: "latin1-ascii", databaseUrl: url, schemas: ["public"] }, { store: ok.store })
-        );
-        assert.deepEqual(manifest.database.schemas, ["public"]);
-      });
-
-      await t.test("a non-ASCII pattern with client_encoding in the connection string: refused by backup and estimate", async () => {
-        const latinUrl = `${url}?client_encoding=LATIN1`;
-        const { created, store } = countingStore();
-        await assert.rejects(
-          runBackup({ projectName: "url-latin1", databaseUrl: latinUrl, schemas: ["public", "café_*"] }, { store }),
-          /pg_dump could read the schema pattern\(s\) "café_\*" as LATIN1 \(client_encoding in the connection string\) instead of UTF-8.*set client_encoding=UTF8 in the connection string/
-        );
-        assert.equal(created(), 0);
-        await assert.rejects(
-          runEstimate({ databaseUrl: latinUrl, schemas: ["public", "café_*"] }, { planLabel: "Pro", includedGb: 250, pricePerGb: 0.09 }),
-          /pg_dump could read the schema pattern\(s\) "café_\*" as LATIN1 \(client_encoding in the connection string\)/
-        );
-        // 连接串里明说 UTF-8 时照常
-        const ok = countingStore();
-        const manifest = await runBackup(
-          { projectName: "url-utf8", databaseUrl: `${url}?client_encoding=UTF8`, schemas: ["public", "café_*"] },
-          { store: ok.store }
-        ).catch((error) => error);
-        assert.doesNotMatch(String(manifest?.message ?? ""), /could read the schema pattern/);
-      });
-
-      await t.test("a schema renamed within the wildcard and back while pg_dump runs: the dump's table list catches it", {
-        skip: canRunPsql ? false : "requires psql",
-      }, async () => {
-        // app_two → app_twee 仍落在 APP_* 里:两次解析一样、表的 OID 也都在归档里,只有归档里的 schema 名字不同
-        const wrapper = join(work, "pg_dump_rename_within");
-        writeFileSync(
-          wrapper,
-          `#!/bin/sh\ncase "$*" in *--schema=*) psql "${url}" -q -c "alter schema app_two rename to app_twee" >/dev/null ;; esac\n` +
-            `"${realPgDump}" "$@"\nstatus=$?\n` +
-            `case "$*" in *--schema=*) psql "${url}" -q -c "alter schema app_twee rename to app_two" >/dev/null ;; esac\nexit $status\n`
-        );
-        chmodSync(wrapper, 0o755);
-        const { mem, store } = countingStore();
-        await assert.rejects(
-          withEnv({ BACKUPDRILL_PG_DUMP: wrapper, BACKUPDRILL_PG_RESTORE: pgRestore }, () =>
-            runBackup({ projectName: "within", databaseUrl: url, schemas: ["APP_*"] }, { store })
-          ),
-          /The dump's table list doesn't match the backup manifest \(under a different name in the dump: "app_two\.t2"\)/
-        );
-        assert.equal(mem.manifest(), undefined, "no manifest written");
-      });
-
       await t.test("database.schema form: refused up front instead of guessing", async () => {
         const { created, store } = countingStore();
         await assert.rejects(
@@ -414,7 +320,7 @@ test(
 );
 
 test(
-  "a server older than PostgreSQL 12 is refused before anything is written, with a clear reason",
+  "a server older than PostgreSQL 11 is refused before anything is written, with a clear reason",
   { skip: canRun ? false : "requires Docker + pg_dump + pg_restore", timeout: 120_000 },
   async () => {
     const ids = [];
@@ -427,7 +333,7 @@ test(
         await assert.rejects(
           runBackup({ projectName: "old", databaseUrl: url, schemas: ["public"], auth }, { store }),
           (error) => {
-            assert.match(error.message, /This database runs PostgreSQL 10\.\d+.*BackupDrill backs up PostgreSQL 12 or newer/);
+            assert.match(error.message, /This database runs PostgreSQL 10\.\d+\. BackupDrill backs up PostgreSQL 11 or newer \(12 or newer to also back up Auth users\)/);
             assert.doesNotMatch(error.message, /does not exist/);
             return true;
           }
