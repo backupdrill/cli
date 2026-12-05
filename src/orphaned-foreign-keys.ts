@@ -122,8 +122,14 @@ export function describeOrphanedForeignKey(orphaned: OrphanedForeignKey): string
   return `${rows} in ${orphaned.table} break foreign key ${orphaned.constraint}, which references ${orphaned.referencedTable}`;
 }
 
-/** 外键两端的键列里有没有生成列(attgenerated:存储型 's',PostgreSQL 18 起还有虚拟型 'v') */
+/**
+ * 外键两端的键列里有没有生成列(attgenerated:存储型 's',PostgreSQL 18 起还有虚拟型 'v')。
+ * 生成列和 attgenerated 都是 12 才有的:恢复目标是 11 时没有生成列,也不能去查这一列——
+ * 查了会报 "column does not exist",把整个恢复事务弄坏
+ */
 async function hasGeneratedKeyColumn(client: Client, fk: ForeignKeyDef): Promise<boolean> {
+  const version = await client.query<{ server_version_num: string }>("show server_version_num");
+  if (Number(version.rows[0].server_version_num) < 120000) return false;
   const qualified = (table: QualifiedName) => `${quoteIdent(table.schema)}.${quoteIdent(table.name)}`;
   const { rows } = await client.query<{ generated: boolean }>(
     `select exists (

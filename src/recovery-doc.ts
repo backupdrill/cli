@@ -24,6 +24,14 @@ export function markdownCode(text: string): string {
   return `${fence} ${visible} ${fence}`;
 }
 
+/**
+ * 手册里列出的 schema 名字。2.12.1 起它们取自源库本身,可能带反引号、换行、Markdown 符号:
+ * 小写普通名字原样写(和以前的手册一样),其余放进行内代码,控制字符转义、反引号用更长的围栏挡住
+ */
+function markdownSchemaName(name: string): string {
+  return /^[a-z_][a-z0-9_]*$/.test(name) ? name : markdownCode(name);
+}
+
 /** 生成手册所需的非秘密快照坐标。刻意不收连接串/密钥类型——签名即防线。 */
 export interface RecoveryDocContext {
   snapshot: string; // 快照时间戳目录名
@@ -44,11 +52,14 @@ const AUTH_NOT_INCLUDED_TEXT: Record<string, string> = {
   no_permission: "the backup role couldn't read every row of the Auth tables",
   no_auth_schema: "the source database has no Supabase auth schema",
   unsupported_destination: "this destination couldn't hold the Auth archive",
-  schemas_include_auth: "the auth schema is part of the database dump",
+  // 2.12.1 之前的快照:用了模式写法,算不清选中了哪些 schema
   schemas_not_plain:
     "the schema list used a pattern or a quoted name; the Auth users are in the database dump only if one of those patterns matched auth",
+  schema_names_not_plain:
+    "one of the selected schema names blocks `auth.dump`. Each name must start with `a`–`z` or `_` and use only `a`–`z`, `0`–`9` and `_`. The database dump excludes `auth`",
   too_large: "the Auth archive was larger than 2 GiB",
   snapshot_unavailable: "a consistent snapshot for the Auth export couldn't be set up",
+  server_too_old: "the source database runs PostgreSQL 11, and a separate `auth.dump` requires PostgreSQL 12 or newer",
 };
 
 /** POSIX 安全的 shell 值引用:项目名/前缀里合法的空格与元字符不得拆散或改写命令。 */
@@ -72,8 +83,17 @@ export interface AuthRecoveryText {
 /**
  * RECOVERY.md 里和 Auth 用户有关的段落(2.10.0 起)。S3 版(renderRecoveryDoc)和托管 worker 的
  * Google Drive 版共用这一份:单事务恢复脚本里的空目标检查、清理待处理链接、行数核对,两边不能各写各的。
- * 没有 auth 字段的快照:contentsLine 为空、included 为 null,手册和 2.10.0 之前一样
+ * 没有 auth 字段的快照:included 为 null;contentsLine 只在备份范围选了 auth 时有一行(见 authMaybeInMainDump),否则为空,手册和 2.10.0 之前一样
  */
+/**
+ * 没有 auth.dump、备份范围却选了 auth 的快照:Auth 用户可能在主 dump 里。manifest 的表清单是转储前查的,
+ * 证明不了归档里有(表归扩展所有、分区落在范围外、转储期间被删都会让归档里没有),手册只告诉读者怎么查,不担保
+ */
+export function authMaybeInMainDump(manifest: Manifest): boolean {
+  if (manifest.auth?.status === "included") return false;
+  return manifest.database.schemas.includes("auth") || manifest.auth?.reason === "schemas_include_auth";
+}
+
 export function authRecoveryText(manifest: Manifest, place: RecoveryDocPlace): AuthRecoveryText {
   const db = manifest.database;
   const mb = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
@@ -87,12 +107,15 @@ export function authRecoveryText(manifest: Manifest, place: RecoveryDocPlace): A
     ? `- **Supabase Auth users**: ${authListing}
   (pg_dump custom format, ${mb(auth.dump!.bytes)} MB, sha256 \`${auth.dump!.sha256}\`) — ${auth.rows!.users.toLocaleString("en-US")} users, ${auth.rows!.identities.toLocaleString("en-US")} sign-in identities
 `
-    : manifest.auth
+    : authMaybeInMainDump(manifest)
+      ? `- **Supabase Auth users**: this snapshot has no separate \`auth.dump\`. The schema list selected \`auth\`, so the database dump may hold them. Before restoring Auth users, run \`pg_restore --list dump.pgcustom\` and look for \`TABLE DATA\` entries for \`auth.users\` and \`auth.identities\`.
+`
+      : manifest.auth
       ? `- **Supabase Auth users**: not in this snapshot (${AUTH_NOT_INCLUDED_TEXT[manifest.auth.reason ?? ""] ?? markdownCode(manifest.auth.reason ?? "not captured")})
 `
       : "";
   // 空目标检查用的 schema 列表(SQL 字符串字面量,单引号按 SQL 规则加倍)
-  // 含 Auth 的快照里 schemas 全是普通名字(见 authInSchemas),按 pg_dump 的规则规范化后逐个比较
+  // 含 Auth 的快照里 schemas 全是普通名字(备份端 planAuth 保证),按 pg_dump 的规则规范化后逐个比较
   // plainSchemaName 只放行 [a-z0-9_],拼进 SQL 字面量是安全的;万一出现别的(不该发生),整项不放进去
   const schemaListSql = db.schemas
     .map((name) => plainSchemaName(name))
@@ -214,6 +237,11 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
   const db = manifest.database;
   const extensions = db.extensions ?? [];
   const storage = manifest.storage;
+  // 授权 SQL 里有取自源库的 schema 和对象名,可能带反引号:围栏比 SQL 里最长的一串反引号还长,名字关不掉它
+  const grantsSql = recoveryGrantsSql(db);
+  let longestBacktickRun = 0;
+  for (const run of grantsSql.matchAll(/`+/g)) longestBacktickRun = Math.max(longestBacktickRun, run[0].length);
+  const sqlFence = "`".repeat(Math.max(3, longestBacktickRun + 1));
   const mb = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
   // 归档格式跟随 dump 工具版本(允许比服务端新):pg_restore 必须 ≥ 两者较大值,
   // 只按服务端版本指引会让 PG17 的 pg_restore 读不了 PG18 pg_dump 写的归档。
@@ -259,9 +287,14 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
     `  --confirm-target <target-ref>`,
   ].join("\n");
 
-  // 没有 Auth 的快照:以下两段与 2.10.0 之前逐字一致
+  // 没有 Auth 的快照:以下两段与 2.10.0 之前逐字一致。备份范围选了 auth 的快照另说:Auth 用户可能在主 dump 里,
+  // 这里只列确实缺的东西,怎么查写在清单那一行
   const notCovered = auth
     ? auth.notCovered
+    : authMaybeInMainDump(manifest)
+    ? `Secret values, Edge Function code and most platform settings are **NOT in this
+snapshot**. After restoring, reconfigure them by hand.
+`
     : `Supabase **Auth users/sessions, secret values, Edge Function code and most
 platform settings are NOT in this snapshot**. After restoring, reconfigure them
 by hand. This is a database + Storage snapshot, not a full project image.
@@ -352,7 +385,7 @@ works with standard PostgreSQL tools against this bucket alone.
 
 - **Database dump**: \`${manifest.dump.key}\`
   (pg_dump custom format, ${mb(manifest.dump.bytes)} MB, sha256 \`${manifest.dump.sha256}\`)
-  - schemas: ${db.schemas.join(", ")} — ${db.tableCount} tables, ~${db.estimatedRowTotal.toLocaleString("en-US")} rows at backup time
+  - schemas: ${db.schemas.map(markdownSchemaName).join(", ")} — ${db.tableCount} tables, ~${db.estimatedRowTotal.toLocaleString("en-US")} rows at backup time
   - source PostgreSQL ${db.serverVersion}, archive written by ${db.pgDumpVersion} — restore with pg_restore ${requiredRestoreMajor} or newer (the archive format follows the dump tool, not the server)
 ${
   extensions.length
@@ -398,9 +431,9 @@ ${restoreSteps}
    afterwards, revoke it on any table you had kept private:`
    }
 
-\`\`\`sql
-${recoveryGrantsSql(db)}
-\`\`\`
+${sqlFence}sql
+${grantsSql}
+${sqlFence}
 
 ## Restore Storage files
 

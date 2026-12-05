@@ -71,7 +71,8 @@ program
   .option("--project-name <name>", "readable name for this project (used in the object key)")
   .option(
     "--schema <name...>",
-    "schema(s) to back up (default: public; platform schemas like auth/storage are excluded)"
+    "schema patterns to back up (default: public only). Unquoted ASCII letters fold to lowercase; " +
+      "use * and ? as wildcards, or '\"Sales\"' for an exact match. Leave out the database name"
   )
   .option("--bucket <name>", "target S3/R2/B2 bucket")
   .option("--endpoint <url>", "S3-compatible endpoint (required for R2/B2; omit for AWS S3)")
@@ -120,7 +121,7 @@ program
       // 只有显式要求 Auth(--auth / BACKUPDRILL_AUTH=on)而它没备上,才让这次运行报失败:
       // 数据库备份照样完成;退出码 3 与"整个备份失败"的 1 区分开。默认情况下做不了只打警告,
       // 升级到这个版本的定时任务不会因此变红
-      // (显式要求时 planAuth 把所有"做不了"都记成 failed;只有 schemas 已含 auth 记 skipped——那时数据就在主 dump 里)
+      // (显式要求时 planAuth 把所有"做不了"都记成 failed;只有主 dump 已经带上两张 Auth 表时记 skipped——数据就在主 dump 里)
       const authRequiredButMissing = config.auth === "on" && manifest.auth?.status === "failed";
       // 2.12.0 起 Storage 失败或只复制了一部分时数据库照样备完;同样用退出码 3 区分,定时任务能看见
       const storageIncomplete = Boolean(manifest.storageFailure || manifest.storage?.partial);
@@ -459,7 +460,7 @@ program
   .description("Measure your DB + Storage size and project monthly Supabase egress cost")
   .option("-c, --config <path>", "path to a JSON config file", "backupdrill.config.json")
   .option("--database-url <url>", "Supabase Session Pooler connection string")
-  .option("--schema <name...>", "schema(s) to measure (default: public)")
+  .option("--schema <name...>", "schema patterns to measure, same rules as backup --schema (default: public only)")
   .option("--plan <plan>", "your Supabase plan for the cost estimate: free | pro | team", "pro")
   .action(async (opts) => {
     try {
