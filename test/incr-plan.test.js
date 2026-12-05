@@ -109,7 +109,11 @@ function makeChain(length, {
       if (!texts.has(key)) throw Object.assign(new Error(key), { name: "NotFound" });
       return texts.get(key);
     },
-    async readStatus(point) {
+    async readStatus(key) {
+      // 规划器按链绑定的命名空间拼出完整的状态文件键,和 base.json 同一个推导
+      const prefix = `${locate(root)}/.incr/status/`;
+      assert.ok(key.startsWith(prefix) && key.endsWith(".json"), key);
+      const point = key.slice(prefix.length, -".json".length);
       statusReads.push(point);
       return status.get(point) ?? null;
     },
@@ -142,7 +146,7 @@ for (const length of [6, 13]) {
     assert.equal(plan.base, pointName(0));
     assert.deepEqual(plan.chain, Array.from({ length }, (_, i) => pointName(i)));
     assert.deepEqual(chain.statusReads, plan.chain);
-    assert.deepEqual(chain.catalogReads, [file(catalogKey(length - 1)), { key: catalogKey(0), sha256: "" }]);
+    assert.deepEqual(chain.catalogReads, [file(catalogKey(length - 1)), { key: catalogKey(0), sha256: null }]);
     assert.deepEqual(plan.tables.map(({ oid }) => oid), [10]);
     assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", file: null });
     assert.deepEqual(plan.tables[0].replay.map(({ point }) => point), plan.chain.slice(1));
@@ -155,14 +159,11 @@ for (const length of [6, 13]) {
   });
 }
 
-test("空前缀同时支持项目根目录和旧全量带前导斜杠的对象键", async () => {
-  for (const objectRoot of ["demo", "/demo"]) {
-    const chain = makeChain(3, { objectRoot });
-    const plan = await chain.plan();
-    assert.equal(plan.tables[0].start.kind, "base");
-    const key = `${objectRoot}/.incr/meta/${pointName(0)}/catalog.json.gz`;
-    assert.deepEqual(chain.catalogReads.at(-1), { key, sha256: "" });
-  }
+test("空前缀时与现有写端一样以 / 开头拼键,不另做猜测", async () => {
+  const chain = makeChain(3, { objectRoot: "/demo" });
+  const plan = await chain.plan();
+  assert.equal(plan.tables[0].start.kind, "base");
+  assert.deepEqual(chain.catalogReads.at(-1), { key: `/demo/.incr/meta/${pointName(0)}/catalog.json.gz`, sha256: null });
 });
 
 function chainWithFull() {
@@ -293,8 +294,9 @@ test("祖先 manifest 版本错误即使哈希匹配也拒绝", async () => {
     changeManifest(m, i) { if (i === 1) m.schemaVersion = 2; },
   });
   await refusal(chain.plan, "parent_mismatch", "schemaVersion");
+  // 基线用了这个 CLI 不认识的格式版本:提示升级,而不是说链被篡改
   const wrongBase = makeChain(2, { changeBase(m) { m.schemaVersion = 3; } });
-  await refusal(wrongBase.plan, "parent_mismatch", manifestKey(0));
+  await refusal(wrongBase.plan, "unsupported_version", manifestKey(0));
 });
 
 test("已提交的 staging 父点和目标按 UTC 点名查询状态", async () => {
@@ -329,13 +331,17 @@ test("只有依赖基线起点时,离线状态才拦截基线目录", async () =
   assert.equal((await fullChain.plan()).tables[0].start.kind, "full");
 });
 
-test("祖先 verify_failed/data_mismatch 即使数据文件已被裁剪也拒绝,其他原因放行", async () => {
+test("祖先 verify_failed/data_mismatch 整链拒绝;sha256 不符的 verify_failed 只拦依赖集里的文件", async () => {
   const chain = makeChain(3, {
     baseOids: [10, 11],
     tablesAt: (i) => [i === 2 ? full(i, 10, "shape_changed") : rows(i, 10), rows(i, 11)],
   });
-  chain.setStatus(1, "verify_failed", "check_failed", [artifact(1, "11.rows").key]);
+  // 10 在第 2 点整表重导,第 1 点的 10.rows 已被裁剪:坏了也不影响
+  chain.setStatus(1, "verify_failed", "sha_mismatch", [artifact(1, "10.rows").key]);
   const plan = await chain.plan();
+  // 11.rows 在依赖集里:拒绝
+  chain.setStatus(1, "verify_failed", "sha_mismatch", [artifact(1, "11.rows").key]);
+  await refusal(chain.plan, "unavailable_dependency", artifact(1, "11.rows").key);
   chain.setStatus(1, "verify_failed", "data_mismatch");
   await refusal(chain.plan, "verify_failed_in_chain", pointName(1));
   chain.setStatus(1, "ok", "");
@@ -350,4 +356,31 @@ test("先检查祖先数据差异,并保留状态读取器的其他错误", asyn
   const failure = new Error("state reader timed out");
   chain.src.readStatus = async () => { throw failure; };
   await assert.rejects(chain.plan, (error) => error === failure);
+});
+
+test("其他防篡改分支:基线描述绑定、状态文件点名、基线来源与格式、深度与基线交叉条件", async () => {
+  // base.json 的 chainId 与链不符
+  const wrongDescriptor = makeChain(2);
+  const key = `${root}/.incr/chains/${chainId}/base.json`;
+  const original = await wrongDescriptor.src.readManifestText(key);
+  const descriptor = JSON.parse(original);
+  descriptor.namespace.bucket = "elsewhere";
+  const readText = wrongDescriptor.src.readManifestText;
+  wrongDescriptor.src.readManifestText = async (k) => (k === key ? JSON.stringify(descriptor) : readText(k));
+  await refusal(wrongDescriptor.plan, "parent_mismatch", key);
+
+  // 状态文件里的点名与文件名不符
+  const wrongStatusPoint = makeChain(2);
+  wrongStatusPoint.src.readStatus = async () => ({ point: "someone-else", state: "ok", reason: "", failedObjects: [], updatedAt: "2026-01-01T00:00:00Z" });
+  await refusal(wrongStatusPoint.plan, "parent_mismatch", "status for");
+
+  // 基线来自另一个项目,或不是 custom 格式
+  await refusal(makeChain(2, { changeBase(m) { m.sourceProjectRef = "zzzzzzzzzzzzzzzzzzzz"; } }).plan, "parent_mismatch", manifestKey(0));
+  await refusal(makeChain(2, { changeBase(m) { m.dump.format = "plain"; } }).plan, "parent_mismatch", manifestKey(0));
+
+  // 非基线的父点深度却是 1
+  await refusal(makeChain(3, { changeManifest(m, i) { if (i === 2) m.chain.depth = 1; } }).plan, "depth_mismatch", manifestKey(1));
+
+  // 父点名字写成基线的名字、键却不是基线的键
+  await refusal(makeChain(3, { changeManifest(m, i) { if (i === 2) m.chain.parent.name = pointName(0); } }).plan, "parent_mismatch", manifestKey(1));
 });

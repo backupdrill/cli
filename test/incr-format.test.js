@@ -38,7 +38,7 @@ function manifest() {
     sequences: file("sequences"),
     auth: { status: "included", dump: file("auth.dump") },
     dump: null,
-    storage: { location: { base: "demo/point-1" }, files: [file("storage/example")] },
+    storage: { location: { base: "demo/point-1" }, files: [{ ...file("storage/example"), bucket: "avatars" }] },
   };
 }
 
@@ -126,7 +126,7 @@ test("v3 manifest 拒绝未知枚举和重复 OID", () => {
   for (const [path, invalid] of [
     ["schemaVersion", 4], ["kind", "full"], ["chain.hashVersion", 2],
     ["chain.formats.digests", "decimal-string-v2"], ["chain.formats.colhash", 2],
-    ["auth.status", "other"], ["auth.dump.format", "plain"],
+    ["auth.dump.format", "plain"],
   ]) {
     const input = manifest();
     const parts = path.split(".");
@@ -143,9 +143,21 @@ test("v3 manifest 拒绝未知枚举和重复 OID", () => {
   const duplicate = manifest();
   duplicate.tables[1].oid = duplicate.tables[0].oid;
   assertMalformed(parseIncrementalManifest, duplicate, "tables[1].oid");
+  // 与 v2 一样放宽:新版本写端加的 Auth 状态和原因,读端当作没有 Auth,不把整个点判坏
   const skipped = manifest();
-  skipped.auth = { status: "skipped", reason: "unknown" };
-  assertMalformed(parseIncrementalManifest, skipped, "auth.reason");
+  skipped.auth = { status: "skipped", reason: "a-reason-from-a-newer-writer" };
+  assert.doesNotThrow(() => parseIncrementalManifest(JSON.stringify(skipped)));
+  const future = manifest();
+  future.auth = { status: "some-future-status" };
+  assert.doesNotThrow(() => parseIncrementalManifest(JSON.stringify(future)));
+});
+
+test("v3 storage file entries keep the v2 path-traversal guard", () => {
+  for (const [field, value] of [["bucket", ".."], ["bucket", "a/b"], ["key", "../etc/passwd"], ["key", "a//b"], ["key", "a\\b"]]) {
+    const input = manifest();
+    input.storage.files[0][field] = value;
+    assertMalformed(parseIncrementalManifest, input, `storage.files[0].${field}`);
+  }
 });
 
 test("manifest 拒绝十进制字段中的 JSON number 和大小写、长度不对的 SHA-256", () => {

@@ -1,4 +1,3 @@
-import { AUTH_SKIP_REASONS, AUTH_STATUSES } from "../manifest.js";
 import { formatDecimal, parseDecimal } from "./digits.js";
 
 export interface IncrementalManifest {
@@ -59,7 +58,7 @@ export interface CatalogTable {
   pkColumns: string[] | null;
   pkHasGenerated: boolean;
   shapeFp: string;
-  bucketing: { kind: "int_shift20" } | { kind: "hash4096" } | null;
+  bucketing: { kind: "int_shift20" } | { kind: "md5_4096" } | null;
   rowCount: string;
   checks: Array<{ name: string; def: string; validated: boolean }>;
 }
@@ -94,7 +93,7 @@ function malformed(path: string, expected: string): never {
   throw new MalformedField(`${path} (expected ${expected})`);
 }
 
-function object(value: unknown, path: string): Record<string, unknown> {
+function requireObject(value: unknown, path: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) malformed(path, "an object");
   return value as Record<string, unknown>;
 }
@@ -108,39 +107,39 @@ function readJson<T>(json: string, artifact: string, validate: (value: Record<st
   }
   // 多种工件共享字段路径(如 tables[0].oid),报错需要同时指出是哪份文件。
   try {
-    return validate(object(value, "root"));
+    return validate(requireObject(value, "root"));
   } catch (error) {
     if (error instanceof MalformedField) throw new Error(`${artifact} is malformed: ${error.message}`);
     throw error;
   }
 }
 
-function array(value: unknown, path: string): unknown[] {
+function requireArray(value: unknown, path: string): unknown[] {
   if (!Array.isArray(value)) malformed(path, "an array");
   return value;
 }
 
-function name(value: unknown, path: string): asserts value is string {
+function requireName(value: unknown, path: string): asserts value is string {
   if (typeof value !== "string" || !value) malformed(path, "a nonempty string");
 }
 
 function pathSegment(value: unknown, path: string): void {
   // 点名和链 ID 要放进对象键的一个路径段,否则拼出的元数据键会改变层级。
-  name(value, path);
+  requireName(value, path);
   if (value === "." || value === ".." || /[/\\\0]/.test(value)) {
     malformed(path, "a single path segment");
   }
 }
 
-function names(value: unknown, path: string): void {
-  array(value, path).forEach((entry, i) => name(entry, `${path}[${i}]`));
+function requireNames(value: unknown, path: string): void {
+  requireArray(value, path).forEach((entry, i) => requireName(entry, `${path}[${i}]`));
 }
 
-function string(value: unknown, path: string): void {
+function requireString(value: unknown, path: string): void {
   if (typeof value !== "string") malformed(path, "a string");
 }
 
-function count(value: unknown, path: string): number {
+function requireCount(value: unknown, path: string): number {
   // JSON number 只给计数和标识符的小整数用,否则读到的值可能已经被舍入。
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     malformed(path, "a nonnegative safe integer");
@@ -148,7 +147,7 @@ function count(value: unknown, path: string): number {
   return value;
 }
 
-function boolean(value: unknown, path: string): void {
+function requireBoolean(value: unknown, path: string): void {
   if (typeof value !== "boolean") malformed(path, "a boolean");
 }
 
@@ -171,80 +170,80 @@ function sha256(value: unknown, path: string): void {
   }
 }
 
-function file(value: unknown, path: string): Record<string, unknown> {
-  const ref = object(value, path);
-  name(ref.key, `${path}.key`);
+function requireFile(value: unknown, path: string): Record<string, unknown> {
+  const ref = requireObject(value, path);
+  requireName(ref.key, `${path}.key`);
   sha256(ref.sha256, `${path}.sha256`);
-  if (ref.bytes !== undefined) count(ref.bytes, `${path}.bytes`);
+  if (ref.bytes !== undefined) requireCount(ref.bytes, `${path}.bytes`);
   return ref;
 }
 
 function manifestRef(value: unknown, path: string): Record<string, unknown> {
-  const ref = object(value, path);
+  const ref = requireObject(value, path);
   pathSegment(ref.name, `${path}.name`);
-  name(ref.manifestKey, `${path}.manifestKey`);
+  requireName(ref.manifestKey, `${path}.manifestKey`);
   sha256(ref.manifestSha256, `${path}.manifestSha256`);
   return ref;
 }
 
 function sourceAndNamespace(ref: Record<string, unknown>, prefix: string): void {
-  const source = object(ref.source, `${prefix}source`);
+  const source = requireObject(ref.source, `${prefix}source`);
   if (typeof source.projectRef !== "string" || !/^[a-z0-9]{16,}$/.test(source.projectRef)) {
     malformed(`${prefix}source.projectRef`, "a Supabase project ref");
   }
-  count(source.databaseOid, `${prefix}source.databaseOid`);
-  name(source.generation, `${prefix}source.generation`);
+  requireCount(source.databaseOid, `${prefix}source.databaseOid`);
+  requireName(source.generation, `${prefix}source.generation`);
 
-  const namespace = object(ref.namespace, `${prefix}namespace`);
+  const namespace = requireObject(ref.namespace, `${prefix}namespace`);
   // AWS 默认端点和根前缀可用空字符串表示,链上仍要逐字比对。
-  string(namespace.endpoint, `${prefix}namespace.endpoint`);
-  name(namespace.bucket, `${prefix}namespace.bucket`);
-  string(namespace.prefix, `${prefix}namespace.prefix`);
-  name(namespace.project, `${prefix}namespace.project`);
+  requireString(namespace.endpoint, `${prefix}namespace.endpoint`);
+  requireName(namespace.bucket, `${prefix}namespace.bucket`);
+  requireString(namespace.prefix, `${prefix}namespace.prefix`);
+  requireName(namespace.project, `${prefix}namespace.project`);
 }
 
 function checkChain(value: unknown): void {
-  const chain = object(value, "chain");
+  const chain = requireObject(value, "chain");
   pathSegment(chain.chainId, "chain.chainId");
-  count(chain.depth, "chain.depth");
+  requireCount(chain.depth, "chain.depth");
   decimal(chain.cursor, "chain.cursor");
   decimal(chain.snapshotXmax, "chain.snapshotXmax");
   sourceAndNamespace(chain, "chain.");
   oneOf(chain.hashVersion, "chain.hashVersion", [1]);
-  const formats = object(chain.formats, "chain.formats");
+  const formats = requireObject(chain.formats, "chain.formats");
   oneOf(formats.digests, "chain.formats.digests", ["decimal-string-v1"]);
   if (formats.colhash !== undefined) oneOf(formats.colhash, "chain.formats.colhash", [1]);
   const parent = manifestRef(chain.parent, "chain.parent");
   decimal(parent.cursor, "chain.parent.cursor");
   manifestRef(chain.base, "chain.base");
-  const meta = object(chain.meta, "chain.meta");
-  file(meta.schema, "chain.meta.schema");
-  file(meta.catalog, "chain.meta.catalog");
-  file(meta.digests, "chain.meta.digests");
+  const meta = requireObject(chain.meta, "chain.meta");
+  requireFile(meta.schema, "chain.meta.schema");
+  requireFile(meta.catalog, "chain.meta.catalog");
+  requireFile(meta.digests, "chain.meta.digests");
 }
 
 function dataFile(value: unknown, path: string): void {
-  const ref = file(value, path);
-  count(ref.count, `${path}.count`);
-  names(ref.columns, `${path}.columns`);
+  const ref = requireFile(value, path);
+  requireCount(ref.count, `${path}.count`);
+  requireNames(ref.columns, `${path}.columns`);
 }
 
 function uniqueOid(value: unknown, path: string, seen: Set<number>): void {
-  const oid = count(value, path);
+  const oid = requireCount(value, path);
   // 规划按 OID 查找,重复条目会让其中一个镜像被静默覆盖。
   if (seen.has(oid)) malformed(path, "a unique OID");
   seen.add(oid);
 }
 
 function checkTable(value: unknown, path: string, seen: Set<number>): void {
-  const table = object(value, path);
+  const table = requireObject(value, path);
   uniqueOid(table.oid, `${path}.oid`, seen);
   oneOf(table.mode, `${path}.mode`, ["rows", "full"]);
   if (table.mode === "rows") {
     dataFile(table.rows, `${path}.rows`);
-    const pk = file(table.pk, `${path}.pk`);
-    array(pk.buckets, `${path}.pk.buckets`).forEach((bucket, i) => decimal(bucket, `${path}.pk.buckets[${i}]`));
-    if (table.big !== undefined) file(table.big, `${path}.big`);
+    const pk = requireFile(table.pk, `${path}.pk`);
+    requireArray(pk.buckets, `${path}.pk.buckets`).forEach((bucket, i) => decimal(bucket, `${path}.pk.buckets[${i}]`));
+    if (table.big !== undefined) requireFile(table.big, `${path}.big`);
   } else {
     dataFile(table.full, `${path}.full`);
     oneOf(table.reason, `${path}.reason`, FULL_REASONS);
@@ -259,36 +258,44 @@ function checkIncrementalManifest(m: Record<string, unknown>): IncrementalManife
   oneOf(m.schemaVersion, "schemaVersion", [3]);
   oneOf(m.kind, "kind", ["incremental"]);
   checkChain(m.chain);
-  const db = object(m.database, "database");
-  names(db.schemas, "database.schemas");
-  count(db.tableCount, "database.tableCount");
-  array(db.grants, "database.grants");
-  array(db.extensions, "database.extensions");
+  const db = requireObject(m.database, "database");
+  requireNames(db.schemas, "database.schemas");
+  requireCount(db.tableCount, "database.tableCount");
+  requireArray(db.grants, "database.grants");
+  requireArray(db.extensions, "database.extensions");
   const seen = new Set<number>();
-  array(m.tables, "tables").forEach((table, i) => checkTable(table, `tables[${i}]`, seen));
-  file(m.sequences, "sequences");
+  requireArray(m.tables, "tables").forEach((table, i) => checkTable(table, `tables[${i}]`, seen));
+  requireFile(m.sequences, "sequences");
   oneOf(m.dump, "dump", [null]);
 
   // Auth 和 Storage 的附加元数据留给对应恢复模块;这里验证定位和校验工件所需的字段。
   if (m.auth !== null) {
-    const auth = object(m.auth, "auth");
-    oneOf(auth.status, "auth.status", AUTH_STATUSES);
-    if (auth.status === "skipped" && auth.reason !== undefined) {
-      oneOf(auth.reason, "auth.reason", AUTH_SKIP_REASONS);
-    } else if (auth.reason !== undefined) {
-      string(auth.reason, "auth.reason");
-    }
-    if (auth.status === "included" || auth.dump !== undefined) {
-      const dump = file(auth.dump, "auth.dump");
+    const auth = requireObject(m.auth, "auth");
+    // 和 v2 的 assertAuthSection 一样放宽:以后版本新增的状态和原因,读端当作没有 Auth,
+    // 不能因为不认识就把整个点(以及以它为祖先的一整周恢复点)判成坏的。只在 included 时严格校验 dump。
+    requireName(auth.status, "auth.status");
+    if (auth.reason !== undefined) requireString(auth.reason, "auth.reason");
+    if (auth.status === "included") {
+      const dump = requireFile(auth.dump, "auth.dump");
       if (dump.format !== undefined) oneOf(dump.format, "auth.dump.format", ["custom"]);
     }
   }
   if (m.storage !== null) {
-    const storage = object(m.storage, "storage");
-    name(object(storage.location, "storage.location").base, "storage.location.base");
+    const storage = requireObject(m.storage, "storage");
+    requireName(requireObject(storage.location, "storage.location").base, "storage.location.base");
     if (storage.files !== undefined) {
-      array(storage.files, "storage.files").forEach((entry, i) => {
-        file(entry, `storage.files[${i}]`);
+      requireArray(storage.files, "storage.files").forEach((entry, i) => {
+        const f = requireFile(entry, `storage.files[${i}]`);
+        // 与 v2 相同的路径穿越防线:bucket/key 会被拼进恢复时的本地写路径和目标上传路径(manifest.ts)
+        requireName(f.bucket, `storage.files[${i}].bucket`);
+        const bucket = f.bucket as string;
+        if (bucket.includes("/") || bucket.includes("\\") || bucket.includes("\0") || bucket === "." || bucket === "..") {
+          malformed(`storage.files[${i}].bucket`, "a single safe path segment");
+        }
+        if ((f.key as string).split("/").some((seg) => seg === "" || seg === "." || seg === "..") ||
+            (f.key as string).includes("\\") || (f.key as string).includes("\0")) {
+          malformed(`storage.files[${i}].key`, "a path without empty, . or .. segments");
+        }
       });
     }
   }
@@ -300,36 +307,36 @@ export function parseCatalog(json: string): Catalog {
 }
 
 function checkCatalog(c: Record<string, unknown>): Catalog {
-  name(c.timezone, "timezone");
-  name(c.lcMonetary, "lcMonetary");
-  name(c.datcollate, "datcollate");
-  name(c.datctype, "datctype");
-  count(c.serverVersionNum, "serverVersionNum");
+  requireName(c.timezone, "timezone");
+  requireName(c.lcMonetary, "lcMonetary");
+  requireName(c.datcollate, "datcollate");
+  requireName(c.datctype, "datctype");
+  requireCount(c.serverVersionNum, "serverVersionNum");
   const seen = new Set<number>();
-  array(c.tables, "tables").forEach((entry, i) => {
+  requireArray(c.tables, "tables").forEach((entry, i) => {
     const path = `tables[${i}]`;
-    const table = object(entry, path);
+    const table = requireObject(entry, path);
     uniqueOid(table.oid, `${path}.oid`, seen);
-    name(table.schema, `${path}.schema`);
-    name(table.name, `${path}.name`);
+    requireName(table.schema, `${path}.schema`);
+    requireName(table.name, `${path}.name`);
     oneOf(table.relkind, `${path}.relkind`, ["r"]);
     oneOf(table.relpersistence, `${path}.relpersistence`, ["p", "u"]);
     decimal(table.relfilenode, `${path}.relfilenode`);
-    count(table.dataBytes, `${path}.dataBytes`);
-    if (table.pkColumns !== null) names(table.pkColumns, `${path}.pkColumns`);
-    boolean(table.pkHasGenerated, `${path}.pkHasGenerated`);
-    name(table.shapeFp, `${path}.shapeFp`);
+    requireCount(table.dataBytes, `${path}.dataBytes`);
+    if (table.pkColumns !== null) requireNames(table.pkColumns, `${path}.pkColumns`);
+    requireBoolean(table.pkHasGenerated, `${path}.pkHasGenerated`);
+    requireName(table.shapeFp, `${path}.shapeFp`);
     if (table.bucketing !== null) {
-      const bucket = object(table.bucketing, `${path}.bucketing`);
-      oneOf(bucket.kind, `${path}.bucketing.kind`, ["int_shift20", "hash4096"]);
+      const bucket = requireObject(table.bucketing, `${path}.bucketing`);
+      oneOf(bucket.kind, `${path}.bucketing.kind`, ["int_shift20", "md5_4096"]);
     }
     decimal(table.rowCount, `${path}.rowCount`);
-    array(table.checks, `${path}.checks`).forEach((entry, j) => {
+    requireArray(table.checks, `${path}.checks`).forEach((entry, j) => {
       const checkPath = `${path}.checks[${j}]`;
-      const check = object(entry, checkPath);
-      name(check.name, `${checkPath}.name`);
-      name(check.def, `${checkPath}.def`);
-      boolean(check.validated, `${checkPath}.validated`);
+      const check = requireObject(entry, checkPath);
+      requireName(check.name, `${checkPath}.name`);
+      requireName(check.def, `${checkPath}.def`);
+      requireBoolean(check.validated, `${checkPath}.validated`);
     });
   });
   return c as unknown as Catalog;
@@ -338,7 +345,7 @@ function checkCatalog(c: Record<string, unknown>): Catalog {
 function record<T>(
   value: unknown, path: string, parseEntry: (entry: unknown, key: string, path: string) => T,
 ): Record<string, T> {
-  return Object.fromEntries(Object.entries(object(value, path)).map(([key, entry]) => [
+  return Object.fromEntries(Object.entries(requireObject(value, path)).map(([key, entry]) => [
     key, parseEntry(entry, key, `${path}[${JSON.stringify(key)}]`),
   ]));
 }
@@ -351,7 +358,7 @@ function checkOidKey(key: string, path: string): void {
 function bucketSums(value: unknown, path: string): Record<string, BucketSum> {
   return record(value, path, (entry, key, entryPath) => {
     decimal(key, entryPath);
-    const sum = object(entry, entryPath);
+    const sum = requireObject(entry, entryPath);
     return {
       n: decimal(sum.n, `${entryPath}.n`),
       pk1: decimal(sum.pk1, `${entryPath}.pk1`),
@@ -369,7 +376,7 @@ function decodeDigests(d: Record<string, unknown>): Digests {
   oneOf(d.encoding, "encoding", [encoding]);
   const tables = record(d.tables, "tables", (entry, key, path) => {
     checkOidKey(key, path);
-    const table = object(entry, path);
+    const table = requireObject(entry, path);
     const buckets = bucketSums(table.buckets, `${path}.buckets`);
     return table.delta === undefined ? { buckets } : { buckets, delta: bucketSums(table.delta, `${path}.delta`) };
   });
@@ -380,7 +387,7 @@ function decodeDigests(d: Record<string, unknown>): Digests {
     return record(entry, path, (value, bucket, bucketPath) => {
       const index = decimal(bucket, bucketPath);
       if (index < 0n || index > 4095n) malformed(bucketPath, "a truth bucket between 0 and 4095");
-      const sum = object(value, bucketPath);
+      const sum = requireObject(value, bucketPath);
       const n = decimal(sum.n, `${bucketPath}.n`);
       const h = sum.h;
       // 统一小写,让写端和核对端可直接比较同一个异或结果。
@@ -405,9 +412,9 @@ export function parsePointStatus(json: string): PointStatus {
 function checkPointStatus(status: Record<string, unknown>): PointStatus {
   pathSegment(status.point, "point");
   oneOf(status.state, "state", ["ok", "unavailable", "verify_failed"]);
-  string(status.reason, "reason");
-  names(status.failedObjects, "failedObjects");
-  name(status.updatedAt, "updatedAt");
+  requireString(status.reason, "reason");
+  requireNames(status.failedObjects, "failedObjects");
+  requireName(status.updatedAt, "updatedAt");
   return status as unknown as PointStatus;
 }
 

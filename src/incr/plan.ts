@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { parseManifest, type AuthSection, type Manifest } from "../manifest.js";
+import { parseManifest, type Manifest } from "../manifest.js";
 import {
   parseChainBase,
   parseIncrementalManifest,
@@ -15,8 +15,8 @@ import {
 export interface ChainSource {
   /** 返回未经改写的 UTF-8 文本。适配器负责限制对象键的访问范围,缺工件时报 NotFound。 */
   readManifestText(key: string): Promise<string>;
-  /** 缺状态文件时返回 null,等同于 ok。 */
-  readStatus(pointName: string): Promise<PointStatus | null>;
+  /** key 由规划器按链绑定的命名空间拼好(`<prefix>/<project>/.incr/status/<点名>.json`),和读 base.json 同一个推导;缺文件返回 null,等同于 ok */
+  readStatus(key: string): Promise<PointStatus | null>;
 }
 
 export interface PlannedTable {
@@ -36,7 +36,7 @@ export interface RestorePlan {
 
 export class ChainRefusal extends Error {
   constructor(
-    public reason: "parent_mismatch" | "sha_mismatch" | "cursor_mismatch" | "verify_failed_in_chain" | "unavailable_dependency" | "missing_start_image" | "depth_mismatch",
+    public reason: "parent_mismatch" | "sha_mismatch" | "cursor_mismatch" | "verify_failed_in_chain" | "unavailable_dependency" | "missing_start_image" | "depth_mismatch" | "unsupported_version",
     public detail: string,
   ) {
     super(`${reason}: ${detail}`);
@@ -111,8 +111,11 @@ function parseAncestor<T>(parse: (text: string) => T, text: string, key: string)
   try {
     return parse(text);
   } catch (error) {
+    const message = (error as Error).message;
+    // 祖先用了这个 CLI 不认识的格式版本:要提示升级,而不是说链被篡改
+    if (/schema version|upgrade/i.test(message)) throw new ChainRefusal("unsupported_version", `${key}: ${message}`);
     // 哈希匹配也不代表对象就是这个位置要求的格式,保留解析器给的字段路径。
-    throw new ChainRefusal("parent_mismatch", `${key}: ${(error as Error).message}`);
+    throw new ChainRefusal("parent_mismatch", `${key}: ${message}`);
   }
 }
 
@@ -178,7 +181,8 @@ export async function planRestore(
   src: ChainSource,
   targetManifestKey: string,
   targetManifestSha256: string | null,
-  catalogOf: (meta: FileRef) => Promise<Catalog>,
+  /** sha256 为 null 表示这份目录没有记录哈希(基线的目录只有固定路径),适配器不做哈希核对 */
+  catalogOf: (meta: { key: string; sha256: string | null }) => Promise<Catalog>,
 ): Promise<RestorePlan> {
   const text = await readDependency(targetManifestKey, () => src.readManifestText(targetManifestKey));
   if (targetManifestSha256 !== null) checkSha(hashText(text), targetManifestSha256, targetManifestKey);
@@ -187,8 +191,8 @@ export async function planRestore(
   const target = point(targetName, parseIncrementalManifest(text));
   const { chain: binding } = target.manifest;
   const { prefix, project } = binding.namespace;
-  // 空前缀通常从项目名开始;旧全量写端直接拼接,可能已把前导斜杠写进对象键。
-  const projectRoot = prefix || binding.base.manifestKey.startsWith("/") ? `${prefix}/${project}` : project;
+  // 与现有写端完全相同的拼法(snapshot-store.ts、worker 的恢复与盘点):空前缀时键以 "/" 开头,不另做猜测
+  const projectRoot = `${prefix}/${project}`;
   const metaRoot = `${projectRoot}/.incr`;
   const { points, base } = await readChain(src, target, targetManifestKey, metaRoot);
   const baseName = binding.base.name;
@@ -196,14 +200,15 @@ export async function planRestore(
 
   const unavailable: PointStatus[] = [];
   for (const name of chain) {
-    const status = await src.readStatus(name);
+    const status = await src.readStatus(`${metaRoot}/status/${name}.json`);
     if (status === null) continue;
     if (status.point !== name) throw new ChainRefusal("parent_mismatch", `status for ${name}`);
-    // 数据差异会阻断整条依赖链,即使该点的数据文件全部被裁剪。
+    // 定位不到文件的数据差异会阻断整条依赖链,即使该点的数据文件全部被裁剪(PRD §3.8)。
     if (status.state === "verify_failed" && status.reason === "data_mismatch") {
       throw new ChainRefusal("verify_failed_in_chain", name);
     }
-    if (status.state === "unavailable") unavailable.push(status);
+    // 其余非 ok 状态(文件缺失、无权限、归档,以及 sha256 不符的 verify_failed)只在失效文件落在本次依赖集里时拒绝
+    if (status.state !== "ok") unavailable.push(status);
   }
 
   const catalog = await readDependency(binding.meta.catalog.key, () => catalogOf(binding.meta.catalog));
@@ -222,7 +227,7 @@ export async function planRestore(
     else dependencies.set(ref.key, ref);
   }
 
-  const baseCatalog = { key: `${metaRoot}/meta/${baseName}/catalog.json.gz`, sha256: "" };
+  const baseCatalog = { key: `${metaRoot}/meta/${baseName}/catalog.json.gz`, sha256: null };
   let baseOids: Set<number> | undefined;
   for (const { oid } of catalog.tables) {
     let start: PlannedTable["start"] | undefined;
@@ -256,8 +261,9 @@ export async function planRestore(
   dependOn(binding.meta.catalog);
   dependOn(binding.meta.digests);
   dependOn(target.manifest.sequences);
-  const auth = target.manifest.auth as AuthSection | null;
-  if (auth?.status === "included") dependOn(auth.dump!);
+  // 只取依赖集需要的字段;Auth 段其余内容由 Auth 恢复模块自己校验
+  const auth = target.manifest.auth as { status?: unknown; dump?: FileRef } | null;
+  if (auth?.status === "included" && auth.dump) dependOn(auth.dump);
 
   for (const status of unavailable) {
     // 基线目录在规划时已读,回放不再下载;如果用它决定了起点,仍要检查其离线状态。
