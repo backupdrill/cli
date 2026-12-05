@@ -187,3 +187,67 @@ test("a bucket that disappears mid-copy is a failure, not a 'deleted file'; reas
     );
   });
 });
+
+test("a target that never confirms is given up on after the grace period, without overrunning the job", async () => {
+  await withBuckets(async ({ source, cfg, dest, target }) => {
+    source.objects.set("never.txt", Buffer.from("read in full"));
+    target.fail((req) => (req.method === "PUT" ? "hang" : null));
+    const started = Date.now();
+    const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() + 100), commitGraceMs: 100 });
+    assert.ok(Date.now() - started < 5_000, "must not wait past deadline + grace + the reconcile check");
+    assert.deepEqual(r.partial, { copied: 0, total: 1, notCopied: [{ reason: "time_budget", count: 1 }] });
+  });
+});
+
+test("a write the target stored but never confirmed is found by the reconcile check and counted as copied", async () => {
+  await withBuckets(async ({ source, cfg, dest, target }) => {
+    source.objects.set("landed.txt", Buffer.from("stored, reply lost"));
+    target.fail((req) => (req.method === "PUT" ? { storeThenHang: true } : null));
+    const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() + 100), commitGraceMs: 100 });
+    assert.equal(r.partial, null);
+    assert.deepEqual(r.files.map((f) => f.key), ["landed.txt"]);
+  });
+});
+
+test("a source that stops mid-body is cut off at the deadline and nothing lands on the target", async () => {
+  await withBuckets(async ({ source, cfg, dest, target }) => {
+    source.objects.set("half.bin", Buffer.alloc(64 * 1024, 7));
+    source.fail((req) => (req.method === "GET" && req.key === "half.bin" ? { partialThenHang: 1024 } : null));
+    const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() + 300), stallMs: 60_000 });
+    assert.deepEqual(r.partial, { copied: 0, total: 1, notCopied: [{ reason: "time_budget", count: 1 }] });
+    await new Promise((res) => setTimeout(res, 100));
+    assert.equal(target.objects.size, 0);
+  });
+});
+
+test("a 404 without a 'no such key' code is only a deleted file if the object is really gone", async () => {
+  await withBuckets(async ({ source, cfg, dest }) => {
+    source.objects.set("still-here.txt", Buffer.from("x"));
+    source.fail((req) => (req.method === "GET" && req.key === "still-here.txt" ? { status: 404, code: "Misrouted" } : null));
+    await assert.rejects(() => syncStorage(cfg, dest), (e) => e instanceof StorageSyncError);
+  });
+  await withBuckets(async ({ source, cfg, dest }) => {
+    source.objects.set("keep.txt", Buffer.from("k"));
+    source.objects.set("gone.txt", Buffer.from("g"));
+    source.fail((req) => {
+      if (req.method === "GET" && req.key === "gone.txt") {
+        source.objects.delete("gone.txt");
+        return { status: 404, code: "Misrouted" };
+      }
+      return null;
+    });
+    const r = await syncStorage(cfg, dest);
+    assert.deepEqual(r.vanished, [{ bucket: "avatars", key: "gone.txt" }]);
+  });
+});
+
+test("asynchronous write-count reports are all settled before the copy returns", async () => {
+  await withBuckets(async ({ source, cfg, dest }) => {
+    for (let i = 0; i < 3; i++) source.objects.set(`f${i}.txt`, Buffer.from(String(i)));
+    const recorded = [];
+    const r = await syncStorage(cfg, dest, {
+      onWriteRequests: (d) => new Promise((res) => setTimeout(() => { recorded.push(d); res(); }, 50)),
+    });
+    assert.equal(recorded.reduce((a, b) => a + b, 0), r.writeRequests);
+  });
+});

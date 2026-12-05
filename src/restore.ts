@@ -215,6 +215,14 @@ export function assertRequestApplies(
         "Storage files to download."
     );
   }
+  // 部分复制、一个文件也没复制进来的快照,本地下载同样无事可做:不能把空操作报成一次成功恢复
+  // (Storage 本来就是空的完整快照不在此列,照旧下载 0 个文件)
+  if (!wantsDatabase && !wantsStorageUpload && manifest.storage?.partial && manifest.storage.files.length === 0) {
+    throw new Error(
+      "nothing to do: no database restore was requested (--database) and none of this snapshot's " +
+        "Storage files were copied when it was taken."
+    );
+  }
 }
 
 /**

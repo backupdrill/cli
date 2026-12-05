@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { chmod, copyFile, lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
 import type { Readable } from "node:stream";
 import { parseManifest, type Manifest } from "./manifest.js";
@@ -109,9 +111,10 @@ async function assertRealDirectory(path: string, what: string): Promise<void> {
 }
 
 /**
- * 把下载目录里要用的文件固定下来再核对:每个文件硬链接(跨文件系统时复制)到下载目录里一个只有本进程
- * 知道的暂存目录,核对的是暂存的那一份,恢复也只读暂存的那一份。核对和恢复之间再跑一次下载脚本
- * (它先写临时文件再改名)换掉了原文件,也碰不到已经固定下来的这一份。
+ * 把下载目录里要用的文件固定下来再核对:每个文件复制到一个只有本进程能读写的暂存目录(文件系统支持时是
+ * 写时复制的克隆,不占双份空间),核对的是暂存的那一份,恢复也只读暂存的那一份,manifest 用核对时读到的
+ * 原文。之后下载目录里的文件不管被换掉还是被就地改写,都碰不到这一份。暂存目录优先放在下载目录里
+ * (同一个文件系统,克隆最便宜);下载目录只读时放到系统临时目录。
  *
  * 核对:manifest 里登记的数据库归档、Auth 归档、每个 Storage 文件都必须在、大小和 sha256 都对。
  * 任何一个不对就不开始(托管 PRD §5.7)。下载目录本身、files/ 和每个文件都不许是符号链接。
@@ -130,7 +133,7 @@ export async function prepareDownloadedSnapshot(dir: string): Promise<PreparedDo
   const byKey = new Map(index.files.map((f) => [f.key, f]));
   const snapshot = index.snapshot;
 
-  const staging = await mkdtemp(join(root, ".restore-"));
+  const staging = await mkdtemp(join(root, ".restore-")).catch(() => mkdtemp(join(tmpdir(), "backupdrill-restore-")));
   await chmod(staging, 0o700);
   const cleanup = () => rm(staging, { recursive: true, force: true });
   try {
@@ -145,15 +148,14 @@ export async function prepareDownloadedSnapshot(dir: string): Promise<PreparedDo
       if (!st) throw new Error(`the download is missing ${key} (${entry.path}) — run the download script again to finish it`);
       if (st.isSymbolicLink() || !st.isFile()) throw new Error(`${entry.path} is not a regular file — download the backup again`);
       const dest = join(staging, String(staged.size + 1));
-      await link(src, dest).catch(async (error: NodeJS.ErrnoException) => {
-        if (error.code !== "EXDEV" && error.code !== "EPERM" && error.code !== "EMLINK") throw error;
-        await copyFile(src, dest);
-      });
+      // 独立的一份(克隆或复制),不和原件共用存储:原件之后被就地改写也不影响它
+      await copyFile(src, dest, fsConstants.COPYFILE_FICLONE);
       staged.set(key, dest);
       return dest;
     };
 
-    const manifest = parseManifest(await readFile(await stage(snapshotKey(snapshot, "manifest.json")), "utf8"));
+    const manifestText = await readFile(await stage(snapshotKey(snapshot, "manifest.json")), "utf8");
+    const manifest = parseManifest(manifestText);
     const expected: { key: string; bytes: number; sha256: string }[] = [
       { key: snapshotKey(snapshot, basename(manifest.dump.key)), bytes: manifest.dump.bytes, sha256: manifest.dump.sha256 },
     ];
@@ -200,8 +202,8 @@ export async function prepareDownloadedSnapshot(dir: string): Promise<PreparedDo
     };
     const reader: SnapshotReader = {
       name: snapshot,
-      // 返回核对时解析的同一份 manifest 原文
-      readManifest: async () => readFile(pathOf(snapshotKey(snapshot, "manifest.json")), "utf8"),
+      // 返回核对时读到、解析过的同一份 manifest 原文
+      readManifest: async () => manifestText,
       downloadDump: (m, dest) => copyOut(snapshotKey(snapshot, basename(m.dump.key)), dest),
       downloadAuthDump: async (m, dest) => {
         if (m.auth?.status !== "included" || !m.auth.dump) throw new Error("this snapshot has no Auth archive");

@@ -6,6 +6,7 @@ import {
   ListBucketsCommand,
   ListObjectsV2Command,
   GetObjectCommand,
+  HeadObjectCommand,
   type GetObjectCommandOutput,
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
@@ -132,11 +133,13 @@ export interface StorageSyncOptions {
   deadline?: Date;
   /** 读取停滞多久中止这个文件;默认 STORAGE_STALL_MS */
   stallMs?: number;
+  /** 源读完后、截止之后再等目标确认多久;默认 STORAGE_COMMIT_GRACE_MS(只在设了 deadline 时有意义) */
+  commitGraceMs?: number;
   /**
    * 写请求计数回报(给托管服务按账号累计操作费):复制途中每 STORAGE_WRITE_REPORT_EVERY 次回报一次增量,
    * 结束时回报余数。含分片的每一片和 SDK 重试的每一次。
    */
-  onWriteRequests?: (delta: number) => void;
+  onWriteRequests?: (delta: number) => void | Promise<void>;
 }
 
 export interface StorageSyncResult {
@@ -172,13 +175,6 @@ export class StorageSyncError extends Error {
 
 type SdkError = { name?: string; Code?: string; code?: string; message?: string; $metadata?: { httpStatusCode?: number } };
 
-/** 只有"这个对象不在了"才算被删;桶不在、没权限都不是 */
-function isMissingObject(error: unknown): boolean {
-  const e = error as SdkError;
-  const code = e?.Code ?? e?.name;
-  if (code === "NoSuchBucket") return false;
-  return code === "NoSuchKey" || code === "NotFound" || e?.$metadata?.httpStatusCode === 404;
-}
 
 /**
  * 写进 manifest、RECOVERY.md 和日志的失败原因:只用归一化的说法和 S3 错误码,
@@ -243,12 +239,18 @@ export async function syncStorage(
   // 2. 写请求计数:只在这一段挂在目标客户端上,结束即摘掉
   let writeRequests = 0;
   let reported = 0;
+  // 回报按顺序一个接一个落(回调可以是异步的,比如写进数据库);返回之前全部等完。
+  // 回报失败只记警告:计数是操作费的护栏,不该让这次备份失败
+  let reporting: Promise<void> = Promise.resolve();
   const report = (force: boolean) => {
-    if (!opts.onWriteRequests) return;
+    const onWrite = opts.onWriteRequests;
+    if (!onWrite) return;
     const delta = writeRequests - reported;
     if (delta > 0 && (force || delta >= STORAGE_WRITE_REPORT_EVERY)) {
       reported = writeRequests;
-      opts.onWriteRequests(delta);
+      reporting = reporting
+        .then(() => onWrite(delta))
+        .catch((error) => log.warn(`Storage write count not recorded: ${(error as Error).message}`));
     }
   };
   const counterName = `backupdrill-storage-write-counter-${randomUUID()}`;
@@ -297,7 +299,11 @@ export async function syncStorage(
       }
 
       const started = Date.now();
-      const outcome = await copyOne(src, target, obj, targetKey, { deadline: opts.deadline, stallMs });
+      const outcome = await copyOne(src, target, obj, targetKey, {
+        deadline: opts.deadline,
+        stallMs,
+        commitGraceMs: opts.commitGraceMs ?? STORAGE_COMMIT_GRACE_MS,
+      });
       if (outcome.kind === "copied") {
         files.push(outcome.file);
         totalBytes += outcome.file.bytes;
@@ -312,6 +318,7 @@ export async function syncStorage(
   } finally {
     target.client.middlewareStack.remove(counterName);
     report(true);
+    await reporting;
   }
 
   for (const bucket of buckets) {
@@ -332,33 +339,46 @@ type CopyOutcome =
   | { kind: "vanished" }
   | { kind: "skipped"; reason: "time_budget" | "read_stalled" };
 
-/** 复制一个文件。到点或停滞时中止读取和上传(分片上传被取消,单次上传中止不生成对象)。 */
+/** 源读完、到了截止还没等到目标确认时,再多等多久;之后中止上传并核对目标上到底有没有这个对象 */
+export const STORAGE_COMMIT_GRACE_MS = 60_000;
+/** 核对(HeadObject)本身的时限 */
+const STORAGE_RECONCILE_MS = 15_000;
+
+/**
+ * 复制一个文件。
+ *  - 源还在读的时候到点或停滞:中止读取和上传。正文没发完,S3 / R2 不会存下这个对象(分片上传由 SDK
+ *    取消、未完成的分片由桶的生命周期清理)。
+ *  - 源已经读完、还在等目标确认:慢的目标不算"读取停滞";到截止后再给 commitGraceMs,还没确认就中止,
+ *    然后用 HeadObject 核对目标上有没有大小一致的对象 —— 有就算复制成功(字节和校验和我们都算过了),
+ *    没有就记"时间预算",绝不把 Storage 拖过任务期限。
+ */
 async function copyOne(
   src: S3Client,
   target: { client: S3Client; bucket: string },
   obj: { bucket: string; key: string; size: number },
   targetKey: string,
-  limits: { deadline?: Date; stallMs: number }
+  limits: { deadline?: Date; stallMs: number; commitGraceMs: number }
 ): Promise<CopyOutcome> {
   const controller = new AbortController();
   let abortReason: "time_budget" | "read_stalled" | null = null;
-  // 源读完之后不再中止:上传请求的正文已经完整发出时再中止,对象可能在我们记"没复制"之后照样落进桶里。
-  // 只在正文还没读完时中止,S3 / R2 不会存下不完整的上传(分片上传由 SDK 取消、未完成的分片由生命周期清理)
   let sourceDone = false;
+  let commitTimedOut = false;
   const stop = (reason: "time_budget" | "read_stalled") => {
     if (abortReason || sourceDone) return;
     abortReason = reason;
     controller.abort();
   };
   let lastByteAt = Date.now();
-  const timers: NodeJS.Timeout[] = [];
+  const readTimers: NodeJS.Timeout[] = [];
+  let commitTimer: NodeJS.Timeout | null = null;
   if (limits.deadline) {
-    timers.push(setTimeout(() => stop("time_budget"), Math.max(0, limits.deadline.getTime() - Date.now())));
+    readTimers.push(setTimeout(() => stop("time_budget"), Math.max(0, limits.deadline.getTime() - Date.now())));
   }
-  const watchdog = setInterval(() => {
-    if (Date.now() - lastByteAt > limits.stallMs) stop("read_stalled");
-  }, Math.min(5000, Math.max(50, Math.floor(limits.stallMs / 4))));
-  timers.push(watchdog);
+  readTimers.push(
+    setInterval(() => {
+      if (Date.now() - lastByteAt > limits.stallMs) stop("read_stalled");
+    }, Math.min(5000, Math.max(50, Math.floor(limits.stallMs / 4))))
+  );
 
   let upload: Upload | null = null;
   try {
@@ -369,7 +389,7 @@ async function copyOne(
       });
     } catch (error) {
       if (abortReason) return { kind: "skipped", reason: abortReason };
-      if (isMissingObject(error)) return { kind: "vanished" };
+      if (await vanishedAtSource(src, obj, error)) return { kind: "vanished" };
       throw new StorageSyncError(`could not read a Storage file: ${describeStorageError(error)}`, error);
     }
     const body = got.Body as Readable;
@@ -383,9 +403,16 @@ async function copyOne(
         cb(null, chunk);
       },
       flush(cb) {
-        // 源读完:停掉停滞检测和到点中止,剩下的只是等目标确认(慢的目标不算"读取停滞")
+        // 源读完:读取侧的到点中止和停滞检测停掉,换成"等目标确认"的时限
         sourceDone = true;
-        for (const t of timers) clearTimeout(t);
+        for (const t of readTimers) clearTimeout(t);
+        if (limits.deadline) {
+          const wait = Math.max(0, limits.deadline.getTime() - Date.now()) + limits.commitGraceMs;
+          commitTimer = setTimeout(() => {
+            commitTimedOut = true;
+            controller.abort();
+          }, wait);
+        }
         cb();
       },
     });
@@ -399,6 +426,13 @@ async function copyOne(
       abortController: controller,
       params: { Bucket: target.bucket, Key: targetKey, Body: meter },
     });
+    const file = (): StorageFile => ({
+      bucket: obj.bucket,
+      key: obj.key,
+      bytes,
+      sha256: hash.digest("hex"),
+      ...fileMetadataFromS3(got),
+    });
     try {
       await Promise.all([copy, upload.done()]);
     } catch (error) {
@@ -406,19 +440,53 @@ async function copyOne(
       body.destroy();
       await upload.abort().catch(() => {});
       if (abortReason) return { kind: "skipped", reason: abortReason };
+      if (commitTimedOut) {
+        // 正文已经完整发出,目标没在时限内确认:核对它到底落没落下
+        return (await landedOnTarget(target, targetKey, bytes))
+          ? { kind: "copied", file: file() }
+          : { kind: "skipped", reason: "time_budget" };
+      }
       throw new StorageSyncError(`could not copy a Storage file: ${describeStorageError(error)}`, error);
     }
-    return {
-      kind: "copied",
-      file: {
-        bucket: obj.bucket,
-        key: obj.key,
-        bytes,
-        sha256: hash.digest("hex"),
-        ...fileMetadataFromS3(got),
-      },
-    };
+    return { kind: "copied", file: file() };
   } finally {
-    for (const t of timers) clearTimeout(t);
+    for (const t of readTimers) clearTimeout(t);
+    if (commitTimer) clearTimeout(commitTimer);
+  }
+}
+
+/** 目标上有没有这个对象、大小是不是我们发出去的那么多(核对有时限,核对不了就当没有) */
+async function landedOnTarget(target: { client: S3Client; bucket: string }, key: string, bytes: number): Promise<boolean> {
+  try {
+    const head = await target.client.send(new HeadObjectCommand({ Bucket: target.bucket, Key: key }), {
+      abortSignal: AbortSignal.timeout(STORAGE_RECONCILE_MS),
+    });
+    return head.ContentLength === bytes;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 读取时 404,是不是"这个文件在复制途中被删了":只认明确的 NoSuchKey;其他 404(没有错误码、
+ * 或错误码不是对象缺失)再用 HeadObject 复核一次,确认对象不在(而不是桶没了、端点错了)才算。
+ */
+async function vanishedAtSource(
+  src: S3Client,
+  obj: { bucket: string; key: string },
+  error: unknown
+): Promise<boolean> {
+  const e = error as SdkError;
+  const code = e?.Code ?? e?.name;
+  if (code === "NoSuchKey") return true;
+  if (e?.$metadata?.httpStatusCode !== 404 || code === "NoSuchBucket") return false;
+  try {
+    await src.send(new HeadObjectCommand({ Bucket: obj.bucket, Key: obj.key }), {
+      abortSignal: AbortSignal.timeout(STORAGE_RECONCILE_MS),
+    });
+    return false; // 对象还在:那个 404 不是"被删了"
+  } catch (headError) {
+    const h = headError as SdkError;
+    return (h?.name === "NotFound" || h?.Code === "NotFound") && h?.$metadata?.httpStatusCode === 404;
   }
 }

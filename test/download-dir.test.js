@@ -131,10 +131,13 @@ test("prepare: a file replaced after the check does not reach the restore (it re
     const entry = entries.find((e) => e.key === "snap/storage/docs/f.txt");
     await writeFile(join(dir, "tmp-replacement"), "tampered");
     await rename(join(dir, "tmp-replacement"), join(dir, entry.path));
+    // 或者被就地改写(同一个文件)
+    await writeFile(join(dir, entries.find((e) => e.key === "snap/manifest.json").path), "{}");
     const reader = await prepared.store.openSnapshot();
     let text = "";
     for await (const c of await reader.storageSource(prepared.manifest).open("docs", "f.txt")) text += c;
     assert.equal(text, "original");
+    assert.equal(JSON.parse(await reader.readManifest()).projectName, "demo", "the checked manifest text is reused");
     await prepared.cleanup();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -226,5 +229,24 @@ test("the CLI restores --from-dir on a machine with no bucket, keys or config fi
   } finally {
     await rm(dir, { recursive: true, force: true });
     await rm(work, { recursive: true, force: true });
+  }
+});
+
+test("a partial snapshot with no Storage files copied is not reported as a successful local restore", async () => {
+  const manifest = {
+    ...dbOnly,
+    storage: { fileCount: 0, totalBytes: 0, files: [], partial: { copied: 0, total: 2, notCopied: [{ reason: "time_budget", count: 2 }] } },
+  };
+  const { dir } = await makeDownload(manifest);
+  try {
+    const prepared = await prepareDownloadedSnapshot(dir);
+    await assert.rejects(
+      () => runRestore({ databaseUrl: NO_SOURCE_DATABASE, projectName: "demo", schemas: ["public"] },
+        { store: prepared.store, storageDir: join(dir, "out") }),
+      /nothing to do/
+    );
+    await prepared.cleanup();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
