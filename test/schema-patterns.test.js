@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
 import { runBackup } from "../dist/backup.js";
+import { runEstimate } from "../dist/estimate.js";
 import { readableMemoryStore, sql, startPostgres } from "./auth-fixtures.js";
 
 const x = promisify(execFile);
@@ -296,7 +297,7 @@ test(
           withEnv({ BACKUPDRILL_PG_DUMP: wrapper, BACKUPDRILL_PG_RESTORE: pgRestore }, () =>
             runBackup({ projectName: "away-and-back", databaseUrl: url, schemas: ["APP_*"] }, { store })
           ),
-          /The dump doesn't hold what this backup recorded for it \(missing: "app_two\.t2"\)\. Tables or schemas probably changed while the backup ran/
+          /The dump's table list doesn't match the backup manifest \(missing: "app_two\.t2"\)\. Tables or schemas probably changed while the backup ran/
         );
         assert.equal(mem.manifest(), undefined, "no manifest written");
       });
@@ -332,7 +333,7 @@ test(
         const { created, store } = countingStore();
         await assert.rejects(
           runBackup({ projectName: "latin1db", databaseUrl: latinUrl, schemas: ["public", "café_*"] }, { store }),
-          /pg_dump would read the schema pattern\(s\) "café_\*" as LATIN1 \(the database's encoding\), not UTF-8/
+          /pg_dump could read the schema pattern\(s\) "café_\*" as LATIN1 \(the database's default encoding\) instead of UTF-8.*set PGCLIENTENCODING=UTF8\./
         );
         assert.equal(created(), 0);
       });
@@ -343,7 +344,7 @@ test(
           withEnv({ PGCLIENTENCODING: "LATIN1" }, () =>
             runBackup({ projectName: "latin1", databaseUrl: url, schemas: ["public", "café_*"] }, { store })
           ),
-          /pg_dump would read the schema pattern\(s\) "café_\*" as LATIN1 \(PGCLIENTENCODING\), not UTF-8/
+          /pg_dump could read the schema pattern\(s\) "café_\*" as LATIN1 \(PGCLIENTENCODING\) instead of UTF-8/
         );
         assert.equal(created(), 0);
         // ASCII 模式不受客户端编码影响,照常备份
@@ -352,6 +353,49 @@ test(
           runBackup({ projectName: "latin1-ascii", databaseUrl: url, schemas: ["public"] }, { store: ok.store })
         );
         assert.deepEqual(manifest.database.schemas, ["public"]);
+      });
+
+      await t.test("a non-ASCII pattern with client_encoding in the connection string: refused by backup and estimate", async () => {
+        const latinUrl = `${url}?client_encoding=LATIN1`;
+        const { created, store } = countingStore();
+        await assert.rejects(
+          runBackup({ projectName: "url-latin1", databaseUrl: latinUrl, schemas: ["public", "café_*"] }, { store }),
+          /pg_dump could read the schema pattern\(s\) "café_\*" as LATIN1 \(client_encoding in the connection string\) instead of UTF-8.*set client_encoding=UTF8 in the connection string/
+        );
+        assert.equal(created(), 0);
+        await assert.rejects(
+          runEstimate({ databaseUrl: latinUrl, schemas: ["public", "café_*"] }, { planLabel: "Pro", includedGb: 250, pricePerGb: 0.09 }),
+          /pg_dump could read the schema pattern\(s\) "café_\*" as LATIN1 \(client_encoding in the connection string\)/
+        );
+        // 连接串里明说 UTF-8 时照常
+        const ok = countingStore();
+        const manifest = await runBackup(
+          { projectName: "url-utf8", databaseUrl: `${url}?client_encoding=UTF8`, schemas: ["public", "café_*"] },
+          { store: ok.store }
+        ).catch((error) => error);
+        assert.doesNotMatch(String(manifest?.message ?? ""), /could read the schema pattern/);
+      });
+
+      await t.test("a schema renamed within the wildcard and back while pg_dump runs: the dump's table list catches it", {
+        skip: canRunPsql ? false : "requires psql",
+      }, async () => {
+        // app_two → app_twee 仍落在 APP_* 里:两次解析一样、表的 OID 也都在归档里,只有归档里的 schema 名字不同
+        const wrapper = join(work, "pg_dump_rename_within");
+        writeFileSync(
+          wrapper,
+          `#!/bin/sh\ncase "$*" in *--schema=*) psql "${url}" -q -c "alter schema app_two rename to app_twee" >/dev/null ;; esac\n` +
+            `"${realPgDump}" "$@"\nstatus=$?\n` +
+            `case "$*" in *--schema=*) psql "${url}" -q -c "alter schema app_twee rename to app_two" >/dev/null ;; esac\nexit $status\n`
+        );
+        chmodSync(wrapper, 0o755);
+        const { mem, store } = countingStore();
+        await assert.rejects(
+          withEnv({ BACKUPDRILL_PG_DUMP: wrapper, BACKUPDRILL_PG_RESTORE: pgRestore }, () =>
+            runBackup({ projectName: "within", databaseUrl: url, schemas: ["APP_*"] }, { store })
+          ),
+          /The dump's table list doesn't match the backup manifest \(under a different name in the dump: "app_two\.t2"\)/
+        );
+        assert.equal(mem.manifest(), undefined, "no manifest written");
       });
 
       await t.test("database.schema form: refused up front instead of guessing", async () => {

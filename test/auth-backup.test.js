@@ -139,8 +139,17 @@ test("RECOVERY.md: an Auth backup skipped for a non-plain schema name doesn't cl
   // 2.12.1 之前的快照:用了模式写法,主 dump 里可能有 auth,说法照旧
   assert.match(notPlain, /only if one of those patterns matched auth/);
   const notPlainName = renderRecoveryDoc({ ...baseManifest(), auth: { status: "skipped", reason: "schema_names_not_plain" } }, ctx);
-  assert.match(notPlainName, /the main dump excluded `auth`, and a selected schema name fell outside the naming rule for `auth.dump`/);
+  assert.match(notPlainName, /one of the selected schema names blocks `auth.dump`. Each name must start with `a`–`z` or `_`/);
   assert.doesNotMatch(notPlain, /the auth schema is part of the database dump/);
+  // Auth 随 auth schema 进了主 dump:清单和"Not covered"两处说法一致,不再说 Auth 用户不在快照里
+  const inDump = renderRecoveryDoc(
+    { ...baseManifest(), database: { ...baseManifest().database, schemas: ["auth", "public"] }, auth: { status: "skipped", reason: "schemas_include_auth" } },
+    ctx
+  );
+  assert.match(inDump, /`auth.users` and `auth.identities` are in the database dump above/);
+  assert.match(inDump, /## Not covered — plan for these separately\n\nSecret values, Edge Function code and most platform settings are \*\*NOT in this\nsnapshot\*\*/);
+  assert.doesNotMatch(inDump, /Auth users\/sessions/);
+  assert.doesNotMatch(inDump, /Supabase Auth users\*\*: not in this snapshot/);
   const included = renderRecoveryDoc(
     { ...baseManifest(), auth: { ...includedAuth(), passwordHashes: { none: 1, portable: 1, encrypted: 0, unrecognized: 2 } } },
     ctx

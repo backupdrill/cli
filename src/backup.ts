@@ -29,7 +29,7 @@ import { TOOL_VERSION } from "./version.js";
 import { parsePgDumpMajor, resolvePgRestoreBin } from "./pgbin.js";
 import { relationBytes } from "./estimate.js";
 import { captureIdentifiedGrants, grantsHeldThroughout, type IdentifiedGrants } from "./grants.js";
-import { resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
+import { assertPatternsReadAlike, resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
 
 // 解析函数搬到了 pgbin(演练与恢复都要读 pg_restore 版本,放这里会成环);保留旧出口
 export { parsePgDumpMajor };
@@ -196,37 +196,20 @@ async function readSchemaNames(databaseUrl: string, patterns: string[]): Promise
 }
 
 /**
- * pg_dump 按客户端编码读命令行里的模式(没设 PGCLIENTENCODING 时就是源库的编码),BackupDrill 的连接用 UTF-8。
- * 两边不是同一种编码、模式里又有非 ASCII 字符时,匹配到的 schema 可能不一样,manifest 就对不上转储:动手之前拦下
- */
-function assertPatternsReadAlike(patterns: string[], serverEncoding: string): void {
-  const fromEnv = process.env.PGCLIENTENCODING?.trim();
-  const encoding = fromEnv || serverEncoding;
-  if (/^(utf-?8|unicode)$/i.test(encoding)) return;
-  const nonAscii = patterns.filter((p) => /[^\x00-\x7f]/.test(p));
-  if (nonAscii.length) {
-    throw new Error(
-      `pg_dump would read the schema pattern(s) ${nonAscii.map((p) => JSON.stringify(p)).join(", ")} as ${encoding} ` +
-        `(${fromEnv ? "PGCLIENTENCODING" : "the database's encoding"}), not UTF-8, so it could select different schemas ` +
-        `than BackupDrill records. Use ASCII patterns${fromEnv ? ", or unset PGCLIENTENCODING or set it to UTF8" : ""}.`
-    );
-  }
-}
-
-/**
  * 归档目录(`pg_restore --list`)和 manifest 对得上:manifest 记的每张表(扩展成员除外,pg_dump 不导出它们)
- * 都在归档里,归档里也没有落在备份范围之外的表。按 OID 比,不看名字:转储期间改了名、又改回去的 schema
- * 在两次解析里看着一样,在归档里却会缺表。对不上就让备份失败,不写 manifest
+ * 都在归档里、名字也一样,归档里也没有落在备份范围之外的表。按 OID 找表:转储期间改了名、又改回去的
+ * schema 在两次解析里看着一样,在归档里却会缺表或换了名字。对不上就让备份失败,不写 manifest
  */
 async function assertDumpMatchesManifest(databaseUrl: string, toc: string, db: DbFacts): Promise<void> {
-  const inArchive = new Set<string>();
+  // OID → 归档目录里这一行在类型之后的部分("<schema> <表名> <owner>")
+  const inArchive = new Map<string, string>();
   for (const line of toc.split("\n")) {
-    const match = line.match(/^\d+; 1259 (\d+) (?:TABLE|MATERIALIZED VIEW) /);
-    if (match) inArchive.add(match[1]);
+    const match = line.match(/^\d+; 1259 (\d+) (?:TABLE|MATERIALIZED VIEW) (.*)$/);
+    if (match) inArchive.set(match[1], match[2]);
   }
   const key = (schema: string, name: string) => `${schema}\u0000${name}`;
   const known = new Set(db.tableOids.map((t) => t.oid));
-  const extra = [...inArchive].filter((oid) => !known.has(oid));
+  const extra = [...inArchive.keys()].filter((oid) => !known.has(oid));
   // 归档里多出来的表现在叫什么。在备份范围内的不算问题(转储期间新建的,或删了又建的同名表);
   // 范围之外的才说明 pg_dump 选中的 schema 和记下的不一样
   let extraNow: Array<{ schema: string; name: string }> = [];
@@ -248,20 +231,35 @@ async function assertDumpMatchesManifest(databaseUrl: string, toc: string, db: D
   const outside = extraNow.filter((r) => !db.schemas.includes(r.schema)).map((r) => quotedName(`${r.schema}.${r.name}`));
   // manifest 按名字记表:原来那张被删了、归档里是同名的新表,manifest 说的仍然是对的
   const recreated = new Set(extraNow.map((r) => key(r.schema, r.name)));
-  const missing = db.tableOids.flatMap((t, i) => {
+  const missing: string[] = [];
+  // 同一个 OID 在归档里叫别的名字:schema 在转储前改了名、转储后又改回来(都还落在模式里),两次解析
+  // 看着一样,归档里的 schema 名字却和 manifest 不同,恢复时会去错的 schema 查空、补授权
+  const renamed: string[] = [];
+  db.tableOids.forEach((t, i) => {
     const { schema, name } = db.tables[i];
-    if (t.extensionMember || inArchive.has(t.oid) || recreated.has(key(schema, name))) return [];
-    return [quotedName(`${schema}.${name}`)];
+    if (t.extensionMember) return;
+    const archived = inArchive.get(t.oid);
+    if (archived === undefined) {
+      if (!recreated.has(key(schema, name))) missing.push(quotedName(`${schema}.${name}`));
+      return;
+    }
+    if (!archived.startsWith(`${tocText(schema)} ${tocText(name)} `)) renamed.push(quotedName(`${schema}.${name}`));
   });
-  if (missing.length || outside.length) {
+  if (missing.length || outside.length || renamed.length) {
     const show = (names: string[]) => names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "");
     throw new Error(
-      "The dump doesn't hold what this backup recorded for it" +
+      "The dump's table list doesn't match the backup manifest" +
         (missing.length ? ` (missing: ${show(missing)})` : "") +
+        (renamed.length ? ` (under a different name in the dump: ${show(renamed)})` : "") +
         (outside.length ? ` (from schemas outside the backup: ${show(outside)})` : "") +
         ". Tables or schemas probably changed while the backup ran. Run the backup again."
     );
   }
+}
+
+/** `pg_restore --list` 写名字时把换行、回车换成空格(PostgreSQL 的 sanitize_line),比对前照样处理 */
+function tocText(name: string): string {
+  return name.replace(/[\r\n]/g, " ");
 }
 
 async function readGrants(databaseUrl: string, schemas: string[]): Promise<IdentifiedGrants[]> {
@@ -313,8 +311,11 @@ interface MainDumpResult {
 
 /**
  * 把 pg_dump 的输出同时交给 `pg_restore --list`。不等它(不管背压):它读完开头的目录就退出,之后的写入直接丢掉。
- * 找不到 pg_restore、版本读不了这个归档,都只是"没核对",由调用方决定怎么说
+ * 它不读了却又没退出时,积压的写入会留在内存里,超过 TOC_LISTER_MAX_QUEUED 就放弃核对,不拖垮备份。
+ * 找不到 pg_restore、版本读不了这个归档、卡住,都只是"没核对",由调用方决定怎么说
  */
+const TOC_LISTER_MAX_QUEUED = 64 * 1024 * 1024;
+
 function startTocLister(): { write: (chunk: Buffer) => void; stop: () => void; finish: () => Promise<string | null> } {
   // 从 BACKUPDRILL_PG_DUMP 同目录推出来的路径不存在时(比如它指向一个包装脚本),退回 PATH 上的 pg_restore
   const resolved = resolvePgRestoreBin();
@@ -342,7 +343,14 @@ function startTocLister(): { write: (chunk: Buffer) => void; stop: () => void; f
   });
   return {
     write: (chunk) => {
-      if (open && proc.stdin.writable) proc.stdin.write(chunk);
+      if (!open || !proc.stdin.writable) return;
+      if (proc.stdin.writableLength > TOC_LISTER_MAX_QUEUED) {
+        open = false;
+        tocListError = "it stopped reading the archive";
+        proc.kill("SIGKILL");
+        return;
+      }
+      proc.stdin.write(chunk);
     },
     stop: () => {
       open = false;
@@ -542,14 +550,14 @@ const AUTH_SKIP_TEXT: Record<string, string> = {
     "the backup role can't read every row of auth.users and auth.identities (it needs BYPASSRLS or superuser, plus read access)",
   no_auth_schema: "this database has no Supabase auth schema",
   unsupported_destination: "this backup destination can't hold the Auth archive yet",
-  schemas_include_auth: "your schema list includes auth, so the Auth users are in the database dump",
+  schemas_include_auth: "the selected schemas include auth, so the Auth users are in the database dump",
   // 2.12.1 之前:模式写法算不清选中哪些 schema。新快照不再记这个原因,旧快照的说法照旧
   schemas_not_plain:
     "your schema list uses a pattern or a quoted name, so the Auth users aren't backed up separately " +
     "(they are in the database dump only if one of those patterns matches auth)",
   schema_names_not_plain:
-    "a selected schema name isn't a plain lowercase identifier (a lowercase ASCII letter or underscore, then letters, digits or underscores), " +
-    "so the Auth users aren't backed up separately; auth isn't among the selected schemas, so they aren't in the database dump either",
+    "one of the selected schema names blocks auth.dump, and the database dump excludes auth. " +
+    "Each name must start with a–z or _ and use only a–z, 0–9 and _",
   too_large: "the Auth archive is larger than 2 GiB",
   snapshot_unavailable: "a consistent snapshot for the Auth export couldn't be set up",
 };
@@ -888,7 +896,7 @@ export async function runBackup(
 
   log.step("Inspecting database…");
   const db = await inspectDatabase(config.databaseUrl, config.schemas);
-  assertPatternsReadAlike(config.schemas, db.serverEncoding);
+  assertPatternsReadAlike(config.schemas, db.serverEncoding, config.databaseUrl);
   // 授权、Auth 判断、manifest 用解析出来的 schema 名字;pg_dump 拿原样的模式(见 schema-patterns.ts)
   const serverMajor = majorOf(db.serverVersionNum);
   log.ok(

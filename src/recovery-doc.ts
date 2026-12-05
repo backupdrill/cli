@@ -56,7 +56,7 @@ const AUTH_NOT_INCLUDED_TEXT: Record<string, string> = {
   schemas_not_plain:
     "the schema list used a pattern or a quoted name; the Auth users are in the database dump only if one of those patterns matched auth",
   schema_names_not_plain:
-    "the main dump excluded `auth`, and a selected schema name fell outside the naming rule for `auth.dump`. Names must start with a lowercase ASCII letter or `_`. The rest can contain lowercase ASCII letters, digits, or `_`",
+    "one of the selected schema names blocks `auth.dump`. Each name must start with `a`–`z` or `_` and use only `a`–`z`, `0`–`9` and `_`. The database dump excludes `auth`",
   too_large: "the Auth archive was larger than 2 GiB",
   snapshot_unavailable: "a consistent snapshot for the Auth export couldn't be set up",
 };
@@ -98,7 +98,7 @@ export function authRecoveryText(manifest: Manifest, place: RecoveryDocPlace): A
   (pg_dump custom format, ${mb(auth.dump!.bytes)} MB, sha256 \`${auth.dump!.sha256}\`) — ${auth.rows!.users.toLocaleString("en-US")} users, ${auth.rows!.identities.toLocaleString("en-US")} sign-in identities
 `
     : manifest.auth?.reason === "schemas_include_auth"
-      ? `- **Supabase Auth users**: in the database dump with the rest of the \`auth\` schema, not in a separate \`auth.dump\`
+      ? `- **Supabase Auth users**: \`auth.users\` and \`auth.identities\` are in the database dump above, with the rest of the \`auth\` schema. There's no separate \`auth.dump\`.
 `
       : manifest.auth
       ? `- **Supabase Auth users**: not in this snapshot (${AUTH_NOT_INCLUDED_TEXT[manifest.auth.reason ?? ""] ?? markdownCode(manifest.auth.reason ?? "not captured")})
@@ -277,9 +277,15 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
     `  --confirm-target <target-ref>`,
   ].join("\n");
 
-  // 没有 Auth 的快照:以下两段与 2.10.0 之前逐字一致
+  // 没有 Auth 的快照:以下两段与 2.10.0 之前逐字一致。Auth 用户随 auth schema 进了主 dump 的快照另说,
+  // 不能再写"不在快照里"
   const notCovered = auth
     ? auth.notCovered
+    : manifest.auth?.reason === "schemas_include_auth"
+    ? `Secret values, Edge Function code and most platform settings are **NOT in this
+snapshot**. After restoring, reconfigure them by hand. The Auth users are in the
+database dump with the rest of the \`auth\` schema (see "What this snapshot contains").
+`
     : `Supabase **Auth users/sessions, secret values, Edge Function code and most
 platform settings are NOT in this snapshot**. After restoring, reconfigure them
 by hand. This is a database + Storage snapshot, not a full project image.

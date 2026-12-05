@@ -3,7 +3,7 @@ import type { BackupConfig } from "./config.js";
 import { measureStorage } from "./storage.js";
 import { log } from "./log.js";
 import { connectPg } from "./supabase-ca.js";
-import { resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
+import { assertPatternsReadAlike, resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
 
 /**
  * Supabase egress 定价(2026-07-10 经核实,来源见 README「Egress & cost」)。
@@ -52,6 +52,9 @@ async function measureDbBytes(
   const client = await connectPg(databaseUrl);
   try {
     const schemas = await resolveSchemaPatterns(client, patterns);
+    // 和 backup 一样拦下 pg_dump 会读歪的模式,不给一份 backup 马上会拒绝的配置估费用
+    const encoding = (await client.query<{ server_encoding: string }>("show server_encoding")).rows[0].server_encoding;
+    assertPatternsReadAlike(patterns, encoding, databaseUrl);
     return { bytes: await relationBytes(client, schemas), schemas };
   } finally {
     await client.end();
