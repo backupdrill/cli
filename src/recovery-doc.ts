@@ -49,17 +49,20 @@ function quoteSqlIdent(name: string): string {
 
 const ereEscape = (s: string) => s.replace(/[.[\]{}()*+?^$|\\]/g, "\\$&");
 
-/** 手动恢复连到目标的连接串:和引擎校验 Supabase 连接一样做 verify-full,根证书见 SAVE_CA_STEP */
+/**
+ * 手动恢复连到目标的连接串:和引擎校验 Supabase 连接一样做 verify-full,根证书见 SAVE_CA_STEP。
+ * 连目标的命令都在子 shell 里先 export PGGSSENCMODE=disable(和 CLI 一样不走 GSSAPI 加密绕开 TLS);
+ * 用环境变量而不写进连接串:12 之前的 libpq 不认 gssencmode 参数,会直接拒绝连接串
+ */
 const TARGET_URL_TEMPLATE =
-  "postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt&gssencmode=disable";
+  "postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt";
 
 /**
- * 连接串里 sslrootcert 指向的文件:Supabase 根证书(引擎校验源库用的同一张,所有 Supabase 项目共用)。
- * 放在第一次连目标的那一步里,不放第 1 步:authRecoveryText 的恢复步骤会被托管 worker 单独拿去拼 Drive 手册,
- * 证书得跟着命令走
+ * 第 4 步开头:先存 Supabase 根证书(引擎校验源库用的同一张,所有 Supabase 项目共用),后面每个连目标的块都用它。
+ * 放在第 4 步而不是第 1 步:authRecoveryText 的恢复步骤会被托管 worker 单独拿去拼 Drive 手册,证书得跟着命令走
  */
 const SAVE_CA_STEP = `   Save Supabase's root certificate as \`supabase-ca.crt\` in the folder you run
-   the restore from. The connection uses it to check the Session Pooler's
+   the restore from. The connections below use it to check the Session Pooler's
    certificate, as the BackupDrill CLI does:
 
 \`\`\`bash
@@ -69,58 +72,70 @@ PEM
 \`\`\`
 `;
 
+/** 子 shell 里读目标库密码:隐藏输入,不进连接串、命令行和 shell 历史;子 shell 结束密码就没了 */
+const READ_TARGET_PASSWORD = [
+  "read -rs PGPASSWORD && export PGPASSWORD   # hidden prompt",
+  "export PGGSSENCMODE=disable",
+];
+
+/** 新 Supabase 项目自带、而且里面已经有表的 schema:转储里带着它们的表,单事务恢复一定在建表时失败 */
+const SUPABASE_SCHEMAS_WITH_TABLES = ["auth", "storage", "realtime"];
+
 /**
- * 生成 database.list 的几行 shell:主 dump 的目录里拿掉目标上已有 schema 的 CREATE SCHEMA 条目——一定已有的
- * public,以及第 2 步为装扩展先建好、又在备份范围里的 schema。和 CLI 的单事务恢复(restore-engine
- * prepareMainRestore)同一个道理:这些条目一执行就报"已存在",单事务里一条错误就整体回滚。
- * 目录行 "<id>; <oid> <oid> SCHEMA - <名字> <属主>" 里名字和属主都原样、都可能带空格,换行还被换成了空格,
- * 拆不准(属主叫 "archive owner" 的 app 会被认成 "app archive";按 "public " 前缀会连 "public archive" 一起拿掉)。
- * 所以和 CLI 一样让 pg_restore 把每条 schema 条目写成 SQL,按 CREATE SCHEMA 语句本身判断:从 "CREATE SCHEMA "
- * 开头的那行取到结尾,和 "<语句>\n" 比前缀(名字里有换行时语句跨行)。pg_dump 写标识符(fmtId)时,全是小写字母、
- * 数字、下划线且不以数字开头的照写,其余加双引号;关键字也加引号,所以两种写法都认。模式用 $'...' 写,
- * 名字里的制表符、换行这类字符写成转义,不把原字符放进手册(粘贴时会被改掉)。
- * 中间文件用 mktemp 起名、退出时删掉,写完才改名成 database.list:中途失败就没有清单,后面的恢复打不开清单、
- * 什么也不做;同一目录里同时跑两次也拿不到对方写了一半的文件
+ * 生成 database.list 的几行 shell(放在 set -euo pipefail 的子 shell 里):主 dump 的目录里拿掉目标上已经有的
+ * schema 的 CREATE SCHEMA 条目——public、第 2 步为装扩展建好的,以及新项目自带的(比如 graphql)。和 CLI 的
+ * 单事务恢复(restore-engine prepareMainRestore)同一个做法:问目标库有哪些 schema,这些条目一执行就报"已存在",
+ * 单事务里一条错误就整体回滚。
+ * 目录行 "<id>; <oid> <oid> SCHEMA - <名字> <属主>" 里名字和属主都原样、都可能带空格,换行还被换成了空格,拆不准。
+ * 所以让 pg_restore 把每条 schema 条目写成 SQL,从 "CREATE SCHEMA " 那行取到结尾,交给目标库比:目标上某个 schema
+ * 按 pg_dump 的写法(fmtId:全是小写字母、数字、下划线且不以数字开头的照写,其余加双引号)写出的语句加换行,
+ * 是这段文字的开头,就说明它已经在。名字里有换行时语句跨行,照样比得上。
+ * 中间文件都在 mktemp -d 建的目录里,退出时整个删掉;写完才改名成 database.list:中途失败就没有清单,
+ * 后面的恢复打不开清单、什么也不做;同一目录里同时跑两次也拿不到对方的文件
  */
-function databaseListCommands(db: Manifest["database"]): string {
-  const names = new Set(["public"]);
-  for (const e of db.extensions ?? []) if (db.schemas.includes(e.schema)) names.add(e.schema);
-  const patterns = [...names].flatMap((name) => [
-    ...(/^[a-z_][a-z0-9_]*$/.test(name) ? [`CREATE SCHEMA ${name};`] : []),
-    `CREATE SCHEMA ${quoteSqlIdent(name)};`,
-  ]).map((statement) => `${ansiCQuote(statement + "\n")}*`);
+function databaseListLines(): string[] {
   return [
-    "rm -f database.list",
-    "full_list=$(mktemp database.full.list.XXXXXX)",
-    "entry_list=$(mktemp schema-entry.list.XXXXXX)",
-    "new_list=$(mktemp database.list.XXXXXX)",
-    'pg_restore -l dump.pgcustom > "$full_list"',
-    "schema_entry='^[0-9]+; [0-9]+ [0-9]+ SCHEMA - '",
-    "while IFS= read -r entry; do",
-    "  if [[ $entry =~ $schema_entry ]]; then",
-    "    printf '%s\\n' \"$entry\" > \"$entry_list\"",
-    "    create=$(pg_restore -O -L \"$entry_list\" -f - dump.pgcustom | sed -n '/^CREATE SCHEMA /,$p')",
-    `    case "$create" in ${patterns.join(" | ")}) continue ;; esac`,
-    "  fi",
-    "  printf '%s\\n' \"$entry\"",
-    'done < "$full_list" > "$new_list"',
-    'mv "$new_list" database.list',
-  ].join("\n  ");
+    "  work=$(mktemp -d backupdrill-restore.XXXXXX)",
+    "  trap 'rm -rf \"$work\"' EXIT",
+    "  rm -f database.list",
+    ...READ_TARGET_PASSWORD.map((line) => `  ${line}`),
+    '  pg_restore -l dump.pgcustom > "$work/full.list"',
+    "  schema_entry='^[0-9]+; [0-9]+ [0-9]+ SCHEMA - '",
+    "  while IFS= read -r entry; do",
+    "    if [[ $entry =~ $schema_entry ]]; then",
+    "      printf '%s\\n' \"$entry\" > \"$work/entry.list\"",
+    "      create=$(pg_restore -O -L \"$work/entry.list\" -f - dump.pgcustom | sed -n '/^CREATE SCHEMA /,$p')",
+    `      exists=$(psql -X -At -v ON_ERROR_STOP=1 -v create="$create" --dbname "${TARGET_URL_TEMPLATE}" <<'SQL'`,
+    "select exists (select 1 from pg_namespace n,",
+    "  lateral (values ('CREATE SCHEMA \"' || replace(n.nspname, '\"', '\"\"') || '\";'),",
+    "                  (case when n.nspname ~ '^[a-z_][a-z0-9_]*$' then 'CREATE SCHEMA ' || n.nspname || ';' end)) c(s)",
+    "  where starts_with(:'create', c.s || E'\\n'));",
+    "SQL",
+    "      )",
+    '      if [ "$exists" = t ]; then continue; fi',
+    "    fi",
+    "    printf '%s\\n' \"$entry\"",
+    '  done < "$work/full.list" > "$work/database.list"',
+    '  mv "$work/database.list" database.list',
+  ];
 }
 
-/** bash / zsh 的 $'...':反斜杠、单引号和控制字符写成转义,手册里只出现可见字符 */
-function ansiCQuote(text: string): string {
-  const escaped = text.replace(/[\\'\u0000-\u001f\u007f]/g, (ch) => {
-    if (ch === "\\") return "\\\\";
-    if (ch === "'") return "\\'";
-    if (ch === "\n") return "\\n";
-    if (ch === "\r") return "\\r";
-    if (ch === "\t") return "\\t";
-    return `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`;
-  });
-  return `$'${escaped}'`;
-}
+/**
+ * 转储里带着新项目自带、已经有表的 schema(auth、storage、realtime)时,单事务恢复一定在建这些表时回滚。
+ * 如实写出来,不让读者照做到失败才知道
+ */
+function supabaseSchemaConflict(db: Manifest["database"]): string {
+  const conflicting = SUPABASE_SCHEMAS_WITH_TABLES.filter((name) => db.schemas.includes(name));
+  if (!conflicting.length) return "";
+  const quoted = conflicting.map((name) => `\`${name}\``);
+  const names = quoted.length === 1 ? quoted[0] : `${quoted.slice(0, -1).join(", ")} and ${quoted[quoted.length - 1]}`;
+  return `   This snapshot's schema list includes ${names}, which a new Supabase project
+   already has, with tables of its own. The restore stops at those tables and rolls
+   back, so this snapshot's database can't be restored with these steps: email
+   support@backupdrill.com with the project name and the snapshot time.
 
+`;
+}
 
 
 const AUTH_NOT_INCLUDED_TEXT: Record<string, string> = {
@@ -230,23 +245,22 @@ shasum -a 256 dump.pgcustom   # must print ${manifest.dump.sha256}
 shasum -a 256 auth.dump       # must print ${auth.dump!.sha256}
 \`\`\`
 
-4. Restore the Auth users and the database **in one transaction**. First turn both
-   archives into one SQL file, \`restore.sql\`; go on only if the last line prints
-   \`restore.sql is complete\`:
+4. Restore the Auth users and the database **in one transaction**.
+${SAVE_CA_STEP}
+   Then turn both archives into one SQL file, \`restore.sql\`. The block asks for
+   the target's database password at a hidden prompt, which keeps it out of the URL,
+   the command line and your shell history, and asks the target which schemas it
+   already has. Go on only if the last line prints \`restore.sql is complete\`:
 
 \`\`\`bash
 (
   set -euo pipefail
-  trap 'rm -f "\${full_list:-}" "\${entry_list:-}" "\${new_list:-}" "\${auth_full:-}" "\${auth_objects:-}" "\${new_sql:-}"' EXIT
   rm -f restore.sql
-  ${databaseListCommands(db)}
-${authObjects.length ? `  auth_full=$(mktemp auth.full.list.XXXXXX)
-  auth_objects=$(mktemp auth-objects.list.XXXXXX)
-  pg_restore -l auth.dump > "$auth_full"
-  grep -E '^[0-9]+; [0-9]+ [0-9]+ (${authObjectsGrep}) ' "$auth_full" > "$auth_objects"
-  test "$(wc -l < "$auth_objects")" -eq ${authObjects.length}
-` : ""}  new_sql=$(mktemp restore.sql.XXXXXX)
-  {
+${databaseListLines().join("\n")}
+${authObjects.length ? `  pg_restore -l auth.dump > "$work/auth.full.list"
+  grep -E '^[0-9]+; [0-9]+ [0-9]+ (${authObjectsGrep}) ' "$work/auth.full.list" > "$work/auth-objects.list"
+  test "$(wc -l < "$work/auth-objects.list")" -eq ${authObjects.length}
+` : ""}  {
     cat <<'SQL'
 lock table auth.users, auth.identities in share row exclusive mode;
 do $bd$ begin
@@ -276,9 +290,9 @@ do $bd$ begin
 end $bd$;
 SQL
     pg_restore --no-owner --no-privileges -L database.list -f - dump.pgcustom
-${authObjects.length ? `    pg_restore --no-owner --no-privileges -L "$auth_objects" -f - auth.dump
-` : ""}  } > "$new_sql"
-  mv "$new_sql" restore.sql
+${authObjects.length ? `    pg_restore --no-owner --no-privileges -L "$work/auth-objects.list" -f - auth.dump
+` : ""}  } > "$work/restore.sql"
+  mv "$work/restore.sql" restore.sql
   echo "restore.sql is complete"
 )
 \`\`\`
@@ -286,17 +300,17 @@ ${authObjects.length ? `    pg_restore --no-owner --no-privileges -L "$auth_obje
    Then run it against the empty target. pg_restore 17 and newer write
    \`SET transaction_timeout\`, which PostgreSQL 16 and older reject, so restore into
    a PostgreSQL 17+ project (new Supabase projects are) or generate the file with a
-   pg_restore matching the target.
-${SAVE_CA_STEP}
-   Then run the restore; go on only if the last line prints \`restore committed\`.
-   Enter the password at a hidden prompt so it never touches the URL, argv, or shell
-   history:
+   pg_restore matching the target. It asks for the password again; wait for
+   \`restore committed\` before setting the grants:
 
 \`\`\`bash
-read -rs PGPASSWORD && export PGPASSWORD   # hidden prompt
-psql -X --single-transaction -v ON_ERROR_STOP=1 \\
-  --dbname "${TARGET_URL_TEMPLATE}" -f restore.sql && echo "restore committed"
-unset PGPASSWORD
+(
+  set -euo pipefail
+${READ_TARGET_PASSWORD.map((line) => `  ${line}`).join("\n")}
+  psql -X --single-transaction -v ON_ERROR_STOP=1 \\
+    --dbname "${TARGET_URL_TEMPLATE}" -f restore.sql
+  echo "restore committed"
+)
 \`\`\`
 
 The script stops if the target already has Auth users, triggers or policies on the
@@ -312,8 +326,9 @@ that were pending at backup time are cleared. ${
 snapshot's tables aren't left on the target, but the extensions from step 2 stay
 installed, and a sequence that already existed there (such as one belonging to an
 extension) can keep a new value. Fix the cause and run it again. If the connection
-drops during the commit, reconnect and check whether the snapshot's tables (and,
-for the Auth users, \`auth.users\`) are on the target before running it again. Do **not** use \`--clean\` against a Supabase project: it drops and
+drops during the commit, reconnect and look for something the restore creates
+(one of the snapshot's tables, or ${auth.rows!.users} rows in \`auth.users\`) before running it
+again: run it again only once you're sure the restore didn't commit. Do **not** use \`--clean\` against a Supabase project: it drops and
 recreates \`public\`, and the grants Supabase put on it go with it.
 `;
   return { contentsLine: authLine, included: { notCovered, restoreSteps } };
@@ -399,9 +414,10 @@ stops before it commits. To see whether the dump has such keys, run
 If the old project and its users are gone for good, you can still restore the data
 without those keys: the search shows each key's table (\`ALTER TABLE ONLY <table>\`)
 and name (\`ADD CONSTRAINT <name>\`).
-After step 4's first block writes \`database.list\`, delete the matching
-\`FK CONSTRAINT <schema> <table> <name>\` lines from it before running the restore,
-then add the keys back once the users exist, or as \`NOT VALID\` if some rows will
+After the block in step 4 that writes \`database.list\`, delete the matching
+\`FK CONSTRAINT <schema> <table> <name>\` lines from it, and the
+\`COMMENT <schema> CONSTRAINT <name> ON <table>\` line of any key that has a comment,
+before running the restore. Then add the keys back once the users exist, or as \`NOT VALID\` if some rows will
 never have one. If PostgreSQL rejects \`NOT VALID\` on a partitioned table, leave
 that key out until every row points to an existing user.
 The CLI command under "Easiest path" below, run with \`--dry-run\` added (it needs
@@ -420,16 +436,20 @@ Triggers on \`auth.users\` aren't in this snapshot either; recreate them afterwa
 shasum -a 256 dump.pgcustom   # must print ${manifest.dump.sha256}
 \`\`\`
 
-4. Restore the database **in one transaction**. First write \`database.list\`, the
-   archive's list without the \`CREATE SCHEMA\` entries for schemas the new project
-   already has (\`public\`, and any created for extensions in step 2); go on only if
-   the last line prints \`database.list is ready\`:
+4. Restore the database **in one transaction**.
+${supabaseSchemaConflict(db)}${SAVE_CA_STEP}
+   Then write \`database.list\`, the archive's list without the \`CREATE SCHEMA\`
+   entries for schemas the target already has (\`public\`, the ones created for
+   extensions in step 2, and any other the new project comes with). The block uses
+   \`psql\` to ask the target which schemas it has, and asks for the target's
+   database password at a hidden prompt, which keeps it out of the URL, the command
+   line and your shell history. Go on only if the last line prints
+   \`database.list is ready\`:
 
 \`\`\`bash
 (
   set -euo pipefail
-  trap 'rm -f "\${full_list:-}" "\${entry_list:-}" "\${new_list:-}"' EXIT
-  ${databaseListCommands(db)}
+${databaseListLines().join("\n")}
   echo "database.list is ready"
 )
 \`\`\`
@@ -437,33 +457,36 @@ shasum -a 256 dump.pgcustom   # must print ${manifest.dump.sha256}
    Then restore into the empty target, **without \`--clean\`**, with a \`pg_restore\`
    at least as new as the version listed above. pg_restore 17 and newer write
    \`SET transaction_timeout\`, which PostgreSQL 16 and older reject, so with those,
-   check that the target runs PostgreSQL 17 or newer.
-${SAVE_CA_STEP}
-   Then run the restore; go on only if the last line prints \`restore committed\`.
-   Enter the password at a hidden prompt so it never touches the URL, argv, or shell
-   history:
+   check that the target runs PostgreSQL 17 or newer. It asks for the password
+   again; wait for \`restore committed\` before setting the grants:
 
 \`\`\`bash
-read -rs PGPASSWORD && export PGPASSWORD   # hidden prompt
-pg_restore --single-transaction --exit-on-error --no-owner --no-privileges -L database.list \\
-  --dbname "${TARGET_URL_TEMPLATE}" dump.pgcustom && echo "restore committed"
-unset PGPASSWORD
+(
+  set -euo pipefail
+${READ_TARGET_PASSWORD.map((line) => `  ${line}`).join("\n")}
+  pg_restore --single-transaction --exit-on-error --no-owner --no-privileges -L database.list \\
+    --dbname "${TARGET_URL_TEMPLATE}" dump.pgcustom
+  echo "restore committed"
+)
 \`\`\`
 
 An error before the commit rolls the restore back: the snapshot's tables aren't
 left on the target, but the extensions from step 2 stay installed, and a sequence
 that already existed there (such as one belonging to an extension) can keep a new
 value. Fix the cause and run it again. If the connection drops during the commit,
-reconnect and check whether the snapshot's tables are on the target before running
-it again. If a foreign key into \`auth.users\`
+reconnect and look for something the restore creates, such as one of the
+snapshot's tables: run it again only once you're sure the restore didn't commit.
+If a foreign key into \`auth.users\`
 fails with \`is not present in table "users"\`, some restored rows point at users
 the new project doesn't have: copy those users in first, keeping their IDs (see
 "Not covered" above). If another foreign key fails the same way, rows in the
 source point at a parent row the snapshot doesn't have: to restore the data
-anyway, delete that key's \`FK CONSTRAINT\` line from \`database.list\`, run the
-restore again, and add the key back after fixing those rows. \`backupdrill restore\`
-adds such a key as \`NOT VALID\` instead when the snapshot has both tables, except
-keys on partitioned tables, extension tables or generated columns. Do **not** use \`--clean\` against a Supabase project:
+anyway, delete that key's \`FK CONSTRAINT\` line from \`database.list\` (and its
+\`COMMENT ... CONSTRAINT\` line, if the key has a comment), run the restore again,
+and add the key back after fixing those rows. \`backupdrill restore\` can add such a
+key as \`NOT VALID\` instead when the snapshot has both tables and their data,
+except keys involving partitioned tables, extension tables or generated columns,
+and keys it can't match to the archive's list. Do **not** use \`--clean\` against a Supabase project:
 it drops and recreates \`public\`, and the grants Supabase put on it go with it.
 `;
 

@@ -60,8 +60,8 @@ async function sql(url, text) {
   }
 }
 
-// 新 Supabase 项目的样子:public 已在,auth.users 是空的
-const SUPABASE_LIKE = `create schema auth; create table auth.users(id uuid primary key, email text);`;
+// 新 Supabase 项目的样子:public 已在,auth.users 是空的,还有一个空的 graphql schema(没开 pg_graphql 也会有)
+const SUPABASE_LIKE = `create schema auth; create table auth.users(id uuid primary key, email text); create schema graphql;`;
 const USERS = `insert into auth.users values ('11111111-1111-1111-1111-111111111111','a@x.test'),('22222222-2222-2222-2222-222222222222','b@x.test');`;
 
 function manifestFor(dumpPath, database) {
@@ -86,7 +86,7 @@ function restoreBlocks(manifest, targetUrl) {
   const bash = blocks.filter((b) => b.lang === "bash").map((b) =>
     b.body
       // 本地 Docker 没有 Supabase 的证书:只换连接串(手册里的 verify-full 在 Supabase 上由引擎同一张根证书保证)
-      .replaceAll("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt&gssencmode=disable", targetUrl)
+      .replaceAll("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt", targetUrl)
       .replace("read -rs PGPASSWORD && export PGPASSWORD   # hidden prompt", "true")
   );
   return {
@@ -116,7 +116,7 @@ async function followRunbook(work, manifest, targetUrl, editList) {
 }
 
 test(
-  "RECOVERY.md 手动恢复照做:单事务、外键缺用户或孤儿行时目标不留东西、先搬用户能恢复、去掉外键行能恢复、扩展 schema 在备份范围里也能恢复、属主名带空格也认得准",
+  "RECOVERY.md 手动恢复照做:单事务、外键缺用户或孤儿行时目标不留东西、先搬用户能恢复、去掉外键行能恢复、目标已有的 schema(扩展建的、新项目自带的)都能跳过、属主名带空格也认得准",
   { skip: canRun ? false : "requires Docker + pg_dump + pg_restore", timeout: 300_000 },
   async () => {
     const ids = [];
@@ -148,7 +148,7 @@ line";
       // 按行拆会被认成 "app archive"。public 的属主也带空格
       // 名字里带制表符、换行的扩展 schema:第 2 步照样建好,第 4 步要认出它们的 CREATE SCHEMA(换行让语句跨行)
       const SCHEMAS = {
-        schemas: ["public", "App", "app archive", "app", "ext\ttab", "ext\nline"],
+        schemas: ["public", "App", "app archive", "app", "ext\ttab", "ext\nline", "graphql"],
         extensions: [
           { name: "citext", version: "1", schema: "App" },
           { name: "hstore", version: "1", schema: "app archive" },
@@ -160,10 +160,9 @@ line";
       await x(pgDump, DUMP_ARGS);
       const manifest = manifestFor(dump, SCHEMAS);
       const { doc } = restoreBlocks(manifest, "x");
-      assert.ok(doc.includes(`$'CREATE SCHEMA "App";\\n'*`), "扩展所在的 App 第 2 步建过,拿掉它的 CREATE SCHEMA");
-      assert.ok(doc.includes(`$'CREATE SCHEMA "app archive";\\n'*`));
-      assert.ok(doc.includes(`$'CREATE SCHEMA "ext\\ttab";\\n'*`), "控制字符写成转义");
-      assert.ok(!doc.includes("CREATE SCHEMA app;"), "app 不在第 2 步建,要留着");
+      // 列清单时问目标库:第 2 步建好的扩展 schema(名字带空格、制表符、换行)、新项目自带的 graphql 都拿掉
+      // CREATE SCHEMA;属主叫 "archive owner" 的 app 这类目标上没有的照常建
+      assert.ok(doc.includes("where starts_with(:'create', c.s || E'\\n'));"));
 
       // 手册里查指向 auth.users 的外键的命令:原样跑,带出表名和约束名
       const search = /`(pg_restore --section=post-data -f - dump\.pgcustom \| grep [^`]+)`/.exec(doc)[1];

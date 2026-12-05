@@ -53,53 +53,45 @@ test("手册与 manifest 一致:对象键、校验和、扩展、快照坐标全
   assert.ok(doc.includes("storage/<bucket>/<key>"), "Storage 布局说明");
 });
 
+const TARGET = "postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt";
+
 test("手动恢复是单事务:先拿掉目标已有 schema 的 CREATE SCHEMA,再整体恢复;出错回滚;无 --clean", () => {
   const doc = renderRecoveryDoc(manifest, ctx);
   const restoreLine = "pg_restore --single-transaction --exit-on-error --no-owner --no-privileges -L database.list";
   assert.ok(doc.includes(restoreLine));
   assert.ok(!doc.slice(doc.indexOf(restoreLine), doc.indexOf(restoreLine) + 300).includes("--clean"), "手动命令不得含 --clean");
   assert.ok(!doc.includes('schema "public" already exists'), "单事务下不再有可忽略的报错");
-  // 按 pg_restore 写出的 CREATE SCHEMA 语句认 schema 条目(目录行里名字和属主都可能带空格,拆不准)
-  assert.ok(doc.includes(`case "$create" in $'CREATE SCHEMA public;\\n'* | $'CREATE SCHEMA "public";\\n'*) continue ;; esac`));
-  // 中间文件退出时一律删掉(失败时也不留下带密码哈希的半截 restore.sql)
-  assert.ok(doc.includes(`trap 'rm -f "\${full_list:-}" "\${entry_list:-}" "\${new_list:-}"' EXIT`));
-  // 中间文件 mktemp 起名、写完才改名:失败时没有 database.list,同目录并发也拿不到半截文件
-  assert.ok(doc.includes("rm -f database.list\n"));
-  assert.ok(doc.includes('mv "$new_list" database.list'));
-  assert.ok(doc.includes('dump.pgcustom && echo "restore committed"'), "成功才打印,不被 unset 掩盖");
+  // 和 CLI 一样问目标库已有哪些 schema:按 pg_restore 写出的 CREATE SCHEMA 语句比(目录行里名字和属主都可能带空格,拆不准)
+  assert.ok(doc.includes(`create=$(pg_restore -O -L "$work/entry.list" -f - dump.pgcustom | sed -n '/^CREATE SCHEMA /,$p')`));
+  assert.ok(doc.includes("where starts_with(:'create', c.s || E'\\n'));"));
+  // 中间文件都在 mktemp -d 的目录里,退出时整个删掉;写完才改名:失败时没有 database.list
+  assert.ok(doc.includes(`  work=$(mktemp -d backupdrill-restore.XXXXXX)\n  trap 'rm -rf "$work"' EXIT\n  rm -f database.list\n`));
+  assert.ok(doc.includes('mv "$work/database.list" database.list'));
+  // 恢复在 set -e 的子 shell 里:失败时不打印 committed,退出码也不被后面的命令盖掉;密码随子 shell 消失
+  assert.ok(doc.includes(`    --dbname "${TARGET}" dump.pgcustom\n  echo "restore committed"\n)`));
   assert.ok(doc.includes("An error before the commit rolls the restore back: the snapshot's tables aren't\nleft on the target, but the extensions from step 2 stay installed, and a sequence"));
-  assert.match(doc, /connection drops during the commit,\s+reconnect and check whether the snapshot's tables are on the target/);
+  assert.match(doc, /connection drops during the commit,\s+reconnect and look for something the restore creates/);
   assert.ok(doc.includes('fails with `is not present in table "users"`'), "按报错原文判断缺用户");
   assert.ok(doc.includes("42501"), "不补授权的后果说明");
 });
 
-test("手动连接都校验证书:verify-full + Supabase 根证书,证书只写一次,就在第一次连目标的那一步", () => {
+test("手动连接都校验证书:verify-full + Supabase 根证书,证书只写一次,在第一个连目标的块之前", () => {
   const doc = renderRecoveryDoc(manifest, ctx);
-  assert.ok(doc.includes("postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt&gssencmode=disable"), "和 CLI 一样不走 GSSAPI 绕过 TLS");
+  assert.ok(doc.includes(`"${TARGET}"`));
   assert.ok(!/postgres"/.test(doc), "没有不校验证书的连接串");
+  // 和 CLI 一样不走 GSSAPI 加密绕开 TLS;用环境变量,12 之前的客户端不认连接串里的 gssencmode
+  assert.equal(doc.split("export PGGSSENCMODE=disable").length, 3, "列清单和恢复两个块都设");
   assert.equal(doc.split("cat > supabase-ca.crt <<'PEM'\n-----BEGIN CERTIFICATE-----").length, 2);
   assert.ok(doc.indexOf("cat > supabase-ca.crt") > doc.indexOf("4. Restore the database"));
+  assert.ok(doc.indexOf("cat > supabase-ca.crt") < doc.indexOf("read -rs PGPASSWORD"));
 });
 
-test("备份范围里的扩展 schema 第 2 步已建好:一并拿掉它的 CREATE SCHEMA,名字按 pg_dump 的写法转义", () => {
-  const doc = renderRecoveryDoc(
-    {
-      ...manifest,
-      database: {
-        ...manifest.database,
-        schemas: ["public", "app", "Odd'Name"],
-        extensions: [
-          { name: "pg_trgm", version: "1.6", schema: "app" },
-          { name: "citext", version: "1.6", schema: "Odd'Name" },
-          { name: "vector", version: "0.8", schema: "extensions" },
-        ],
-      },
-    },
-    ctx
-  );
-  assert.ok(doc.includes(`$'CREATE SCHEMA app;\\n'* | $'CREATE SCHEMA "app";\\n'*`));
-  assert.ok(doc.includes(`$'CREATE SCHEMA "Odd\\'Name";\\n'*`), "单引号在 $'...' 里写成 \\'");
-  assert.ok(!doc.includes("'CREATE SCHEMA extensions;'"), "不在备份范围里的 schema 不进转储,不用拿");
+test("备份范围里有新项目自带、已经有表的 schema(auth、storage、realtime):如实说照做会回滚,给联系方式", () => {
+  const plain = renderRecoveryDoc(manifest, ctx);
+  assert.doesNotMatch(plain, /which a new Supabase project\s+already has, with tables of its own/);
+  const withStorage = renderRecoveryDoc({ ...manifest, database: { ...manifest.database, schemas: ["public", "storage", "realtime"] } }, ctx);
+  assert.ok(withStorage.includes("This snapshot's schema list includes `storage` and `realtime`, which a new Supabase project\n   already has, with tables of its own."));
+  assert.ok(withStorage.includes("email\n   support@backupdrill.com with the project name and the snapshot time."));
 });
 
 test("授权那一步:有记录照记录给语句,旧快照给 Supabase 以前的默认授权并提醒收回", () => {
@@ -174,7 +166,7 @@ test("手册:只备 public 时写明先搬 auth.users;转储自带 auth 时不�
   // 只认 auth.users 本身(带不带引号都认),不会连 auth.users_archive 一起找出来;-B1 带出表名
   assert.ok(doc.includes(`pg_restore --section=post-data -f - dump.pgcustom | grep -B1 -E 'REFERENCES "?auth"?\\."?users"?\\('`));
   // 旧项目和用户都没了:删掉对应的 FK CONSTRAINT 行也能把数据恢复出来
-  assert.ok(doc.includes("`FK CONSTRAINT <schema> <table> <name>` lines from it before running the restore"));
+  assert.ok(doc.includes("`FK CONSTRAINT <schema> <table> <name>` lines from it, and the\n`COMMENT <schema> CONSTRAINT <name> ON <table>` line of any key that has a comment,\nbefore running the restore"));
   const withAuth = renderRecoveryDoc(
     { ...manifest, database: { ...manifest.database, schemas: ["public", "auth"] } },
     ctx
