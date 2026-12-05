@@ -87,7 +87,7 @@ function restoreBlocks(manifest, targetUrl) {
     b.body
       // 本地 Docker 没有 Supabase 的证书:只换连接串(手册里的 verify-full 在 Supabase 上由引擎同一张根证书保证)
       .replaceAll("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt", targetUrl)
-      .replace("read -rs PGPASSWORD && export PGPASSWORD   # hidden prompt", "true")
+      .replace("IFS= read -rs PGPASSWORD || exit; export PGPASSWORD   # hidden prompt", "true")
   );
   return {
     doc,

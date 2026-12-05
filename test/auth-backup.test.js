@@ -411,7 +411,7 @@ test(
         // 照手册原样执行,只把连接串换成本地 Docker(本地没有 Supabase 的证书),隐藏输入换成空操作
         const asWritten = (block, url) =>
           block
-            .replace("read -rs PGPASSWORD && export PGPASSWORD   # hidden prompt", "true")
+            .replace("IFS= read -rs PGPASSWORD || exit; export PGPASSWORD   # hidden prompt", "true")
             .replaceAll("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt", url);
         const dir = mkdtempSync(join(work, "runbook-"));
         writeFileSync(join(dir, "dump.pgcustom"), r.files.get("dump.pgcustom"));

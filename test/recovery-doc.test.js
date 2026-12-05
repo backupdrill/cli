@@ -70,7 +70,7 @@ test("手动恢复是单事务:先拿掉目标已有 schema 的 CREATE SCHEMA,�
   // 恢复在 set -e 的子 shell 里:失败时不打印 committed,退出码也不被后面的命令盖掉;密码随子 shell 消失
   assert.ok(doc.includes(`    --dbname "${TARGET}" dump.pgcustom\n  echo "restore committed"\n)`));
   assert.ok(doc.includes("An error before the commit rolls the restore back: the snapshot's tables aren't\nleft on the target, but the extensions from step 2 stay installed, and a sequence"));
-  assert.match(doc, /connection drops during the commit,\s+reconnect and look for something the restore creates/);
+  assert.match(doc, /connection drops during the commit,\s+reconnect and check for one of the snapshot's tables that\s+wasn't on the target\s+before\./);
   assert.ok(doc.includes('fails with `is not present in table "users"`'), "按报错原文判断缺用户");
   assert.ok(doc.includes("42501"), "不补授权的后果说明");
 });
@@ -88,10 +88,10 @@ test("手动连接都校验证书:verify-full + Supabase 根证书,证书只写�
 
 test("备份范围里有新项目自带、已经有表的 schema(auth、storage、realtime):如实说照做会回滚,给联系方式", () => {
   const plain = renderRecoveryDoc(manifest, ctx);
-  assert.doesNotMatch(plain, /which a new Supabase project\s+already has, with tables of its own/);
+  assert.doesNotMatch(plain, /A new Supabase project already\s+has th/);
   const withStorage = renderRecoveryDoc({ ...manifest, database: { ...manifest.database, schemas: ["public", "storage", "realtime"] } }, ctx);
-  assert.ok(withStorage.includes("This snapshot's schema list includes `storage` and `realtime`, which a new Supabase project\n   already has, with tables of its own."));
-  assert.ok(withStorage.includes("email\n   support@backupdrill.com with the project name and the snapshot time."));
+  assert.ok(withStorage.includes("This snapshot's schema list includes `storage` and `realtime`. A new Supabase project already\n   has those schemas, with tables of its own: if the dump creates any of those\n   tables again, the restore rolls back there."));
+  assert.ok(withStorage.includes("If that happens, email\n   support@backupdrill.com with the project name and the snapshot time."));
 });
 
 test("授权那一步:有记录照记录给语句,旧快照给 Supabase 以前的默认授权并提醒收回", () => {
@@ -151,7 +151,7 @@ test("pg_restore 版本口径跟随归档写入工具:dump 工具比服务端新
 
 test("手动 pg_restore 命令经 PGPASSWORD:URL 无密码、密码不进 argv", () => {
   const doc = renderRecoveryDoc(manifest, ctx);
-  assert.ok(doc.includes("read -rs PGPASSWORD && export PGPASSWORD"), "隐藏式输入,不进历史");
+  assert.ok(doc.includes("IFS= read -rs PGPASSWORD || exit; export PGPASSWORD"), "隐藏式输入,不进历史");
   assert.ok(doc.includes('postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full'));
 });
 
@@ -160,6 +160,7 @@ test("手册:只备 public 时写明先搬 auth.users;转储自带 auth 时不�
   assert.match(doc, /foreign key into `auth\.users`/);
   assert.match(doc, /\*\*before\*\* restoring/);
   assert.ok(doc.includes("copy the Auth users into the new project,\nkeeping their original IDs, **before** restoring"));
+  assert.ok(doc.includes("it skips keys marked `NOT VALID` and, from\nPostgreSQL 18, `NOT ENFORCED`"));
   // 预检要带 --database 才查数据库:指向带 --database 的那条 CLI 命令,不再写一条不带的
   assert.ok(doc.includes("run with `--dry-run` added (it needs\n`--database` and the target connection string)"));
   assert.doesNotMatch(doc, /backupdrill restore --dry-run/);
