@@ -41,6 +41,7 @@ export type FullReason = (typeof FULL_REASONS)[number];
 export interface Catalog {
   timezone: string;
   lcMonetary: string;
+  sessionSettings: string;
   datcollate: string;
   datctype: string;
   serverVersionNum: number;
@@ -56,6 +57,8 @@ export interface CatalogTable {
   relfilenode: string;
   dataBytes: number;
   pkColumns: string[] | null;
+  pkName: string | null;
+  columns: string[];
   pkHasGenerated: boolean;
   shapeFp: string;
   bucketing: { kind: "int_shift20" } | { kind: "md5_4096" } | null;
@@ -120,7 +123,8 @@ function requireArray(value: unknown, path: string): unknown[] {
 }
 
 function requireName(value: unknown, path: string): asserts value is string {
-  if (typeof value !== "string" || !value) malformed(path, "a nonempty string");
+  // 名字会被引号包好拼进回放的 SQL;NUL 在 PostgreSQL 的名字和文本里都不可能出现,出现就是坏工件
+  if (typeof value !== "string" || !value || value.includes("\0")) malformed(path, "a nonempty string without NUL");
 }
 
 function pathSegment(value: unknown, path: string): void {
@@ -344,6 +348,17 @@ export function parseCatalog(json: string): Catalog {
 function checkCatalog(c: Record<string, unknown>): Catalog {
   requireName(c.timezone, "timezone");
   requireName(c.lcMonetary, "lcMonetary");
+  requireName(c.sessionSettings, "sessionSettings");
+  // worker readSettings 的格式:固定键序的 JSON 对象文本。回放要从里面取 bytea_output,坏目录在解析时就拒绝
+  let settings: unknown;
+  try {
+    settings = JSON.parse(c.sessionSettings);
+  } catch {
+    settings = null;
+  }
+  const byteaOutput = settings !== null && typeof settings === "object" && !Array.isArray(settings)
+    ? (settings as Record<string, unknown>).byteaOutput : undefined;
+  if (byteaOutput !== "hex" && byteaOutput !== "escape") malformed("sessionSettings", "a settings object with byteaOutput hex or escape");
   requireName(c.datcollate, "datcollate");
   requireName(c.datctype, "datctype");
   requireCount(c.serverVersionNum, "serverVersionNum");
@@ -359,6 +374,15 @@ function checkCatalog(c: Record<string, unknown>): Catalog {
     decimal(table.relfilenode, `${path}.relfilenode`);
     requireCount(table.dataBytes, `${path}.dataBytes`);
     if (table.pkColumns !== null) requireNames(table.pkColumns, `${path}.pkColumns`);
+    if (table.pkColumns === null) oneOf(table.pkName, `${path}.pkName`, [null]);
+    else requireName(table.pkName, `${path}.pkName`);
+    const columns = new Set<string>();
+    requireArray(table.columns, `${path}.columns`).forEach((column, j) => {
+      const columnPath = `${path}.columns[${j}]`;
+      requireName(column, columnPath);
+      if (columns.has(column)) malformed(columnPath, "a unique column name");
+      columns.add(column);
+    });
     requireBoolean(table.pkHasGenerated, `${path}.pkHasGenerated`);
     requireName(table.shapeFp, `${path}.shapeFp`);
     if (table.bucketing !== null) {
@@ -376,6 +400,7 @@ function checkCatalog(c: Record<string, unknown>): Catalog {
   });
   return c as unknown as Catalog;
 }
+
 
 function record<T>(
   value: unknown, path: string, parseEntry: (entry: unknown, key: string, path: string) => T,

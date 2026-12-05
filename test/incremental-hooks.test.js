@@ -1,0 +1,166 @@
+// 增量备份给引擎的钩子(runBackup 的 incremental 选项):主 dump 导入调用方持有的快照、
+// 字节流副本与上传的逐字节相同;快照导入失败时回退成普通导出并如实报告;不传钩子时与之前完全一样。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createHash } from "node:crypto";
+import pg from "pg";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { runBackup } from "../dist/backup.js";
+import { sql, startPostgres } from "./auth-fixtures.js";
+
+const x = promisify(execFile);
+const realPgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
+async function available(cmd, args) {
+  try {
+    await x(cmd, args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+const canRun = (await available("docker", ["version"])) && (await available(realPgDump, ["--version"]));
+
+function memoryStore() {
+  const files = new Map();
+  const collect = (name) => (body) => ({
+    done: (async () => {
+      const chunks = [];
+      for await (const chunk of body) chunks.push(chunk);
+      files.set(name, Buffer.concat(chunks));
+    })(),
+    abort: async () => {},
+  });
+  return {
+    files,
+    store: {
+      createSnapshot: async () => ({
+        dumpKey: "example/demo/snap/dump.pgcustom",
+        storageFiles: null,
+        describe: (file) => file,
+        uploadDump: collect("dump.pgcustom"),
+        writeRecoveryDoc: async () => {},
+        writeManifest: async () => {},
+      }),
+      openSnapshot: async () => {
+        throw new Error("write-only test store");
+      },
+    },
+  };
+}
+
+async function readAll(stream) {
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+test("incremental hooks: the dump imports the caller's snapshot and the tap carries the exact bytes",
+  { skip: canRun ? false : "requires Docker + pg_dump", timeout: 180_000 }, async (t) => {
+    const ids = [];
+    try {
+      const port = await startPostgres(ids);
+      const url = `postgresql://postgres:pw@127.0.0.1:${port}/postgres`;
+      await sql(url, "create table public.items (id int primary key, v text); insert into public.items select g, 'v' || g from generate_series(1, 1000) g;");
+
+      await t.test("with a held snapshot: rows inserted after the export are not in the dump", async () => {
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          await sql(url, "insert into public.items values (1001, 'after the snapshot')");
+          const mem = memoryStore();
+          let tapped;
+          const modes = [];
+          const manifest = await runBackup(
+            { projectName: "demo", schemas: ["public"], databaseUrl: url },
+            { store: mem.store, incremental: { snapshotId: id, tap: (copy) => { tapped = readAll(copy); }, onDumpMode: (m) => modes.push(m) } },
+          );
+          const dump = mem.files.get("dump.pgcustom");
+          const copy = await tapped;
+          assert.ok(copy.equals(dump), "the tap carries the same bytes as the upload");
+          assert.equal(createHash("sha256").update(copy).digest("hex"), manifest.dump.sha256);
+          assert.deepEqual(modes, ["snapshot"]);
+          const dir = mkdtempSync(join(tmpdir(), "bd-incr-hooks-"));
+          const file = join(dir, "dump.pgcustom");
+          writeFileSync(file, dump);
+          const { stdout } = await x(process.env.BACKUPDRILL_PG_RESTORE || "pg_restore", ["--data-only", "-f", "-", file], { maxBuffer: 64 * 1024 * 1024 });
+          rmSync(dir, { recursive: true, force: true });
+          assert.ok(String(stdout).includes("v1000"), "the dump has the rows that existed at the snapshot");
+          assert.ok(!String(stdout).includes("after the snapshot"), "the row inserted after the snapshot must not be in the dump");
+        } finally {
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+        }
+      });
+
+      await t.test("a snapshot that cannot be imported falls back to a plain dump and says so", async () => {
+        const mem = memoryStore();
+        const modes = [];
+        const taps = [];
+        const manifest = await runBackup(
+          { projectName: "demo", schemas: ["public"], databaseUrl: url },
+          { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", tap: (copy) => taps.push(readAll(copy).catch((e) => e)), onDumpMode: (m) => modes.push(m) } },
+        );
+        assert.deepEqual(modes, ["plain"]);
+        assert.ok(mem.files.get("dump.pgcustom").length > 0);
+        // 第一次尝试的副本带错结束,最后一次成功的那份与上传相同
+        const results = await Promise.all(taps);
+        assert.ok(results[0] instanceof Error, "the failed attempt's copy ends with an error");
+        assert.ok(results.at(-1).equals(mem.files.get("dump.pgcustom")));
+        assert.equal(createHash("sha256").update(results.at(-1)).digest("hex"), manifest.dump.sha256);
+      });
+
+      await t.test("a tap or mode callback that fails never fails the backup", async () => {
+        for (const incremental of [
+          { snapshotId: "00000003-0000000F-1", tap: () => { throw new Error("tap broke"); }, onDumpMode: () => { throw new Error("mode broke"); } },
+          { snapshotId: "00000003-0000000F-1", tap: async () => { throw new Error("async tap broke"); },
+            onDumpMode: async () => { throw new Error("async mode broke"); } },
+        ]) {
+          const mem = memoryStore();
+          const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url }, { store: mem.store, incremental });
+          assert.ok(mem.files.get("dump.pgcustom").length > 0);
+          assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+        }
+      });
+
+      await t.test("without hooks the backup is unchanged", async () => {
+        const mem = memoryStore();
+        const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url }, { store: mem.store });
+        assert.ok(mem.files.get("dump.pgcustom").length > 0);
+        assert.equal(manifest.dump.format, "custom");
+      });
+    } finally {
+      for (const id of ids) await x("docker", ["rm", "-f", id]).catch(() => {});
+    }
+  });
+
+test("a tap that falls behind is cut off on its own; the dump keeps flowing", async () => {
+  const { feedTap, TAP_BUFFER_LIMIT } = await import("../dist/backup.js");
+  const tap = new PassThrough();
+  const failed = new Promise((resolve) => tap.on("error", resolve));
+  const chunk = Buffer.alloc(1024 * 1024);
+  for (let written = 0; written <= TAP_BUFFER_LIMIT + 2 * chunk.length; written += chunk.length) feedTap(tap, chunk);
+  assert.match((await failed).message, /fell more than \d+ bytes behind/);
+  assert.ok(tap.destroyed);
+  feedTap(tap, chunk); // 断开之后再喂也不抛错
+
+  // 最后一块就越界时也要断开:写进去之后再算积压,不等下一块
+  const last = new PassThrough();
+  last.on("error", () => {});
+  feedTap(last, Buffer.alloc(TAP_BUFFER_LIMIT + 1));
+  assert.ok(last.destroyed);
+});
+
+test("pgDumpConnection refuses URLs that would point pg_dump somewhere else", async () => {
+  const { pgDumpConnection } = await import("../dist/lib.js");
+  assert.throws(() => pgDumpConnection("postgresql://u:p@db.example.com:5432/postgres?hostaddr=10.0.0.1"));
+  assert.throws(() => pgDumpConnection("postgresql://u:p@db.example.com:5432/postgres?service=other"));
+  const ok = pgDumpConnection("postgresql://u:secret@db.example.com:5432/postgres");
+  assert.ok(!ok.args.join(" ").includes("secret"), "the password never reaches argv");
+});

@@ -1,0 +1,522 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { gzipSync, gunzipSync } from "node:zlib";
+import { deleteBucketSql, parseCatalog, planRestore, replayChain } from "../dist/lib.js";
+import { extractCopyData, parseSequenceFile, parseTocLine } from "../dist/incr/replay.js";
+import { quoteIdent } from "../dist/restore-engine.js";
+
+test("删除桶 SQL 与 worker 的文本契约一致", () => {
+  assert.equal(deleteBucketSql(['t."id"'], { kind: "int_shift20" }), '((t."id")::bigint >> 20)');
+  assert.equal(deleteBucketSql(['"a"', 't."b"'], { kind: "md5_4096" }),
+    `(('x' || substr(md5(concat_ws(',', octet_length(format('%s', "a")) || ':' || format('%s', "a"), octet_length(format('%s', t."b")) || ':' || format('%s', t."b"))), 1, 3))::bit(12)::int)::bigint`);
+  assert.throws(() => deleteBucketSql([], { kind: "md5_4096" }), /at least one/);
+  assert.throws(() => deleteBucketSql(["a", "b"], { kind: "int_shift20" }), /one integer/);
+});
+
+test("TOC 区分数据、主键候选、外键和独立 CHECK,保留含空格的名字和属主", () => {
+  assert.equal(parseTocLine("; 123 entries"), null);
+  assert.equal(parseTocLine(""), null);
+  const entries = [
+    ["3301; 0 16420 TABLE DATA demo schema my table app owner", 3301, 16420, "TABLE DATA", "demo schema my table app owner"],
+    ["3302; 2606 16421 CONSTRAINT public items pkey app owner", 3302, 16421, "CONSTRAINT", "public items pkey app owner"],
+    ["3303; 2606 16422 FK CONSTRAINT public items fk app owner", 3303, 16422, "FK CONSTRAINT", "public items fk app owner"],
+    ["3304; 2606 16423 CHECK CONSTRAINT public items ck app owner", 3304, 16423, "CHECK CONSTRAINT", "public items ck app owner"],
+    ["3305; 0 16424 MATERIALIZED VIEW DATA public items_sum app owner", 3305, 16424, "MATERIALIZED VIEW DATA", "public items_sum app owner"],
+  ];
+  for (const [line, id, oid, type, description] of entries) {
+    assert.deepEqual(parseTocLine(line), { line, id, oid, type, description });
+  }
+});
+
+async function* chunks(text, size) {
+  const data = Buffer.from(text);
+  for (let at = 0; at < data.length; at += size) yield data.subarray(at, at + size);
+}
+
+test("基线 COPY 只转发行字节,支持分块、多行表头、空数据和空列清单", async () => {
+  const prologue = "-- header\n\\restrict token\nSET statement_timeout = 0;\n";
+  const data = "\\\\.\t雪🌱\n\\N\tline\\ncontinued\n\t\n";
+  const header = 'COPY "schema space"."a""b" ("new\nFROM stdin;\n\\.\nline", id) FROM stdin;\n';
+  const script = prologue + header + data + "\\.\nSELECT 'ignored';\n\\unrestrict token\n";
+  for (const size of [1, 2, 3, 7, 64, 1000]) {
+    const out = [];
+    await extractCopyData(chunks(script, size), async (found) => {
+      assert.deepEqual(found, { table: { schema: "schema space", name: 'a"b' }, columns: ["new\nFROM stdin;\n\\.\nline", "id"] });
+    }, async (bytes) => { out.push(bytes); });
+    assert.deepEqual(Buffer.concat(out), Buffer.from(data));
+  }
+  await extractCopyData(chunks(prologue + "COPY public.items  FROM stdin;\n\\.\n", 3),
+    async (found) => assert.deepEqual(found.columns, []), async () => assert.fail("empty COPY emitted data"));
+  for (const [sql, message] of [[prologue, /missing COPY header/], [prologue + header + data, /missing COPY terminator/]]) {
+    await assert.rejects(extractCopyData(chunks(sql, 3), async () => {}, async () => {}), message);
+  }
+});
+
+const run = promisify(execFile);
+const pgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
+const pgRestore = process.env.BACKUPDRILL_PG_RESTORE || "pg_restore";
+const psql = process.env.BACKUPDRILL_PSQL || "psql";
+const image = "postgres:17-alpine";
+const dockerSkip = await (async () => {
+  for (const [tool, args, why] of [
+    ["docker", ["version"], "requires a reachable Docker daemon"],
+    ["docker", ["image", "inspect", image], `requires a local ${image} image`],
+    ...[pgDump, pgRestore, psql].map((tool) => [tool, ["--version"], `requires ${tool}`]),
+  ]) {
+    try { await run(tool, args); }
+    catch { return why; }
+  }
+  return false;
+})();
+
+const options = { env: { ...process.env, PGPASSWORD: "replay-test", PGCLIENTENCODING: "UTF8", LC_ALL: "C" } };
+const sql = async (url, query) => (await run(psql, ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-d", url, "-c", query], options)).stdout;
+const identList = (columns) => columns.map(quoteIdent).join(", ");
+const relation = ({ schema, name }) => `${quoteIdent(schema)}.${quoteIdent(name)}`;
+const sha = (data) => createHash("sha256").update(data).digest("hex");
+const u = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const copyQuery = (url, query) => sql(url, `COPY (${query}) TO STDOUT`);
+const root = "test-backups/demo";
+const chainId = u(100);
+const source = { projectRef: "abcdefghijklmnopqrst", databaseOid: 1, generation: "fixture" };
+const namespace = { endpoint: "", bucket: "test-backups", prefix: "test-backups", project: "demo" };
+
+async function catalogOfSource(url) {
+  const raw = await sql(url, `SET search_path = pg_catalog;
+    SELECT json_build_object(
+      'timezone', current_setting('TimeZone'), 'lcMonetary', current_setting('lc_monetary'),
+      'sessionSettings', json_build_object('timezone', current_setting('TimeZone'), 'dateStyle', current_setting('DateStyle'),
+        'intervalStyle', current_setting('IntervalStyle'), 'byteaOutput', current_setting('bytea_output'))::text,
+      'datcollate', d.datcollate, 'datctype', d.datctype, 'serverVersionNum', current_setting('server_version_num')::int,
+      'tables', (SELECT json_agg(json_build_object(
+        'oid', c.oid::int8, 'schema', n.nspname, 'name', c.relname, 'relkind', c.relkind, 'relpersistence', c.relpersistence,
+        'relfilenode', c.relfilenode::text, 'dataBytes', pg_relation_size(c.oid), 'pkName', p.conname,
+        'pkColumns', CASE WHEN p.oid IS NOT NULL THEN ARRAY(SELECT a.attname FROM unnest(p.conkey) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum ORDER BY k.ord) END,
+        'columns', ARRAY(SELECT a.attname FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum),
+        'pkHasGenerated', false, 'shapeFp', md5(c.oid::text), 'rowCount', '0',
+        'bucketing', CASE WHEN p.oid IS NOT NULL THEN json_build_object('kind', CASE WHEN c.relname = 'events' THEN 'int_shift20' ELSE 'md5_4096' END) END,
+        'checks', COALESCE((SELECT json_agg(json_build_object('name', ch.conname, 'def', pg_get_constraintdef(ch.oid), 'validated', ch.convalidated))
+          FROM pg_constraint ch WHERE ch.conrelid = c.oid AND ch.contype = 'c'), '[]'::json)) ORDER BY c.oid)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_constraint p ON p.conrelid = c.oid AND p.contype = 'p'
+        WHERE n.nspname = 'public' AND c.relkind = 'r'))
+    FROM pg_database d WHERE d.datname = current_database()`);
+  const catalog = JSON.parse(raw);
+  for (const table of catalog.tables) table.rowCount = (await sql(url, `SELECT count(*) FROM ONLY ${relation(table)}`)).trim();
+  return catalog;
+}
+
+async function fixture(dir, url) {
+  const paths = new Map();
+  async function save(key, data) {
+    const path = join(dir, `artifact-${paths.size}`);
+    await writeFile(path, data);
+    paths.set(key, path);
+    return { key, sha256: sha(data), bytes: Buffer.byteLength(data) };
+  }
+  async function dump(key, schemaOnly) {
+    const path = join(dir, `artifact-${paths.size}`);
+    await run(pgDump, ["-w", "-d", url, "-n", "public", "-Fc", "-f", path, ...(schemaOnly ? ["--schema-only"] : [])], options);
+    const data = await readFile(path);
+    paths.set(key, path);
+    return { key, sha256: sha(data), bytes: data.length };
+  }
+  const inputs = {
+    async localPath({ key, sha256 }) {
+      assert.ok(paths.has(key), key);
+      const path = paths.get(key);
+      if (sha256 !== null) assert.equal(sha(await readFile(path)), sha256, key);
+      return path;
+    },
+  };
+  const records = (copy) => copy ? copy.split("\n").slice(0, -1) : [];
+  const baseCatalog = await catalogOfSource(url);
+  const baseDumpRef = await dump(`${root}/point-0/dump.pgcustom`, false);
+  await save(`${root}/.incr/meta/point-0/catalog.json.gz`, gzipSync(JSON.stringify(baseCatalog)));
+  const baseManifest = {
+    schemaVersion: 2, tool: "backupdrill-cli", toolVersion: "1.0.0", createdAt: "2026-01-01T00:00:00.000Z",
+    projectName: "Demo", sourceProjectRef: source.projectRef,
+    database: {
+      schemas: ["public"], serverVersion: "17", pgDumpVersion: "17", tableCount: baseCatalog.tables.length,
+      estimatedRowTotal: 12, tables: baseCatalog.tables.map(({ schema, name, rowCount }) => ({ schema, name, estimatedRows: Number(rowCount) })),
+    },
+    dump: { ...baseDumpRef, format: "custom" }, storage: null,
+  };
+  const baseRef = await save(`${root}/point-0/manifest.json`, JSON.stringify(baseManifest));
+  const base = { name: "point-0", manifestKey: baseRef.key, manifestSha256: baseRef.sha256 };
+  await save(`${root}/.incr/chains/${chainId}/base.json`, JSON.stringify({ chainId, base, cursor: "10", source, namespace }));
+
+  const changes = new Map([
+    ["renamed items", { before: "items", deletion: `id = '${u(2)}'`, rows: `id in ('${u(1)}','${u(3)}')` }],
+    ["events", { before: "events", deletion: "id in (-1, 2)", rows: "id in (3, 4)" }],
+    ["pairs", { before: "pairs", deletion: "_bd_bucket = 'x' and flag", rows: "_bd_bucket = 'y' or _bd_bucket = 'z'" }],
+    // 源库默认 bytea_output = escape、目标库默认 hex:删除桶号按主键文本取哈希,回放必须用源库的格式
+    ["blobs", { before: "blobs", deletion: "k = '\\x01'::bytea", rows: "k in ('\\x02'::bytea, '\\x03'::bytea)" }],
+    // citext 的 = 在 extensions schema 里,回放会话的 search_path 只有 pg_catalog
+    ["tags", { before: "tags", deletion: "name::text = 'Beta'", rows: "name::text in ('Alpha', 'Delta')" }],
+    // ltree 没有到 text 的隐式转换,不带 schema 的 = 在只有 pg_catalog 的 search_path 下根本找不到
+    ["paths", { before: "paths", deletion: "path::text = 'top.b'", rows: "path::text in ('top.a', 'top.d')" }],
+  ]);
+  for (const change of changes.values()) {
+    const table = baseCatalog.tables.find(({ name }) => name === change.before);
+    const bucket = deleteBucketSql(table.pkColumns.map(quoteIdent), table.bucketing);
+    change.deletedBuckets = records(await copyQuery(url, `SELECT DISTINCT ${bucket} FROM ONLY ${relation(table)} WHERE ${change.deletion}`));
+  }
+  await sql(url, `
+    ALTER TABLE public.items RENAME TO "renamed items";
+    UPDATE public."renamed items" SET units = 15, note = E'line\\n雪🌱' WHERE id = '${u(1)}';
+    INSERT INTO public."renamed items" (id, units, note) VALUES ('${u(3)}', 11, E'\\\\.');
+    SET session_replication_role = replica;
+    DELETE FROM public."renamed items" WHERE id = '${u(2)}';
+    RESET session_replication_role;
+    DELETE FROM public.events WHERE id in (-1, 2);
+    UPDATE public.events SET payload = 'updated' WHERE id = 3;
+    INSERT INTO public.events (id, payload) VALUES (4, 'added');
+    DELETE FROM public.pairs WHERE _bd_bucket = 'x' and flag;
+    UPDATE public.pairs SET payload = E'changed\\tvalue' WHERE _bd_bucket = 'y';
+    INSERT INTO public.pairs VALUES ('z', false, NULL);
+    INSERT INTO public.plain VALUES (NULL, 'new full image');
+    DELETE FROM public.blobs WHERE k = '\\x01';
+    UPDATE public.blobs SET v = 'new' WHERE k = '\\x02';
+    INSERT INTO public.blobs VALUES ('\\x03', 'added');
+    DELETE FROM public.tags WHERE name::text = 'Beta';
+    UPDATE public.tags SET n = 10 WHERE name::text = 'Alpha';
+    INSERT INTO public.tags VALUES ('Delta', 4);
+    DELETE FROM public.paths WHERE path::text = 'top.b';
+    UPDATE public.paths SET n = 10 WHERE path::text = 'top.a';
+    INSERT INTO public.paths VALUES ('top.d', 4);
+    CREATE TABLE public.added (id integer PRIMARY KEY, twice integer GENERATED ALWAYS AS (id * 2) STORED);
+    INSERT INTO public.added (id) VALUES (1), (3);
+    SELECT pg_catalog.setval('public.example_seq', 47, false);
+    REFRESH MATERIALIZED VIEW public.z_summary;
+    REFRESH MATERIALIZED VIEW public.a_summary;
+  `);
+
+  const targetCatalog = await catalogOfSource(url);
+  const targetMeta = `${root}/.incr/meta/point-1`;
+  const schemaRef = await dump(`${targetMeta}/schema.pgcustom`, true);
+  const catalogRef = await save(`${targetMeta}/catalog.json.gz`, gzipSync(JSON.stringify(targetCatalog)));
+  const digests = { encoding: "decimal-string-v1", tables: {} };
+  const tables = [];
+  for (const table of targetCatalog.tables) {
+    const { oid, name, columns, pkColumns } = table;
+    const ref = `${root}/point-1/tables/${oid}`;
+    const from = `FROM ONLY ${relation(table)}`;
+    const cols = identList(columns);
+    const change = changes.get(name);
+    if (pkColumns) {
+      const bucket = deleteBucketSql(pkColumns.map(quoteIdent), table.bucketing);
+      const pk = identList(pkColumns);
+      const changesWhere = change ? `WHERE ${change.rows}` : "";
+      async function sums(where = "") {
+        const rows = records(await copyQuery(url, `SELECT ${bucket}, count(*), sum(hashtextextended(row(${pk})::text, 1)::numeric),
+          sum(hashtextextended(row(${pk})::text, 3)::numeric) ${from} ${where} GROUP BY 1`));
+        return Object.fromEntries(rows.map((row) => {
+          const [b, n, pk1, pk2] = row.split("\t");
+          return [b, { n, pk1, pk2 }];
+        }));
+      }
+      digests.tables[oid] = { buckets: await sums(), ...(change ? { delta: await sums(changesWhere) } : {}) };
+    }
+    if (!change) {
+      const full = await copyQuery(url, `SELECT ${cols} ${from}`);
+      tables.push({ oid, mode: "full", reason: pkColumns ? "new_table" : "no_pk",
+        full: { ...await save(`${ref}.full.copy.gz`, gzipSync(full)), count: records(full).length, columns } });
+      continue;
+    }
+    const bucket = deleteBucketSql(pkColumns.map(quoteIdent), table.bucketing);
+    const pk = identList(pkColumns);
+    const rows = await copyQuery(url, `SELECT ${cols} ${from} WHERE ${change.rows}`);
+    // 测试数据很小,不等桶较多时用整表主键,同时保留已删空的桶号。
+    const buckets = [...new Set([...change.deletedBuckets, ...Object.keys(digests.tables[oid].buckets)])];
+    const keep = await copyQuery(url, `SELECT ${bucket}, ${pk} ${from}`);
+    tables.push({ oid, mode: "rows", rows: { ...await save(`${ref}.rows.copy.gz`, gzipSync(rows)), count: records(rows).length, columns },
+      pk: { ...await save(`${ref}.pk.copy.gz`, gzipSync(keep)), buckets } });
+  }
+  const sequenceNames = ["public.events_serial_seq", "public.example_seq"];
+  const sequencesRef = await save(`${root}/point-1/sequences.sql`, (await Promise.all(sequenceNames.map(async (name) =>
+    sql(url, `SELECT format('SELECT pg_catalog.setval(%L, %s, %s);', '${name}', last_value, is_called::text) FROM ${name}`)))).join(""));
+  const digestsRef = await save(`${targetMeta}/digests.json.gz`, gzipSync(JSON.stringify(digests)));
+  const manifest = {
+    schemaVersion: 3, kind: "incremental", database: { schemas: ["public"], tableCount: tables.length, grants: [], extensions: [] },
+    chain: { chainId, depth: 1, cursor: "20", snapshotXmax: "21", source, namespace, hashVersion: 1,
+      formats: { digests: "decimal-string-v1" }, parent: { ...base, cursor: "10" }, base,
+      meta: { schema: schemaRef, catalog: catalogRef, digests: digestsRef } },
+    tables, sequences: sequencesRef, auth: null, dump: null, storage: null,
+  };
+  const targetRef = await save(`${root}/point-1/manifest.json`, JSON.stringify(manifest));
+  const plan = await planRestore({
+    readManifestText: (key) => readFile(paths.get(key), "utf8"), readStatus: async () => null,
+  }, targetRef.key, targetRef.sha256, async (ref) => parseCatalog(gunzipSync(await readFile(await inputs.localPath(ref))).toString("utf8")));
+  return { plan, targetCatalog, inputs, schemaRef, sequencesRef, baseDumpRef, sequenceNames, save };
+}
+
+async function setupSource(url) {
+  await sql(url, `
+    CREATE TABLE public.items (id uuid NOT NULL, units int NOT NULL, note text, doubled int GENERATED ALWAYS AS (units * 2) STORED,
+      CONSTRAINT "item key" PRIMARY KEY (id), CONSTRAINT "item key extra" UNIQUE (note), CONSTRAINT units_valid CHECK (units >= 0));
+    INSERT INTO public.items (id, units, note) VALUES ('${u(1)}', 12, 'original'), ('${u(2)}', 1, 'old');
+    CREATE TABLE public.events (id bigint PRIMARY KEY, serial bigint GENERATED ALWAYS AS IDENTITY, payload text);
+    INSERT INTO public.events (id, payload) VALUES (-1, 'entire bucket'), (1, 'keep'), (2, 'delete'), (3, 'old'), (1048576, NULL);
+    ALTER TABLE public.events ADD CONSTRAINT legacy_positive CHECK (id > 1) NOT VALID;
+    COMMENT ON CONSTRAINT legacy_positive ON public.events IS 'historical rows were never checked';
+    COMMENT ON CONSTRAINT units_valid ON public.items IS 'units are nonnegative';
+    CREATE TABLE public.pairs (_bd_bucket char(4), flag boolean, payload text, PRIMARY KEY (_bd_bucket, flag));
+    INSERT INTO public.pairs VALUES ('x', true, 'delete'), ('y', false, 'old'), ('x', false, 'keep');
+    CREATE TABLE public.blobs (k bytea PRIMARY KEY, v text);
+    INSERT INTO public.blobs VALUES ('\\x01', 'delete'), ('\\x02', 'old'), ('\\x5c00', 'keep');
+    CREATE TABLE public.tags (name extensions.citext PRIMARY KEY, n int);
+    INSERT INTO public.tags VALUES ('Alpha', 1), ('Beta', 2), ('Gamma', 3);
+    CREATE TABLE public.paths (path extensions.ltree PRIMARY KEY, n int);
+    INSERT INTO public.paths VALUES ('top.a', 1), ('top.b', 2), ('top.c', 3);
+    CREATE TABLE public.plain (item_id uuid REFERENCES public.items, payload text);
+    INSERT INTO public.plain VALUES ('${u(2)}', 'orphan'), (NULL, 'keep');
+    CREATE SEQUENCE public.example_seq;
+    CREATE MATERIALIZED VIEW public.z_summary AS SELECT count(*) AS total FROM public.items;
+    CREATE VIEW public.summary_view AS SELECT * FROM public.z_summary;
+    CREATE MATERIALIZED VIEW public.a_summary AS SELECT total + 1 AS total FROM public.summary_view;
+  `);
+}
+
+test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体回滚", { skip: dockerSkip, timeout: 120_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "backupdrill-incr-replay-test-"));
+  let id;
+  try {
+    id = (await run("docker", ["run", "--pull=never", "-d", "--rm", "--tmpfs", "/var/lib/postgresql/data",
+      "-e", "POSTGRES_PASSWORD=replay-test", "-p", "127.0.0.1:0:5432", image])).stdout.trim();
+    const port = (await run("docker", ["port", id, "5432/tcp"])).stdout.trim().split(":").at(-1);
+    for (let attempt = 0; ; attempt++) {
+      try { await run("docker", ["exec", id, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-q"]); break; }
+      catch (error) { if (attempt === 59) throw error; await delay(500); }
+    }
+    const host = `postgresql://postgres@127.0.0.1:${port}`;
+    await sql(`${host}/postgres`, "CREATE DATABASE replay_source");
+    await sql(`${host}/postgres`, "CREATE DATABASE replay_target");
+    await sql(`${host}/postgres`, "ALTER DATABASE replay_source SET bytea_output = 'escape'");
+    for (const db of ["replay_source", "replay_target"]) {
+      await sql(`${host}/${db}`, "CREATE SCHEMA extensions; CREATE EXTENSION citext SCHEMA extensions; CREATE EXTENSION ltree SCHEMA extensions");
+    }
+    const src = `${host}/replay_source`;
+    const target = `${host}/replay_target`;
+    const databaseUrl = target.replace("postgres@", "postgres:replay-test@");
+    await setupSource(src);
+    const { sequenceNames, save, ...inputs } = await fixture(dir, src);
+    const opts = { ...inputs, databaseUrl, pgRestoreBin: pgRestore, psqlBin: psql, commit: true };
+    const assertEmpty = async () => assert.equal((await sql(target, `SELECT relname FROM pg_class
+      WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','m','S','v')`)).trim(), "");
+
+    await t.test("pg_restore 吐完基线 COPY 但非零退出时仍回滚", async () => {
+      const wrapper = join(dir, "pg-restore-fails.mjs");
+      await writeFile(wrapper, `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { stdio: "inherit" });
+process.exitCode = restored.status || (args.includes("-a") ? 71 : 0);
+`, { mode: 0o700 });
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /loading base image at point-0 for "public"\."renamed items".*pg_restore exited \(71\)/);
+      await assertEmpty();
+    });
+    await t.test("坏 rows 的 COPY 报错带表名并回滚全部对象", async () => {
+      const plan = structuredClone(opts.plan);
+      const events = opts.targetCatalog.tables.find(({ name }) => name === "events");
+      const delta = plan.tables.find(({ oid }) => oid === events.oid).replay[0];
+      Object.assign(delta.rows, await save(`${root}/point-1/bad-rows.copy.gz`, gzipSync("not-an-integer\t5\tbad\n")));
+      await assert.rejects(replayChain({ ...opts, plan }), /replaying rows at point-1 for "public"\."events".*invalid input syntax/);
+      await assertEmpty();
+    });
+    await t.test("已经验证的 CHECK 预检失败时整体回滚", async () => {
+      const plan = structuredClone(opts.plan);
+      const items = opts.targetCatalog.tables.find(({ name }) => name === "renamed items");
+      const delta = plan.tables.find(({ oid }) => oid === items.oid).replay[0];
+      Object.assign(delta.rows, await save(`${root}/point-1/bad-check.copy.gz`, gzipSync(`${u(1)}\t-5\tbad\n${u(3)}\t11\tgood\n`)));
+      await assert.rejects(replayChain({ ...opts, plan }), /restoring CHECK constraints.*violates the validated CHECK constraint units_valid on public\."renamed items"/);
+      await assertEmpty();
+    });
+
+    // 下面几条模拟客户改过自己桶里的工件:工件一律不可信,psql 元命令(\!)不能执行,工件里的 SQL 文本不能拼进语句
+    const pwned = join(dir, "pwned");
+    const assertNoSideEffects = async () => {
+      assert.equal(existsSync(pwned), false, "a psql meta-command from an artifact ran on the worker");
+      await assertEmpty();
+    };
+    await t.test("恶意序列文件:夹带 \\! 元命令时中止且没有副作用", async () => {
+      const sequencesRef = await save(`${root}/point-1/evil-sequences-1.sql`,
+        `SELECT pg_catalog.setval('public.example_seq', 1, true);\n\\! touch ${pwned}\n`);
+      await assert.rejects(replayChain({ ...opts, sequencesRef }), /restoring sequences: sequences\.sql line 2 is not a plain setval record/);
+      await assertNoSideEffects();
+    });
+    await t.test("恶意序列文件:setval 后面接 SQL 时中止且没有副作用", async () => {
+      const sequencesRef = await save(`${root}/point-1/evil-sequences-2.sql`,
+        `SELECT pg_catalog.setval('public.example_seq', 1, true); DROP TABLE public.events;\n`);
+      await assert.rejects(replayChain({ ...opts, sequencesRef }), /restoring sequences: sequences\.sql line 1 is not a plain setval record/);
+      await assertNoSideEffects();
+    });
+    await t.test("恶意序列文件:点名目标库原有的序列时中止,那条序列的值不变", async () => {
+      // setval 不随回滚撤销,哪怕 dry run 也会改掉目标库里原有的序列
+      await sql(target, "CREATE SCHEMA keep; CREATE SEQUENCE keep.outside_seq; SELECT setval('keep.outside_seq', 5)");
+      try {
+        const sequencesRef = await save(`${root}/point-1/evil-sequences-3.sql`, "SELECT pg_catalog.setval('keep.outside_seq', 999, true);\n");
+        await assert.rejects(replayChain({ ...opts, sequencesRef, commit: false }), /restoring sequences: sequences\.sql names a sequence that this replay did not create/);
+        assert.equal((await sql(target, "SELECT last_value FROM keep.outside_seq")).trim(), "5");
+      } finally {
+        await sql(target, "DROP SCHEMA keep CASCADE");
+      }
+      await assertNoSideEffects();
+    });
+    // 包一层 pg_restore,在 pre-data 输出里、它自己的 \unrestrict 之前插入一段文本,模拟被改过的结构快照
+    const evilRestore = async (name, injection) => {
+      const wrapper = join(dir, `${name}.mjs`);
+      await writeFile(wrapper, `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { encoding: "utf8", maxBuffer: 1 << 30 });
+let out = restored.stdout;
+if (args.includes("--section=pre-data")) out = out.replace(/^\\\\unrestrict \\S+$/m, (line) => ${JSON.stringify(injection)} + "\\n" + line);
+process.stdout.write(out);
+process.stderr.write(restored.stderr);
+process.exitCode = restored.status;
+`, { mode: 0o700 });
+      return wrapper;
+    };
+    await t.test("恶意结构快照:改了目标库原有序列的目录行,序列文件再点名它时照样中止", async () => {
+      // GRANT 会在回放事务里重写那条序列的 pg_class 行,只看 xmin 会把它当成本次新建的
+      await sql(target, "CREATE SCHEMA keep; CREATE SEQUENCE keep.outside_seq; SELECT setval('keep.outside_seq', 5)");
+      try {
+        const pgRestoreBin = await evilRestore("pg-restore-grant", "GRANT SELECT ON SEQUENCE keep.outside_seq TO PUBLIC;");
+        const sequencesRef = await save(`${root}/point-1/evil-sequences-4.sql`, "SELECT pg_catalog.setval('keep.outside_seq', 999, true);\n");
+        await assert.rejects(replayChain({ ...opts, pgRestoreBin, sequencesRef, commit: false }),
+          /restoring sequences: sequences\.sql names a sequence that this replay did not create/);
+        assert.equal((await sql(target, "SELECT last_value FROM keep.outside_seq")).trim(), "5");
+      } finally {
+        await sql(target, "DROP SCHEMA keep CASCADE");
+      }
+      await assertNoSideEffects();
+    });
+    await t.test("恶意结构快照:很长的输出行不进内存,回放照常", async () => {
+      // 不以随机标记开头的行一旦确定不是标记就丢弃,不整行缓存
+      const pgRestoreBin = await evilRestore("pg-restore-long-line", "SELECT repeat('x', 5000000);");
+      assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+      await assertNoSideEffects();
+    });
+    await t.test("调用方的截止时间到了就结束 psql,整笔回滚", async () => {
+      // 工件里的 SQL 可以先把 statement_timeout 关掉,服务端的超时管不住;只能由调用方结束会话
+      const pgRestoreBin = await evilRestore("pg-restore-sleep", "SET statement_timeout = 0; SELECT pg_sleep(60);");
+      const started = Date.now();
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin, signal: AbortSignal.timeout(1500) }), /restoring pre-data/);
+      assert.ok(Date.now() - started < 20_000, "the replay must stop soon after the deadline");
+      await assert.rejects(replayChain({ ...opts, signal: AbortSignal.abort() }), /abort/i);
+      await assertNoSideEffects();
+    });
+    await t.test("恶意结构快照:pg_restore 输出里夹带 \\! 元命令时被 \\restrict 拦下并中止", async () => {
+      // 把元命令插在 pg_restore 自己的 \unrestrict 之前,模拟 CVE-2025-8714 那类工件:不靠我们去掉的包装行也要拦住
+      const wrapper = join(dir, "pg-restore-evil.mjs");
+      await writeFile(wrapper, `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { encoding: "utf8", maxBuffer: 1 << 30 });
+let out = restored.stdout;
+if (args.includes("--section=pre-data")) out = out.replace(/^(\\\\unrestrict \\S+)$/m, ${JSON.stringify(`\\! touch ${pwned}\n`)} + "$1");
+process.stdout.write(out);
+process.stderr.write(restored.stderr);
+process.exitCode = restored.status;
+`, { mode: 0o700 });
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /restoring pre-data: psql exited \(3\).*restrict/i);
+      await assertNoSideEffects();
+    });
+    await t.test("恶意目录:CHECK 文本夹带 ); 加语句时不被执行,回放照常", async () => {
+      // CHECK 的定义取自目标库里由结构快照建出的约束,目录里的文本根本不进 psql;夹带的语句一旦执行就会在服务器上留下文件
+      const targetCatalog = structuredClone(opts.targetCatalog);
+      const items = targetCatalog.tables.find(({ name }) => name === "renamed items");
+      items.checks[0].def = "CHECK (units >= 0)); COPY (SELECT 1) TO PROGRAM 'touch /tmp/pwned-check'; --";
+      assert.deepEqual(await replayChain({ ...opts, targetCatalog, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+      await assert.rejects(run("docker", ["exec", id, "test", "-e", "/tmp/pwned-check"]));
+      await assertNoSideEffects();
+    });
+    await t.test("恶意目录:CHECK 名字和结构快照对不上时中止且没有副作用", async () => {
+      const targetCatalog = structuredClone(opts.targetCatalog);
+      const items = targetCatalog.tables.find(({ name }) => name === "renamed items");
+      items.checks[0].name = "units_valid\"); DROP TABLE public.events; --";
+      await assert.rejects(replayChain({ ...opts, targetCatalog }), /setting aside CHECK constraints: the CHECK constraints in the schema archive do not match the catalog/);
+      await assertNoSideEffects();
+    });
+    await t.test("commit=false 执行完整回放后回滚", async () => {
+      assert.deepEqual(await replayChain({ ...opts, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+      await assertEmpty();
+    });
+    await t.test("提交后数据、序列、CHECK 和物化视图与目标点一致", async () => {
+      assert.deepEqual(await replayChain(opts), { tablesLoaded: 8, rowsReplayed: 12 });
+      for (const table of opts.targetCatalog.tables) {
+        const query = `SELECT * FROM ONLY ${relation(table)}`;
+        // 源库默认 escape、目标库默认 hex:两边用同一种 bytea 文本格式比较
+        const sorted = async (url) => (await sql(url, `SET bytea_output = hex; COPY (${query}) TO STDOUT`)).split("\n").sort();
+        assert.deepEqual(await sorted(target), await sorted(src), relation(table));
+      }
+      for (const name of sequenceNames) {
+        const query = `SELECT last_value, is_called FROM ${name}`;
+        assert.equal(await sql(target, query), await sql(src, query), name);
+      }
+      const checks = `SELECT conname, convalidated, pg_get_constraintdef(oid), obj_description(oid, 'pg_constraint')
+        FROM pg_constraint WHERE contype = 'c' AND connamespace = 'public'::regnamespace ORDER BY conname`;
+      assert.equal(await sql(target, checks), await sql(src, checks));
+      assert.equal(await sql(target, "SELECT convalidated FROM pg_constraint WHERE conname = 'plain_item_id_fkey'"), "f\n");
+      for (const name of ["a_summary", "z_summary"]) {
+        const query = `SELECT * FROM public.${name}`;
+        const expected = await sql(src, query);
+        assert.notEqual(expected, "");
+        assert.equal(await sql(target, query), expected);
+      }
+    });
+  } finally {
+    if (id) await run("docker", ["rm", "-fv", id]);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("序列文件只认写端的两种字面量写法,其他一律拒绝", () => {
+  assert.deepEqual(parseSequenceFile(""), []);
+  assert.deepEqual(parseSequenceFile("SELECT pg_catalog.setval('public.a_seq', 5, true);\n" +
+    "SELECT pg_catalog.setval('\"My\"\"S\".\"it''s\"', -9223372036854775808, false);\n" +
+    "SELECT pg_catalog.setval(E'public.\"a\\\\b\\nc''\"', 1, true);\n"), [
+    { qualified: "public.a_seq", value: "5", isCalled: true },
+    { qualified: '"My""S"."it\'s"', value: "-9223372036854775808", isCalled: false },
+    { qualified: 'public."a\\b\nc\'"', value: "1", isCalled: true },
+  ]);
+  for (const bad of [
+    "\\! touch /tmp/pwned\n",
+    "SELECT pg_catalog.setval('public.a', 1, true); DROP TABLE x;\n",
+    "SELECT pg_catalog.setval('public.a', 1, true);\n\\! id\n",
+    "SELECT pg_catalog.setval('public.a', 9223372036854775808, true);\n",
+    "SELECT pg_catalog.setval('a', 1, true);\n",
+    "SELECT pg_catalog.setval('public.a'')::regclass, 1, true); --', 1, true);\n",
+    "SELECT pg_catalog.setval(E'public.\\x41', 1, true);\n",
+    "\nSELECT pg_catalog.setval('public.a', 1, true);\n",
+    "select pg_catalog.setval('public.a', 1, true);\n",
+  ]) assert.throws(() => parseSequenceFile(bad), /sequences\.sql line \d/, JSON.stringify(bad));
+});
+
+test("SET transaction_timeout from a newer pg_restore is dropped so older targets accept the script", async () => {
+  const { withoutUnknownSettings } = await import("../dist/incr/replay.js");
+  const sql = "SET statement_timeout = 0;\nSET transaction_timeout = 0;\nSET lock_timeout = 0;\n";
+  assert.equal(withoutUnknownSettings(sql), "SET statement_timeout = 0;\nSET lock_timeout = 0;\n");
+  // 只动开头那段会话设置:对象定义里一模一样的一行原样保留
+  const body = "--\n\\restrict k\n\nSET statement_timeout = 0;\nSELECT pg_catalog.set_config('search_path', '', false);\n\n" +
+    "CREATE FUNCTION public.f() RETURNS text LANGUAGE sql AS $$\nSET transaction_timeout = 0;\n$$;\n";
+  assert.equal(withoutUnknownSettings(body), body);
+});
+
+test("回放按源库记下的 bytea_output 计算删除桶,设置缺失就拒绝", async () => {
+  const { sourceByteaOutput } = await import("../dist/incr/replay.js");
+  assert.equal(sourceByteaOutput(JSON.stringify({ timezone: "UTC", byteaOutput: "escape" })), "escape");
+  assert.equal(sourceByteaOutput(JSON.stringify({ byteaOutput: "hex" })), "hex");
+  for (const bad of ["ISO, MDY,postgres,UTF8", "{}", JSON.stringify({ byteaOutput: "hex'; drop" })]) {
+    assert.throws(() => sourceByteaOutput(bad), /bytea_output/);
+  }
+});
