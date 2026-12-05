@@ -6,10 +6,15 @@ import {
   ListBucketsCommand,
   ListObjectsV2Command,
   GetObjectCommand,
+  HeadBucketCommand,
   HeadObjectCommand,
+  PutObjectCommand,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
   type GetObjectCommandOutput,
 } from "@aws-sdk/client-s3";
-import { Upload } from "@aws-sdk/lib-storage";
 import type { SupabaseStorageConfig } from "./config.js";
 import type { StorageFile } from "./manifest.js";
 import { log } from "./log.js";
@@ -238,20 +243,24 @@ export async function syncStorage(
 
   // 2. 写请求计数:只在这一段挂在目标客户端上,结束即摘掉
   let writeRequests = 0;
-  let reported = 0;
-  // 回报按顺序一个接一个落(回调可以是异步的,比如写进数据库);返回之前全部等完。
-  // 回报失败只记警告:计数是操作费的护栏,不该让这次备份失败
+  // 已经确认落下的计数:回调成功之后才前进;失败的那一批留着,下一次回报连同新增一起再报
+  let confirmed = 0;
+  // 回报按顺序一个接一个落(回调可以是异步的,比如写进数据库)。回报失败只记警告:
+  // 计数是操作费的护栏,不该让这次备份失败
   let reporting: Promise<void> = Promise.resolve();
   const report = (force: boolean) => {
     const onWrite = opts.onWriteRequests;
     if (!onWrite) return;
-    const delta = writeRequests - reported;
-    if (delta > 0 && (force || delta >= STORAGE_WRITE_REPORT_EVERY)) {
-      reported = writeRequests;
-      reporting = reporting
-        .then(() => onWrite(delta))
-        .catch((error) => log.warn(`Storage write count not recorded: ${(error as Error).message}`));
-    }
+    reporting = reporting.then(async () => {
+      const delta = writeRequests - confirmed;
+      if (delta <= 0 || (!force && delta < STORAGE_WRITE_REPORT_EVERY)) return;
+      try {
+        await onWrite(delta);
+        confirmed += delta;
+      } catch (error) {
+        log.warn(`Storage write count not recorded yet: ${(error as Error).message}`);
+      }
+    });
   };
   const counterName = `backupdrill-storage-write-counter-${randomUUID()}`;
   // 只数这次复制往 <base>/storage/ 下写的请求:同一个客户端上别的读写(或并发的另一次复制)不算进来
@@ -318,7 +327,8 @@ export async function syncStorage(
   } finally {
     target.client.middlewareStack.remove(counterName);
     report(true);
-    await reporting;
+    // 最后一批最多等 30 秒:回调卡住不能挡住 manifest 落桶
+    await Promise.race([reporting, new Promise((res) => setTimeout(res, 30_000).unref())]);
   }
 
   for (const bucket of buckets) {
@@ -339,18 +349,19 @@ type CopyOutcome =
   | { kind: "vanished" }
   | { kind: "skipped"; reason: "time_budget" | "read_stalled" };
 
-/** 源读完、到了截止还没等到目标确认时,再多等多久;之后中止上传并核对目标上到底有没有这个对象 */
+/** 源读完、到了截止还没等到目标确认时,再多等多久;之后中止并记"没复制" */
 export const STORAGE_COMMIT_GRACE_MS = 60_000;
-/** 核对(HeadObject)本身的时限 */
-const STORAGE_RECONCILE_MS = 15_000;
+/** 没设 deadline 时(CLI 默认),源读完后最多等目标确认多久 */
+export const STORAGE_CONFIRM_TIMEOUT_MS = 15 * 60_000;
 
 /**
- * 复制一个文件。
- *  - 源还在读的时候到点或停滞:中止读取和上传。正文没发完,S3 / R2 不会存下这个对象(分片上传由 SDK
- *    取消、未完成的分片由桶的生命周期清理)。
- *  - 源已经读完、还在等目标确认:慢的目标不算"读取停滞";到截止后再给 commitGraceMs,还没确认就中止,
- *    然后用 HeadObject 核对目标上有没有大小一致的对象 —— 有就算复制成功(字节和校验和我们都算过了),
- *    没有就记"时间预算",绝不把 Storage 拖过任务期限。
+ * 复制一个文件。目标写请求都带同一个取消信号(不用 lib-storage:它的中止不会传到已经发出的请求上)。
+ *  - 源还在读的时候到点或停滞:取消读取和写入。正文没发完,S3 / R2 不会存下这个对象;
+ *    分片上传会被 AbortMultipartUpload 撤掉(没撤成的未完成分片由桶的生命周期清理)。
+ *  - 源已经读完、在等目标确认:慢的目标不算"读取停滞";设了截止就等到截止 + commitGraceMs,没设就等
+ *    STORAGE_CONFIRM_TIMEOUT_MS,还没确认就取消并记"没复制"。只有目标确认了才算复制成功 —— 不靠事后
+ *    按大小猜。(极少数情况下目标其实已经存下、只是确认没回来,这个对象会作为清单之外的多余文件留在
+ *    快照目录里;manifest 不会说它在。)
  */
 async function copyOne(
   src: S3Client,
@@ -362,7 +373,7 @@ async function copyOne(
   const controller = new AbortController();
   let abortReason: "time_budget" | "read_stalled" | null = null;
   let sourceDone = false;
-  let commitTimedOut = false;
+  let confirmTimedOut = false;
   const stop = (reason: "time_budget" | "read_stalled") => {
     if (abortReason || sourceDone) return;
     abortReason = reason;
@@ -370,7 +381,7 @@ async function copyOne(
   };
   let lastByteAt = Date.now();
   const readTimers: NodeJS.Timeout[] = [];
-  let commitTimer: NodeJS.Timeout | null = null;
+  let confirmTimer: NodeJS.Timeout | null = null;
   if (limits.deadline) {
     readTimers.push(setTimeout(() => stop("time_budget"), Math.max(0, limits.deadline.getTime() - Date.now())));
   }
@@ -380,7 +391,6 @@ async function copyOne(
     }, Math.min(5000, Math.max(50, Math.floor(limits.stallMs / 4))))
   );
 
-  let upload: Upload | null = null;
   try {
     let got: GetObjectCommandOutput;
     try {
@@ -393,6 +403,7 @@ async function copyOne(
       throw new StorageSyncError(`could not read a Storage file: ${describeStorageError(error)}`, error);
     }
     const body = got.Body as Readable;
+    const size = got.ContentLength ?? obj.size;
     const hash = createHash("sha256");
     let bytes = 0;
     const meter = new Transform({
@@ -406,70 +417,128 @@ async function copyOne(
         // 源读完:读取侧的到点中止和停滞检测停掉,换成"等目标确认"的时限
         sourceDone = true;
         for (const t of readTimers) clearTimeout(t);
-        if (limits.deadline) {
-          const wait = Math.max(0, limits.deadline.getTime() - Date.now()) + limits.commitGraceMs;
-          commitTimer = setTimeout(() => {
-            commitTimedOut = true;
-            controller.abort();
-          }, wait);
-        }
+        const wait = limits.deadline
+          ? Math.max(0, limits.deadline.getTime() - Date.now()) + limits.commitGraceMs
+          : STORAGE_CONFIRM_TIMEOUT_MS;
+        confirmTimer = setTimeout(() => {
+          confirmTimedOut = true;
+          controller.abort();
+        }, wait);
         cb();
       },
     });
-    // pipeline(而非裸 pipe)才会传播源流错误;否则 Supabase 侧读取中断时
-    // meter 永不 end,Upload.done() 永久挂起。两侧任一失败都终止另一侧。
+    // pipeline(而非裸 pipe)才会传播源流错误;两侧任一失败都终止另一侧
     const copy = pipeline(body, meter);
-    upload = new Upload({
-      client: target.client,
-      // Body 是流,lib-storage 不知道长度,会固定按 5 MiB 切;用响应里的长度算分片
-      partSize: partSizeFor(got.ContentLength ?? obj.size),
-      abortController: controller,
-      params: { Bucket: target.bucket, Key: targetKey, Body: meter },
-    });
-    const file = (): StorageFile => ({
-      bucket: obj.bucket,
-      key: obj.key,
-      bytes,
-      sha256: hash.digest("hex"),
-      ...fileMetadataFromS3(got),
-    });
     try {
-      await Promise.all([copy, upload.done()]);
+      await Promise.all([
+        copy,
+        putWithCancel(target.client, target.bucket, targetKey, meter, size, controller.signal),
+      ]);
     } catch (error) {
       meter.destroy();
       body.destroy();
-      await upload.abort().catch(() => {});
+      if (!controller.signal.aborted) controller.abort();
       if (abortReason) return { kind: "skipped", reason: abortReason };
-      if (commitTimedOut) {
-        // 正文已经完整发出,目标没在时限内确认:核对它到底落没落下
-        return (await landedOnTarget(target, targetKey, bytes))
-          ? { kind: "copied", file: file() }
-          : { kind: "skipped", reason: "time_budget" };
-      }
+      if (confirmTimedOut) return { kind: "skipped", reason: "time_budget" };
       throw new StorageSyncError(`could not copy a Storage file: ${describeStorageError(error)}`, error);
     }
-    return { kind: "copied", file: file() };
+    return {
+      kind: "copied",
+      file: {
+        bucket: obj.bucket,
+        key: obj.key,
+        bytes,
+        sha256: hash.digest("hex"),
+        ...fileMetadataFromS3(got),
+      },
+    };
   } finally {
     for (const t of readTimers) clearTimeout(t);
-    if (commitTimer) clearTimeout(commitTimer);
-  }
-}
-
-/** 目标上有没有这个对象、大小是不是我们发出去的那么多(核对有时限,核对不了就当没有) */
-async function landedOnTarget(target: { client: S3Client; bucket: string }, key: string, bytes: number): Promise<boolean> {
-  try {
-    const head = await target.client.send(new HeadObjectCommand({ Bucket: target.bucket, Key: key }), {
-      abortSignal: AbortSignal.timeout(STORAGE_RECONCILE_MS),
-    });
-    return head.ContentLength === bytes;
-  } catch {
-    return false;
+    if (confirmTimer) clearTimeout(confirmTimer);
   }
 }
 
 /**
- * 读取时 404,是不是"这个文件在复制途中被删了":只认明确的 NoSuchKey;其他 404(没有错误码、
- * 或错误码不是对象缺失)再用 HeadObject 复核一次,确认对象不在(而不是桶没了、端点错了)才算。
+ * 把一个流写到目标,每个请求都带 signal。和之前用的 lib-storage 走一样的线路:按分片大小缓冲,
+ * 只有一片就一次 PutObject,多片就分片上传;请求正文都是 Buffer(不发 aws-chunked 流式正文,
+ * 一些 S3 兼容存储不认)。失败或取消时撤掉分片上传(撤销请求另给 15 秒,不受已触发的 signal 影响)。
+ */
+async function putWithCancel(
+  client: S3Client,
+  bucket: string,
+  key: string,
+  body: Readable,
+  size: number,
+  signal: AbortSignal
+): Promise<void> {
+  const parts = chunksOf(body, partSizeFor(size))[Symbol.asyncIterator]();
+  const first = await parts.next();
+  const second = first.done ? first : await parts.next();
+  if (second.done) {
+    await client.send(
+      new PutObjectCommand({ Bucket: bucket, Key: key, Body: first.done ? Buffer.alloc(0) : first.value }),
+      { abortSignal: signal }
+    );
+    return;
+  }
+  const created = await client.send(new CreateMultipartUploadCommand({ Bucket: bucket, Key: key }), {
+    abortSignal: signal,
+  });
+  const uploadId = created.UploadId!;
+  try {
+    const done: { ETag?: string; PartNumber: number }[] = [];
+    const upload = async (chunk: Buffer) => {
+      const partNumber = done.length + 1;
+      const res = await client.send(
+        new UploadPartCommand({ Bucket: bucket, Key: key, UploadId: uploadId, PartNumber: partNumber, Body: chunk }),
+        { abortSignal: signal }
+      );
+      done.push({ ETag: res.ETag, PartNumber: partNumber });
+    };
+    await upload(first.value as Buffer);
+    await upload(second.value as Buffer);
+    for (let next = await parts.next(); !next.done; next = await parts.next()) await upload(next.value);
+    await client.send(
+      new CompleteMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: uploadId, MultipartUpload: { Parts: done } }),
+      { abortSignal: signal }
+    );
+  } catch (error) {
+    await client
+      .send(new AbortMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: uploadId }), {
+        abortSignal: AbortSignal.timeout(15_000),
+      })
+      .catch(() => {});
+    throw error;
+  }
+}
+
+/** 把流切成固定大小的块(最后一块可以小一些) */
+async function* chunksOf(stream: Readable, size: number): AsyncGenerator<Buffer> {
+  let pending: Buffer[] = [];
+  let pendingBytes = 0;
+  for await (const chunk of stream) {
+    let buf = chunk as Buffer;
+    while (buf.length) {
+      const take = Math.min(size - pendingBytes, buf.length);
+      pending.push(buf.subarray(0, take));
+      pendingBytes += take;
+      buf = buf.subarray(take);
+      if (pendingBytes === size) {
+        yield Buffer.concat(pending);
+        pending = [];
+        pendingBytes = 0;
+      }
+    }
+  }
+  if (pendingBytes) yield Buffer.concat(pending);
+}
+
+/** 复核请求(HeadObject / HeadBucket)的时限 */
+const STORAGE_RECHECK_MS = 15_000;
+
+/**
+ * 读取时 404,是不是"这个文件在复制途中被删了":明确的 NoSuchKey 才直接算;其他 404 再用 HeadObject
+ * 复核,对象不在、而且桶还能访问(HeadBucket 成功),才算被删;桶没了、端点错了都是失败。
  */
 async function vanishedAtSource(
   src: S3Client,
@@ -482,11 +551,17 @@ async function vanishedAtSource(
   if (e?.$metadata?.httpStatusCode !== 404 || code === "NoSuchBucket") return false;
   try {
     await src.send(new HeadObjectCommand({ Bucket: obj.bucket, Key: obj.key }), {
-      abortSignal: AbortSignal.timeout(STORAGE_RECONCILE_MS),
+      abortSignal: AbortSignal.timeout(STORAGE_RECHECK_MS),
     });
     return false; // 对象还在:那个 404 不是"被删了"
   } catch (headError) {
     const h = headError as SdkError;
-    return (h?.name === "NotFound" || h?.Code === "NotFound") && h?.$metadata?.httpStatusCode === 404;
+    if (!((h?.name === "NotFound" || h?.Code === "NotFound") && h?.$metadata?.httpStatusCode === 404)) return false;
+  }
+  try {
+    await src.send(new HeadBucketCommand({ Bucket: obj.bucket }), { abortSignal: AbortSignal.timeout(STORAGE_RECHECK_MS) });
+    return true;
+  } catch {
+    return false;
   }
 }

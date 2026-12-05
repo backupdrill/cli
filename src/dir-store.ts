@@ -113,13 +113,23 @@ async function assertRealDirectory(path: string, what: string): Promise<void> {
 /**
  * 把下载目录里要用的文件固定下来再核对:每个文件复制到一个只有本进程能读写的暂存目录(文件系统支持时是
  * 写时复制的克隆,不占双份空间),核对的是暂存的那一份,恢复也只读暂存的那一份,manifest 用核对时读到的
- * 原文。之后下载目录里的文件不管被换掉还是被就地改写,都碰不到这一份。暂存目录优先放在下载目录里
- * (同一个文件系统,克隆最便宜);下载目录只读时放到系统临时目录。
+ * 原文。之后下载目录里的文件不管被换掉还是被就地改写,都碰不到这一份。暂存目录建在系统临时目录
+ * (TMPDIR)里:那里的父目录别人改不了我们的条目,下载目录的父目录则未必;需要的空间是数据库归档 +
+ * Storage 文件的大小(支持克隆的文件系统上几乎不占)。
  *
  * 核对:manifest 里登记的数据库归档、Auth 归档、每个 Storage 文件都必须在、大小和 sha256 都对。
  * 任何一个不对就不开始(托管 PRD §5.7)。下载目录本身、files/ 和每个文件都不许是符号链接。
  */
-export async function prepareDownloadedSnapshot(dir: string): Promise<PreparedDownload> {
+export async function prepareDownloadedSnapshot(
+  dir: string,
+  opts: {
+    /**
+     * "database" = 只固定、核对 manifest 和数据库归档(restore --finish 用:收尾只碰已经提交的数据库,
+     * 和 Storage / Auth 文件无关,它们缺了坏了不该挡住收尾)
+     */
+    scope?: "all" | "database";
+  } = {}
+): Promise<PreparedDownload> {
   const root = await realpath(dir).catch(() => {
     throw new Error(`${dir} does not exist — point --from-dir at the folder the download script created`);
   });
@@ -133,7 +143,7 @@ export async function prepareDownloadedSnapshot(dir: string): Promise<PreparedDo
   const byKey = new Map(index.files.map((f) => [f.key, f]));
   const snapshot = index.snapshot;
 
-  const staging = await mkdtemp(join(root, ".restore-")).catch(() => mkdtemp(join(tmpdir(), "backupdrill-restore-")));
+  const staging = await mkdtemp(join(tmpdir(), "backupdrill-restore-"));
   await chmod(staging, 0o700);
   const cleanup = () => rm(staging, { recursive: true, force: true });
   try {
@@ -159,11 +169,12 @@ export async function prepareDownloadedSnapshot(dir: string): Promise<PreparedDo
     const expected: { key: string; bytes: number; sha256: string }[] = [
       { key: snapshotKey(snapshot, basename(manifest.dump.key)), bytes: manifest.dump.bytes, sha256: manifest.dump.sha256 },
     ];
-    if (manifest.auth?.status === "included" && manifest.auth.dump) {
+    const everything = (opts.scope ?? "all") === "all";
+    if (everything && manifest.auth?.status === "included" && manifest.auth.dump) {
       const a = manifest.auth.dump;
       expected.push({ key: snapshotKey(snapshot, basename(a.key)), bytes: a.bytes, sha256: a.sha256 });
     }
-    for (const f of manifest.storage?.files ?? []) {
+    for (const f of everything ? (manifest.storage?.files ?? []) : []) {
       expected.push({ key: snapshotKey(snapshot, `storage/${f.bucket}/${f.key}`), bytes: f.bytes, sha256: f.sha256 });
     }
     const problems: string[] = [];

@@ -221,7 +221,7 @@ backupdrill restore --database --target-supabase-url https://<ref>.supabase.co -
 
 Prefer files on disk instead? Skip the Storage target and pass `--storage-dir ./recovered`.
 
-Restoring a backup you downloaded with BackupDrill's download script rather than from a bucket? Point `--from-dir` at the folder the script created; everything else is the same (`--database`, `--target-supabase-url`, `--dry-run`, `--confirm-target`). Before writing anything, `restore` makes a private copy of the database dump, the Auth archive and every Storage file the backup's manifest lists (a copy-on-write clone where the file system supports it), checks each one's size and checksum against the manifest, and stops if one is missing or different; running the download script again fetches it. The restore then reads only those checked copies.
+Restoring a backup you downloaded with BackupDrill's download script rather than from a bucket? Point `--from-dir` at the folder the script created; everything else is the same (`--database`, `--target-supabase-url`, `--dry-run`, `--confirm-target`). Before writing anything, `restore` makes a private copy of the database dump, the Auth archive and every Storage file the backup's manifest lists (a copy-on-write clone where the file system supports it), checks each one's size and checksum against the manifest, and stops if one is missing or different; running the download script again fetches it. The restore then reads only those checked copies, kept in your system temp folder (`TMPDIR`) and removed when it finishes; without clone support that folder needs room for the dump and the Storage files.
 
 ```bash
 backupdrill restore --from-dir ./backupdrill-download --database --target-supabase-url https://<ref>.supabase.co --dry-run

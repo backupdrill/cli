@@ -18,6 +18,7 @@ const xmlEscape = (s) =>
  */
 export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) {
   const objects = new Map();
+  const uploads = new Map(); // 进行中的分片上传:uploadId → { key, parts }
   const requests = [];
   let failWith = null;
   const etagOf = (body) => `"${createHash("md5").update(body).digest("hex")}"`;
@@ -123,6 +124,47 @@ export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) 
         return;
       }
 
+      // 分片上传(只够测试用):建、传分片、完成、撤销
+      if (req.method === "POST" && key && url.searchParams.has("uploads")) {
+        const uploadId = `u${uploads.size + 1}`;
+        uploads.set(uploadId, { key, parts: new Map() });
+        res.writeHead(200, { "content-type": "application/xml" });
+        res.end(`<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${xmlEscape(key)}</Key><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`);
+        return;
+      }
+      if (req.method === "PUT" && key && url.searchParams.has("uploadId")) {
+        const up = uploads.get(url.searchParams.get("uploadId"));
+        if (!up) { res.writeHead(404); res.end(); return; }
+        const body = Buffer.concat(chunks);
+        up.parts.set(Number(url.searchParams.get("partNumber")), body);
+        res.writeHead(200, { etag: etagOf(body) });
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && key && url.searchParams.has("uploadId")) {
+        const id = url.searchParams.get("uploadId");
+        const up = uploads.get(id);
+        if (!up) { res.writeHead(404); res.end(); return; }
+        const body = Buffer.concat([...up.parts.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b));
+        objects.set(key, body);
+        uploads.delete(id);
+        res.writeHead(200, { "content-type": "application/xml" });
+        res.end(`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Key>${xmlEscape(key)}</Key><ETag>${etagOf(body)}</ETag></CompleteMultipartUploadResult>`);
+        return;
+      }
+      if (req.method === "DELETE" && key && url.searchParams.has("uploadId")) {
+        uploads.delete(url.searchParams.get("uploadId"));
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (req.method === "HEAD" && !key) {
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+
       if (req.method === "HEAD" && key) {
         const body = objects.get(key);
         if (!body) {
@@ -162,6 +204,7 @@ export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) 
     endpoint,
     bucket,
     objects,
+    uploads,
     requests,
     fail(fn) {
       failWith = fn;

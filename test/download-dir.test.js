@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -104,7 +104,7 @@ test("prepare: a complete download passes; a changed or missing file stops the r
     assert.equal(ok.snapshot, "snap");
     assert.equal(ok.files, 2);
     await ok.cleanup();
-    assert.deepEqual((await readdir(dir)).filter((n) => n.startsWith(".restore-")), [], "cleanup removes the staging folder");
+    assert.deepEqual((await readdir(dir)).filter((n) => n.startsWith(".")), [], "nothing is staged inside the download folder");
 
     const storageFile = entries.find((e) => e.key.startsWith("snap/storage/"));
     await writeFile(join(dir, storageFile.path), "PNH");
@@ -112,7 +112,7 @@ test("prepare: a complete download passes; a changed or missing file stops the r
 
     await rm(join(dir, storageFile.path));
     await assert.rejects(() => prepareDownloadedSnapshot(dir), /missing snap\/storage\/avatars\/x\/y\.png/);
-    assert.deepEqual((await readdir(dir)).filter((n) => n.startsWith(".restore-")), [], "a failed check leaves no staging folder");
+    assert.deepEqual((await readdir(dir)).filter((n) => n.startsWith(".")), [], "a failed check leaves nothing behind in the download folder");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -247,6 +247,28 @@ test("a partial snapshot with no Storage files copied is not reported as a succe
     );
     await prepared.cleanup();
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("prepare works on a read-only download folder, and --finish needs only the manifest and the dump", async () => {
+  const manifest = {
+    ...dbOnly,
+    storage: { fileCount: 1, totalBytes: 3, files: [{ bucket: "avatars", key: "z.png", bytes: 3, sha256: sha(Buffer.from("PNG")) }] },
+  };
+  const { dir, entries } = await makeDownload(manifest, { "snap/storage/avatars/z.png": Buffer.from("PNG") });
+  try {
+    await rm(join(dir, entries.find((e) => e.key.startsWith("snap/storage/")).path));
+    await chmod(join(dir, "files"), 0o555);
+    await chmod(dir, 0o555);
+    // 全量核对缺了 Storage 文件就停;只做收尾时只核对 manifest 和数据库归档
+    await assert.rejects(() => prepareDownloadedSnapshot(dir), /missing snap\/storage/);
+    const forFinish = await prepareDownloadedSnapshot(dir, { scope: "database" });
+    assert.equal(forFinish.files, 1);
+    await forFinish.cleanup();
+  } finally {
+    await chmod(dir, 0o755);
+    await chmod(join(dir, "files"), 0o755);
     await rm(dir, { recursive: true, force: true });
   }
 });

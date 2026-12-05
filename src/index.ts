@@ -375,7 +375,9 @@ program
         });
       }
       // --from-dir:写任何东西之前把下载的文件固定下来、逐个核对(dry-run 也核对:预检要回答"这份下载能不能用")
-      prepared = opts.fromDir ? await prepareDownloadedSnapshot(opts.fromDir) : null;
+      prepared = opts.fromDir
+        ? await prepareDownloadedSnapshot(opts.fromDir, { scope: opts.finish ? "database" : "all" })
+        : null;
       if (prepared) {
         log.ok(`Downloaded snapshot ${prepared.snapshot}: ${prepared.files} file(s) match the backup's checksums`);
       }
@@ -452,7 +454,7 @@ program
       log.error((error as Error).message);
       process.exitCode = 1;
     } finally {
-      // 暂存的硬链接在下载目录里,恢复结束就删
+      // 核对过的暂存副本在系统临时目录里,恢复结束就删
       await prepared?.cleanup();
     }
   });

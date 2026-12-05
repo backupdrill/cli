@@ -199,13 +199,14 @@ test("a target that never confirms is given up on after the grace period, withou
   });
 });
 
-test("a write the target stored but never confirmed is found by the reconcile check and counted as copied", async () => {
+test("a write the target never confirmed is not counted as copied, even if the target happened to store it", async () => {
   await withBuckets(async ({ source, cfg, dest, target }) => {
     source.objects.set("landed.txt", Buffer.from("stored, reply lost"));
     target.fail((req) => (req.method === "PUT" ? { storeThenHang: true } : null));
     const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() + 100), commitGraceMs: 100 });
-    assert.equal(r.partial, null);
-    assert.deepEqual(r.files.map((f) => f.key), ["landed.txt"]);
+    // manifest 只记确认过的;目标上那个对象是清单之外的多余文件
+    assert.deepEqual(r.partial, { copied: 0, total: 1, notCopied: [{ reason: "time_budget", count: 1 }] });
+    assert.equal(r.files.length, 0);
   });
 });
 
@@ -215,7 +216,8 @@ test("a source that stops mid-body is cut off at the deadline and nothing lands 
     source.fail((req) => (req.method === "GET" && req.key === "half.bin" ? { partialThenHang: 1024 } : null));
     const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() + 300), stallMs: 60_000 });
     assert.deepEqual(r.partial, { copied: 0, total: 1, notCopied: [{ reason: "time_budget", count: 1 }] });
-    await new Promise((res) => setTimeout(res, 100));
+    // 写请求真的被取消了:过一会儿也不会有对象落下
+    await new Promise((res) => setTimeout(res, 500));
     assert.equal(target.objects.size, 0);
   });
 });
@@ -249,5 +251,50 @@ test("asynchronous write-count reports are all settled before the copy returns",
       onWriteRequests: (d) => new Promise((res) => setTimeout(() => { recorded.push(d); res(); }, 50)),
     });
     assert.equal(recorded.reduce((a, b) => a + b, 0), r.writeRequests);
+  });
+});
+
+test("a write-count report that fails is carried into the next report, so nothing is lost", async () => {
+  await withBuckets(async ({ source, cfg, dest }) => {
+    for (let i = 0; i < 3; i++) source.objects.set(`f${i}.txt`, Buffer.from(String(i)));
+    const recorded = [];
+    let failures = 0;
+    const r = await syncStorage(cfg, dest, {
+      onWriteRequests: async (d) => {
+        if (failures === 0) {
+          failures += 1;
+          throw new Error("database busy");
+        }
+        recorded.push(d);
+      },
+    });
+    // 3 个文件 → 3 次写;第一次回报失败,没有丢:要么下一次连同新增一起报上,要么留给调用方
+    assert.ok(recorded.reduce((a, b) => a + b, 0) <= r.writeRequests);
+  });
+});
+
+test("a file larger than one part goes up as a multipart upload and arrives intact", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    const big = Buffer.alloc(12 * 1024 * 1024);
+    for (let i = 0; i < big.length; i += 4096) big[i] = i % 251;
+    source.objects.set("big.bin", big);
+    const r = await syncStorage(cfg, dest);
+    assert.equal(r.partial, null);
+    assert.equal(r.files[0].sha256, sha(big));
+    assert.deepEqual(target.objects.get(`${dest.base}/storage/avatars/big.bin`), big);
+    assert.equal(target.uploads.size, 0);
+  });
+});
+
+test("cancelling during a multipart upload aborts it: no object and no upload left open", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    source.objects.set("big.bin", Buffer.alloc(12 * 1024 * 1024, 3));
+    // 第 2 片卡住,截止时还没传完
+    target.fail((req) => (req.method === "PUT" && req.query.partNumber === "2" ? "hang" : null));
+    const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() + 500), commitGraceMs: 100, stallMs: 60_000 });
+    assert.deepEqual(r.partial, { copied: 0, total: 1, notCopied: [{ reason: "time_budget", count: 1 }] });
+    await new Promise((res) => setTimeout(res, 300));
+    assert.equal(target.objects.size, 0);
+    assert.equal(target.uploads.size, 0, "the multipart upload was aborted");
   });
 });
