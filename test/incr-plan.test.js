@@ -34,10 +34,12 @@ function full(i, oid, reason) {
 function makeCatalog(oids) {
   return {
     timezone: "UTC", lcMonetary: "C", datcollate: "C", datctype: "C", serverVersionNum: 170006,
+    sessionSettings: "DateStyle=ISO;IntervalStyle=postgres",
     tables: oids.map((oid) => ({
       oid, schema: "public", name: oid === 10 ? "items" : `items_${oid}`,
       relkind: "r", relpersistence: "p", relfilenode: String(oid), dataBytes: 42,
       pkColumns: ["id"], pkHasGenerated: false, shapeFp: "b".repeat(32),
+      pkName: `items_${oid}_pkey`, columns: ["id"],
       bucketing: { kind: "int_shift20" }, rowCount: "1", checks: [],
     })),
   };

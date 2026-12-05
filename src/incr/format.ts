@@ -41,6 +41,7 @@ export type FullReason = (typeof FULL_REASONS)[number];
 export interface Catalog {
   timezone: string;
   lcMonetary: string;
+  sessionSettings: string;
   datcollate: string;
   datctype: string;
   serverVersionNum: number;
@@ -56,6 +57,8 @@ export interface CatalogTable {
   relfilenode: string;
   dataBytes: number;
   pkColumns: string[] | null;
+  pkName: string | null;
+  columns: string[];
   pkHasGenerated: boolean;
   shapeFp: string;
   bucketing: { kind: "int_shift20" } | { kind: "md5_4096" } | null;
@@ -344,6 +347,7 @@ export function parseCatalog(json: string): Catalog {
 function checkCatalog(c: Record<string, unknown>): Catalog {
   requireName(c.timezone, "timezone");
   requireName(c.lcMonetary, "lcMonetary");
+  requireName(c.sessionSettings, "sessionSettings");
   requireName(c.datcollate, "datcollate");
   requireName(c.datctype, "datctype");
   requireCount(c.serverVersionNum, "serverVersionNum");
@@ -359,6 +363,15 @@ function checkCatalog(c: Record<string, unknown>): Catalog {
     decimal(table.relfilenode, `${path}.relfilenode`);
     requireCount(table.dataBytes, `${path}.dataBytes`);
     if (table.pkColumns !== null) requireNames(table.pkColumns, `${path}.pkColumns`);
+    if (table.pkColumns === null) oneOf(table.pkName, `${path}.pkName`, [null]);
+    else requireIdentifier(table.pkName, `${path}.pkName`);
+    const columns = new Set<string>();
+    requireArray(table.columns, `${path}.columns`).forEach((column, j) => {
+      const columnPath = `${path}.columns[${j}]`;
+      requireIdentifier(column, columnPath);
+      if (columns.has(column)) malformed(columnPath, "a unique column name");
+      columns.add(column);
+    });
     requireBoolean(table.pkHasGenerated, `${path}.pkHasGenerated`);
     requireName(table.shapeFp, `${path}.shapeFp`);
     if (table.bucketing !== null) {
@@ -375,6 +388,11 @@ function checkCatalog(c: Record<string, unknown>): Catalog {
     });
   });
   return c as unknown as Catalog;
+}
+
+function requireIdentifier(value: unknown, path: string): asserts value is string {
+  requireName(value, path);
+  if (value.includes("\0")) malformed(path, "a PostgreSQL identifier without NUL");
 }
 
 function record<T>(

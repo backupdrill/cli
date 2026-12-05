@@ -45,9 +45,11 @@ function manifest() {
 function catalog() {
   return {
     timezone: "UTC", lcMonetary: "C", datcollate: "C", datctype: "C", serverVersionNum: 170006,
+    sessionSettings: "DateStyle=ISO;IntervalStyle=postgres",
     tables: [{
       oid: 10, schema: "public", name: "items", relkind: "r", relpersistence: "p",
       relfilenode: "42", dataBytes: 1, pkColumns: ["id"], pkHasGenerated: false,
+      pkName: "items_pkey", columns: ["id"],
       shapeFp: "b".repeat(32), bucketing: { kind: "int_shift20" }, rowCount: "9007199254740993",
       checks: [{ name: "valid_id", def: "CHECK (id > 0)", validated: true }],
     }],
@@ -202,7 +204,15 @@ test("目录的每个必填字段拒绝缺失和错型,检查枚举和十进制�
   assertMalformed(parseCatalog, fixture, "tables[0].bucketing.kind");
   fixture.tables[0].bucketing = null;
   fixture.tables[0].pkColumns = null;
+  assertMalformed(parseCatalog, fixture, "tables[0].pkName");
+  fixture.tables[0].pkName = null;
+  fixture.tables[0].columns = [];
   assert.deepEqual(parseCatalog(JSON.stringify(fixture)), fixture);
+
+  for (const columns of [["id", "id"], ["id", ""], ["id", "bad\0name"]]) {
+    fixture.tables[0].columns = columns;
+    assertMalformed(parseCatalog, fixture, "tables[0].columns[1]");
+  }
 });
 
 test("摘要的 buckets、delta、truth 全部以 BigInt 往返", () => {

@@ -1,0 +1,545 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { pipeline } from "node:stream/promises";
+import { createGunzip } from "node:zlib";
+import { drainOrExit, firstPsqlError, transactionOutcome, type TargetIdentity } from "../auth-restore.js";
+import { MAX_COPY_HEADER, parseCopyHeader, parseCreateSchemas, parseForeignKeys, unquoteIdent } from "../dump-sql.js";
+import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "../interrupt.js";
+import { isDeferrableForeignKey, notValidStatement, tableKey } from "../orphaned-foreign-keys.js";
+import { credentialSafeDbArgs, firstRestoreError, libpqChildEnv, pgRestoreOutput, quoteIdent, urlSslModeOf, withoutRestrictWrapper } from "../restore-engine.js";
+import { dumpUrlFor, isSupabaseHost } from "../supabase-ca.js";
+import { deleteBucketSql } from "./bucket-sql.js";
+import { parseDecimal } from "./digits.js";
+import type { Catalog, FileRef } from "./format.js";
+import type { PlannedTable, RestorePlan } from "./plan.js";
+
+export interface ReplayInputs {
+  localPath(ref: { key: string; sha256: string | null }): Promise<string>;
+}
+
+interface TocEntry {
+  line: string;
+  id: number;
+  oid: number;
+  type: string;
+  description: string;
+}
+
+/**
+ * pg_restore 17 起在脚本开头写 `SET transaction_timeout = 0;`,PG15/16 不认识这个参数;回放的 psql 遇错即停,
+ * 往旧版本目标回放就会在第一步失败(2026-12-05 PG15 补测发现)。设成 0 就是关闭,等于默认值,去掉不改变任何行为。
+ */
+export function withoutUnknownSettings(sql: string): string {
+  return sql.replace(/^SET transaction_timeout = 0;\n/gm, "");
+}
+
+export function parseTocLine(line: string): TocEntry | null {
+  const match = /^(\d+); \d+ (\d+) (TABLE DATA|FK CONSTRAINT|CHECK CONSTRAINT|MATERIALIZED VIEW DATA|MATERIALIZED VIEW|[A-Z]+) (.+)$/.exec(line);
+  if (!match) return null;
+  // 目录的 schema、对象名和属主之间没有分隔符转义,必须用 OID 或生成的 SQL 核对,不能按空格拆名字。
+  return { line, id: Number(match[1]), oid: Number(match[2]), type: match[3], description: match[4] };
+}
+
+const COPY_END = Buffer.from("\\.\n");
+const EMPTY = Buffer.alloc(0);
+const LF = 10;
+type Write = (chunk: Buffer) => Promise<void>;
+
+async function copyPayload(source: AsyncIterable<Buffer>, write: Write, archive: boolean): Promise<void> {
+  let atLineStart = true;
+  let prefix: Buffer = EMPTY;
+  let ended = false;
+  for await (const chunk of source) {
+    if (ended) continue;
+    const data = prefix.length ? Buffer.concat([prefix, chunk]) : chunk;
+    prefix = EMPTY;
+    const startsLine = (at: number) => at === 0 ? atLineStart : data[at - 1] === LF;
+    let end = data.length;
+    for (let at = data.indexOf(COPY_END); at !== -1; at = data.indexOf(COPY_END, at + COPY_END.length)) {
+      if (!startsLine(at)) continue;
+      if (!archive) throw new Error("unexpected COPY terminator in artifact");
+      ended = true;
+      end = at;
+      break;
+    }
+    // 行可以很大,块尾只有不完整的结束标记需要留下。COPY 数据的换行和转义按字节原样转发。
+    if (!ended) {
+      let tail = 0;
+      if (data[end - 1] === COPY_END[0]) tail = 1;
+      else if (data[end - 2] === COPY_END[0] && data[end - 1] === COPY_END[1]) tail = 2;
+      if (tail && startsLine(end - tail)) {
+        end -= tail;
+        prefix = data.subarray(end);
+      }
+    }
+    if (end) {
+      const rows = data.subarray(0, end);
+      // COPY TO 会转义 CR。保留这个检查也能阻止带 CRLF 的假结束标记被 psql 当成命令边界。
+      if (rows.includes(13)) throw new Error("unexpected carriage return in COPY data");
+      await write(rows);
+      atLineStart = rows[end - 1] === LF;
+    }
+  }
+  if (archive && !ended) throw new Error("missing COPY terminator in pg_restore output");
+  if (!archive && (prefix.length || !atLineStart)) throw new Error("unterminated COPY data row");
+}
+
+export async function extractCopyData(
+  source: AsyncIterable<Buffer>,
+  start: (header: NonNullable<ReturnType<typeof parseCopyHeader>>) => Promise<void>,
+  write: Write,
+): Promise<void> {
+  async function* afterHeader() {
+    let pending: Buffer = EMPTY;
+    let header = "";
+    let inData = false;
+    for await (const chunk of source) {
+      if (inData) {
+        yield chunk;
+        continue;
+      }
+      const data = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      let at = 0;
+      for (let end = data.indexOf(LF); end !== -1; end = data.indexOf(LF, at)) {
+        const line = data.toString("utf8", at, end);
+        at = end + 1;
+        if (!header && !line.startsWith("COPY ")) continue;
+        header += line;
+        if (header.length > MAX_COPY_HEADER) throw new Error("COPY header is too long");
+        if (header.endsWith(" FROM stdin;") && (header.split('"').length - 1) % 2 === 0) {
+          const parsed = parseCopyHeader(header);
+          if (!parsed) throw new Error("invalid COPY header in pg_restore output");
+          await start(parsed);
+          inData = true;
+          if (at < data.length) yield data.subarray(at);
+          break;
+        }
+        header += "\n";
+      }
+      pending = inData ? EMPTY : data.subarray(at);
+      if (pending.length > MAX_COPY_HEADER) throw new Error("COPY header is too long");
+    }
+    if (!inData) throw new Error("missing COPY header in pg_restore output");
+  }
+  await copyPayload(afterHeader(), write, true);
+}
+
+function childResult(child: ChildProcess) {
+  const forget = stopOnInterrupt(child);
+  let stderr = "";
+  let spawnError: string | undefined;
+  child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
+    // 只保留出错附近的信息,长期运行时 NOTICE 不能把内存吃满。
+    stderr = (stderr + chunk).slice(-64 * 1024);
+  });
+  child.on("error", (error: NodeJS.ErrnoException) => { spawnError = error.code ?? "spawn failed"; });
+  return new Promise<{ code: number | null; spawnError?: string; stderr: string }>((resolve) => {
+    child.once("close", (code) => {
+      forget();
+      resolve({ code, spawnError, stderr });
+    });
+  });
+}
+
+async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
+  const { url, env } = credentialSafeDbArgs(dumpUrlFor(databaseUrl));
+  const service = "backupdrill-replay";
+  // libpq 不会解析 PGDATABASE 环境变量里的 URI。用私有 service 文件传递连接参数,密码仍只进环境变量。
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("expected a PostgreSQL connection URL");
+  }
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") throw new Error("expected a PostgreSQL connection URL");
+  const options = new Map([
+    ["host", decodeURIComponent(parsed.hostname.replace(/^\[(.*)\]$/, "$1"))], ["port", parsed.port],
+    ["user", decodeURIComponent(parsed.username)], ["dbname", decodeURIComponent(parsed.pathname.slice(1))],
+  ]);
+  for (const part of parsed.search.slice(1).split("&").filter(Boolean)) {
+    const at = part.indexOf("=");
+    if (at < 1) throw new Error("invalid PostgreSQL connection parameter");
+    const key = decodeURIComponent(part.slice(0, at));
+    const value = decodeURIComponent(part.slice(at + 1));
+    if (!/^[a-z_][a-z0-9_]*$/.test(key) || /^(?:service|password)$/.test(key)) throw new Error("invalid PostgreSQL connection parameter");
+    if (key === "ssl" && value === "true") options.set("sslmode", "require");
+    else options.set(key, value);
+  }
+  const lines = [`[${service}]`];
+  for (const [key, value] of options) {
+    if (/[\r\n\0]/.test(value)) throw new Error(`invalid PostgreSQL connection option ${key}`);
+    if (value !== "") lines.push(`${key}=${value}`);
+  }
+  await writeFile(serviceFile, lines.join("\n") + "\n", { mode: 0o600 });
+  throwIfInterrupted();
+  const child = spawn(bin, ["-v", "ON_ERROR_STOP=1", "-X", "-q", "-A", "-t", "-w"], {
+    env: libpqChildEnv({ ...env, PGSERVICE: service, PGSERVICEFILE: serviceFile, PGCLIENTENCODING: "UTF8" }, process.env, {
+      supabaseHost: isSupabaseHost(databaseUrl), urlSslMode: urlSslModeOf(url),
+    }),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const controller = new AbortController();
+  const marker = `backupdrill-${randomUUID()}:`;
+  let reply: ((value: string | undefined) => void) | undefined;
+  let inputFailed = false;
+  const closed = childResult(child).then((result) => {
+    controller.abort();
+    reply?.(undefined);
+    return result;
+  });
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    if (line.startsWith(marker)) reply?.(line.slice(marker.length));
+  });
+  child.stdin.on("error", () => { inputFailed = true; });
+  const psqlError = async () => {
+    const { code, spawnError, stderr } = await closed;
+    return new Error(`psql ${spawnError ? `failed to start (${spawnError})` : `exited (${code ?? "signal"}): ${firstPsqlError(stderr)}`}`);
+  };
+  async function send(sql: string | Buffer): Promise<void> {
+    if (child.stdin.destroyed || inputFailed) throw await psqlError();
+    if (!child.stdin.write(sql)) await drainOrExit(child.stdin, child);
+    if (child.stdin.destroyed || inputFailed || controller.signal.aborted) throw await psqlError();
+  }
+  async function exchange(sql: string): Promise<string> {
+    const received = new Promise<string | undefined>((resolve) => { reply = resolve; });
+    try {
+      await send(sql);
+      const value = await received;
+      if (value === undefined) throw await psqlError();
+      return value;
+    } finally {
+      reply = undefined;
+    }
+  }
+  return {
+    child, closed, send, psqlError, signal: controller.signal,
+    // 每步等 psql 执行到标记再前进,管道里尚未执行完的 SQL 不能被误认为成功。
+    barrier: () => exchange(`\n\\echo ${marker}\n`),
+    query: (sql: string) => exchange(`\nselect '${marker}' || (${sql})::text;\n`),
+  };
+}
+
+const qualified = (schema: string, name: string) => `${quoteIdent(schema)}.${quoteIdent(name)}`;
+const columnList = (columns: string[]) => columns.map(quoteIdent).join(", ");
+const literal = (text: string) => `E'${text.replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
+const copyFrom = (table: string, columns: string[]) =>
+  `COPY ${table}${columns.length ? ` (${columnList(columns)})` : ""} FROM stdin;\n`;
+
+const IDENT = String.raw`(?:"(?:[^"]|"")+"|[a-z_][a-z0-9_]*)`;
+const ADD_CONSTRAINT = new RegExp(
+  String.raw`^ALTER (?:TABLE (?:ONLY )?|DOMAIN )(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) (PRIMARY KEY|CHECK|UNIQUE|EXCLUDE)\b`, "gm",
+);
+
+// 经过普通视图的引用也可能通向另一张物化视图。按传递依赖数从少到多刷新,先有被引用的数据。
+function materializedViewsSql(existing: number[]): string {
+  return `with recursive views as (
+    select c.oid, n.nspname as schema, c.relname as name
+      from pg_class c join pg_namespace n on n.oid = c.relnamespace
+      where c.relkind = 'm' and not (c.oid = any (${literal(`{${existing.join(",")}}`)}::oid[]))
+  ), dependencies(root, ref) as (
+    select oid, oid from views
+    union
+    select d.root, p.refobjid from dependencies d
+      join pg_rewrite r on r.ev_class = d.ref and r.rulename = '_RETURN'
+      join pg_depend p on p.classid = 'pg_rewrite'::regclass and p.objid = r.oid and p.refclassid = 'pg_class'::regclass
+      join pg_class c on c.oid = p.refobjid and c.relkind in ('v', 'm')
+  ), ordered as (
+    select v.*, (select count(*) from dependencies d join views other on other.oid = d.ref where d.root = v.oid) as n
+      from views v
+  ) select coalesce(json_agg(json_build_object('schema', schema, 'name', name) order by n, oid), '[]') from ordered`;
+}
+
+export async function replayChain(opts: {
+  plan: RestorePlan;
+  targetCatalog: Catalog;
+  inputs: ReplayInputs;
+  schemaRef: FileRef;
+  sequencesRef: FileRef;
+  baseDumpRef: FileRef;
+  databaseUrl: string;
+  pgRestoreBin: string;
+  psqlBin: string;
+  commit: boolean;
+}): Promise<{ tablesLoaded: number; rowsReplayed: number }> {
+  const dir = await mkdtemp(join(tmpdir(), "backupdrill-replay-"));
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  const forget = onInterrupt(cleanup);
+  try {
+    const psql = await openPsql(opts.psqlBin, opts.databaseUrl, join(dir, "pg_service.conf"));
+    const { send, query, barrier, signal } = psql;
+    const listPath = join(dir, "restore.list");
+    const listFile = (entries: TocEntry[]) => writeFile(listPath, entries.map((entry) => entry.line).join("\n") + "\n");
+    const offline = async (args: string[]) => {
+      const result = await pgRestoreOutput(opts.pgRestoreBin, args, { signal });
+      if (result.code !== 0) throw new Error(`pg_restore exited (${result.code ?? "signal"}): ${firstRestoreError(result.stderr)}`);
+      return result.stdout;
+    };
+    const list = async (path: string, args: string[] = []) => (await offline(["-l", ...args, "--", path]))
+      .split("\n").map(parseTocLine).filter((entry) => entry !== null);
+    const ddl = async (path: string, entries: TocEntry[], args: string[] = []) => {
+      if (!entries.length) return "";
+      await listFile(entries);
+      return withoutUnknownSettings(withoutRestrictWrapper(await offline(["--no-owner", "--no-privileges", ...args, "-L", listPath, "-f", "-", "--", path])));
+    };
+    async function step<T>(name: string, run: () => Promise<T>): Promise<T> {
+      try {
+        throwIfInterrupted();
+        const result = await run();
+        await barrier();
+        return result;
+      } catch (error) {
+        const why = signal.aborted ? await psql.psqlError() : error;
+        throw new Error(`${name}: ${(why as Error).message}`);
+      }
+    }
+    async function gzipCopy(ref: FileRef, table: string, columns: string[]): Promise<void> {
+      const path = await opts.inputs.localPath(ref);
+      await send(copyFrom(table, columns));
+      await pipeline(createReadStream(path), createGunzip(), (data) => copyPayload(data, send, false), { signal });
+      await send(COPY_END);
+    }
+
+    async function baselineCopy(path: string, entry: TocEntry, start: Extract<PlannedTable["start"], { kind: "base" }>, target: string): Promise<void> {
+      await listFile([entry]);
+      throwIfInterrupted();
+      const gen = spawn(opts.pgRestoreBin, ["-a", "-L", listPath, "-f", "-", "--", path], {
+        stdio: ["ignore", "pipe", "pipe"], env: libpqChildEnv(),
+      });
+      const result = childResult(gen);
+      const stop = () => { gen.kill("SIGTERM"); };
+      if (signal.aborted) stop();
+      signal.addEventListener("abort", stop, { once: true });
+      let aborted = false;
+      try {
+        await extractCopyData(gen.stdout, async ({ table, columns }) => {
+          if (table.schema !== start.baseSchema || table.name !== start.baseName) {
+            throw new Error(`unexpected baseline COPY table ${qualified(table.schema, table.name)}`);
+          }
+          await send(copyFrom(target, columns));
+        }, send);
+      } catch (error) {
+        aborted = !gen.stdout.readableEnded;
+        if (aborted) stop();
+        throw error;
+      } finally {
+        signal.removeEventListener("abort", stop);
+        const { code, stderr, spawnError } = await result;
+        if (spawnError) throw new Error(`pg_restore failed to start (${spawnError})`);
+        if (code !== 0 && !aborted) throw new Error(`pg_restore exited (${code ?? "signal"}): ${firstRestoreError(stderr)}`);
+      }
+      await send(COPY_END);
+    }
+
+    const catalog = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
+    let tablesLoaded = 0;
+    let rowsReplayed = 0;
+    let xid: string | undefined;
+    let identity: TargetIdentity | undefined;
+    let commitSent = false;
+    try {
+      const target = await step("opening the replay transaction", async () => {
+        await send("BEGIN;\nSET LOCAL search_path = pg_catalog;\nSET client_encoding = 'UTF8';\n");
+        const info = JSON.parse(await query(`select json_build_object(
+          'databaseOid', (select oid::text from pg_database where datname = current_database()),
+          'systemIdentifier', case when has_function_privilege('pg_control_system()', 'EXECUTE')
+            then (select system_identifier::text from pg_control_system()) end,
+          'version', current_setting('server_version_num')::int, 'encoding', current_setting('server_encoding'),
+          'schemas', array(select nspname from pg_namespace),
+          'views', array(select oid::int8 from pg_class where relkind = 'm'))`)) as TargetIdentity & {
+          version: number; encoding: string; schemas: string[]; views: number[];
+        };
+        identity = { databaseOid: info.databaseOid, systemIdentifier: info.systemIdentifier };
+        if (Math.floor(info.version / 10000) !== Math.floor(opts.targetCatalog.serverVersionNum / 10000)) {
+          throw new Error("the target PostgreSQL major version differs from the source; restore the baseline instead");
+        }
+        if (info.encoding !== "UTF8") throw new Error("the target PostgreSQL database must use UTF8");
+        return info;
+      });
+      const schema = await step("reading the target schema archive", async () => {
+        const path = await opts.inputs.localPath(opts.schemaRef);
+        return { path, entries: await list(path), post: await list(path, ["--section=post-data"]) };
+      });
+
+      const checks = opts.targetCatalog.tables.flatMap((table) => table.checks.map((check) => ({ table, check })));
+      // 内联 CHECK 被重新建立,外键也可能延后。等约束全部就位再还原注释,不用拆 TOC 里的名字。
+      const constraintComments = schema.entries.filter(({ type, description }) => type === "COMMENT" && description.includes(" CONSTRAINT "));
+      const removed = new Set(constraintComments.map(({ id }) => id));
+      await step("restoring pre-data", async () => {
+        const entries = schema.entries.filter((entry) => entry.type === "SCHEMA");
+        const names = parseCreateSchemas(await ddl(schema.path, entries));
+        if (names.length !== entries.length) throw new Error("schema definitions did not match the archive listing");
+        const present = new Set(target.schemas);
+        // 空库里通常也有 public,跳过已存在的 schema DDL 才能保留目标默认所有权。
+        const existing = new Set(entries.filter((_, i) => present.has(names[i])).map(({ id }) => id));
+        const pre = schema.entries.filter(({ id }) => !removed.has(id) && !existing.has(id));
+        await send(await ddl(schema.path, pre, ["--section=pre-data"]));
+        await send(`\nSET DateStyle = 'ISO';\nSET IntervalStyle = 'postgres';\nSET extra_float_digits = 3;\n` +
+          `SET TIME ZONE ${literal(opts.targetCatalog.timezone)};\nSET lc_monetary = ${literal(opts.targetCatalog.lcMonetary)};\n`);
+      });
+      for (const { table, check } of checks) {
+        const relation = qualified(table.schema, table.name);
+        await step(`dropping CHECK ${quoteIdent(check.name)} on ${relation}`, () =>
+          send(`ALTER TABLE ONLY ${relation} DROP CONSTRAINT IF EXISTS ${quoteIdent(check.name)};\n`));
+      }
+
+      await step("restoring primary keys", async () => {
+        const entries = schema.post.filter((entry) => entry.type === "CONSTRAINT" || entry.type === "CHECK CONSTRAINT");
+        const definitions = [...(await ddl(schema.path, entries)).matchAll(ADD_CONSTRAINT)];
+        if (definitions.length !== entries.length) throw new Error("table constraint definitions did not match the archive listing");
+        const pks = new Map(opts.targetCatalog.tables.filter((table) => table.pkName !== null).map((table) => [tableKey(table), table.pkName]));
+        const selected: TocEntry[] = [];
+        for (const [i, [, s, n, c, kind]] of definitions.entries()) {
+          const entry = entries[i];
+          const table = { schema: unquoteIdent(s), name: unquoteIdent(n) };
+          const key = tableKey(table);
+          const constraint = unquoteIdent(c);
+          if (entry.type === "CONSTRAINT" && kind === "PRIMARY KEY" && pks.get(key) === constraint) {
+            selected.push(entry);
+            pks.delete(key);
+            removed.add(entry.id);
+          }
+          if (kind === "CHECK" && checks.some(({ table: t, check }) => tableKey(t) === key && check.name === constraint)) removed.add(entry.id);
+        }
+        for (const [key, pk] of pks) {
+          const [s, n] = key.split("\0");
+          throw new Error(`missing PRIMARY KEY ${quoteIdent(pk!)} on ${qualified(s, n)}`);
+        }
+        await send(await ddl(schema.path, selected));
+      });
+
+      let base: { path: string; byOid: Map<number, TocEntry[]> } | undefined;
+      for (const { oid, start } of opts.plan.tables) {
+        const table = catalog.get(oid);
+        if (!table) throw new Error(`loading starting image: OID ${oid} is missing from the target catalog`);
+        const relation = qualified(table.schema, table.name);
+        await step(`loading ${start.kind} image at ${start.point} for ${relation}`, async () => {
+          if (start.kind === "full") {
+            await gzipCopy(start.file, relation, start.file.columns);
+            return;
+          }
+          if (!base) {
+            const path = await opts.inputs.localPath(opts.baseDumpRef);
+            const byOid = new Map<number, TocEntry[]>();
+            for (const entry of await list(path)) {
+              if (entry.type !== "TABLE DATA") continue;
+              const candidates = byOid.get(entry.oid) ?? [];
+              candidates.push(entry);
+              byOid.set(entry.oid, candidates);
+            }
+            base = { path, byOid };
+          }
+          // TABLE DATA 带表 OID,COPY 头再核对基线的旧表名,目标用当前名字,因此改名也能回放。
+          const entries = base.byOid.get(oid);
+          if (entries?.length !== 1) throw new Error(`expected one TABLE DATA entry for ${qualified(start.baseSchema, start.baseName)} (OID ${oid})`);
+          await baselineCopy(base.path, entries[0], start, relation);
+        });
+        tablesLoaded++;
+      }
+
+      for (const planned of opts.plan.tables) {
+        const table = catalog.get(planned.oid)!;
+        const relation = qualified(table.schema, table.name);
+        for (const { point, rows, pk, big } of planned.replay) {
+          await step(`replaying rows at ${point} for ${relation}`, async () => {
+            const { pkColumns, bucketing } = table;
+            if (!pkColumns?.length || !bucketing || table.pkHasGenerated) throw new Error("rows replay requires a non-generated primary key and bucketing");
+            if (big) await opts.inputs.localPath(big);
+            const keys = columnList(pkColumns);
+            const cols = columnList(rows.columns);
+            const key = (alias: string) => `(${pkColumns.map((column) => `${alias}.${quoteIdent(column)}`).join(", ")})`;
+            const bucket = deleteBucketSql(pkColumns.map((column) => `t.${quoteIdent(column)}`), bucketing);
+            const buckets = pk.buckets.map((value) => parseDecimal(value, "deletion bucket").toString()).join(",");
+            let bucketColumn = "_bd_bucket";
+            while (pkColumns.includes(bucketColumn)) bucketColumn += "_";
+            // 按目标列的类型建临时表,但不带 identity、生成列、约束或默认值。
+            await send(`CREATE TEMP TABLE pg_temp._bd_rows AS SELECT ${cols} FROM ONLY ${relation} WITH NO DATA;\n`);
+            await gzipCopy(rows, "pg_temp._bd_rows", rows.columns);
+            await send(`DELETE FROM ONLY ${relation} t USING pg_temp._bd_rows d WHERE ${key("t")} = ${key("d")};\n` +
+              `CREATE TEMP TABLE pg_temp._bd_keep AS SELECT 0::bigint AS ${quoteIdent(bucketColumn)}, ${keys} FROM ONLY ${relation} WITH NO DATA;\n`);
+            await gzipCopy(pk, "pg_temp._bd_keep", [bucketColumn, ...pkColumns]);
+            // 不等桶来自 manifest,因为整桶删空时 pk 文件里没有一行能提供这个桶号。
+            await send(`DELETE FROM ONLY ${relation} t WHERE ${bucket} = ANY ('{${buckets}}'::bigint[])\n` +
+              `  AND NOT EXISTS (SELECT 1 FROM pg_temp._bd_keep k WHERE ${key("k")} = ${key("t")});\n` +
+              `INSERT INTO ${relation} (${cols}) OVERRIDING SYSTEM VALUE SELECT ${cols} FROM pg_temp._bd_rows;\n` +
+              "DROP TABLE pg_temp._bd_rows, pg_temp._bd_keep;\n");
+          });
+          rowsReplayed += rows.count;
+        }
+      }
+
+      const foreignKeys = await step("restoring remaining post-data", async () => {
+        const entries = schema.post.filter((entry) => entry.type === "FK CONSTRAINT");
+        const defs = parseForeignKeys(await ddl(schema.path, entries));
+        const restored = new Set(opts.targetCatalog.tables.map(tableKey));
+        // 只有两端的数据都在链里,23503 才说明源库原有孤儿行。外部引用依旧按归档严格恢复。
+        const deferred = defs.length === entries.length ? defs.filter((fk, i) => {
+          if (!isDeferrableForeignKey(fk, restored)) return false;
+          removed.add(entries[i].id);
+          return true;
+        }) : [];
+        await send(await ddl(schema.path, schema.post.filter(({ id }) => !removed.has(id)), ["--section=post-data"]));
+        return deferred;
+      });
+      for (const fk of foreignKeys) {
+        await step(`restoring foreign key ${quoteIdent(fk.constraint)} on ${qualified(fk.table.schema, fk.table.name)}`, () =>
+          // 异常块是子事务,加外键失败后仍能在同一个回放事务里降为 NOT VALID。
+          send(`DO ${literal(`BEGIN EXECUTE ${literal(fk.statement)}; EXCEPTION WHEN foreign_key_violation THEN EXECUTE ${literal(notValidStatement(fk.statement))}; END;`)};\n`));
+      }
+      for (const { table, check } of checks) {
+        const relation = qualified(table.schema, table.name);
+        await step(`restoring CHECK ${quoteIdent(check.name)} on ${relation}`, async () => {
+          const def = /^CHECK\s*\(([\s\S]*)\)(\s+NO INHERIT)?(?:\s+NOT VALID)?$/i.exec(check.def);
+          if (!def) throw new Error("invalid CHECK definition in the target catalog");
+          const [, expression, noInherit = ""] = def;
+          const violates = await query(`select exists (select 1 from only ${relation} where not (${expression}))`);
+          if (violates === "true" && check.validated) throw new Error("restored data violates a validated CHECK constraint");
+          await send(`ALTER TABLE ONLY ${relation} ADD CONSTRAINT ${quoteIdent(check.name)} CHECK (${expression})${noInherit}${check.validated ? "" : " NOT VALID"};\n`);
+        });
+      }
+      await step("restoring constraint comments", async () => {
+        await send(await ddl(schema.path, constraintComments));
+      });
+      await step("restoring sequences", async () => {
+        const path = await opts.inputs.localPath(opts.sequencesRef);
+        for await (const chunk of createReadStream(path, { signal })) await send(chunk);
+      });
+      const views = await step("finding materialized views", async () =>
+        JSON.parse(await query(materializedViewsSql(target.views))) as Array<{ schema: string; name: string }>);
+      for (const view of views) {
+        const relation = qualified(view.schema, view.name);
+        await step(`refreshing materialized view ${relation}`, () => send(`REFRESH MATERIALIZED VIEW ${relation};\n`));
+      }
+      await step("checking deferred constraints", () => send("SET CONSTRAINTS ALL IMMEDIATE;\n"));
+
+      if (opts.commit) {
+        xid = await step("reading the replay transaction ID", () => query("select pg_current_xact_id()"));
+        commitSent = true;
+        await step("committing the replay transaction", () => send("COMMIT;\n"));
+      } else {
+        await step("rolling back the replay transaction", () => send("ROLLBACK;\n"));
+      }
+      psql.child.stdin.end();
+      if ((await psql.closed).code !== 0) throw await psql.psqlError();
+      return { tablesLoaded, rowsReplayed };
+    } catch (error) {
+      // COPY 或 SQL 可能写到一半,此时关闭会话才能确保服务器回滚整笔事务。
+      psql.child.kill("SIGTERM");
+      psql.child.stdin.end();
+      await psql.closed;
+      if (commitSent && xid) {
+        const outcome = await transactionOutcome(opts.databaseUrl, xid, { identity });
+        if (outcome === "committed") return { tablesLoaded, rowsReplayed };
+        if (outcome === "unknown") throw new Error(`commit outcome is unknown for replay transaction ${xid}: ${(error as Error).message}`);
+      }
+      throw error;
+    }
+  } finally {
+    forget();
+    await cleanup();
+  }
+}
