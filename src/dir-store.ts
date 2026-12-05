@@ -157,7 +157,7 @@ export async function prepareDownloadedSnapshot(
       `restore stopped while checking the downloaded backup; nothing was written to the target:\n  ` +
         problems.slice(0, 5).join("\n  ") +
         (problems.length > 5 ? `\n  …and more` : "") +
-        `\nRerun the download script to replace missing or mismatched files, then retry.`
+        `\nRerun the download script if files are missing or don't match. Fix any disk or permission errors shown above before retrying.`
     );
   try {
     await chmod(staging, 0o700);

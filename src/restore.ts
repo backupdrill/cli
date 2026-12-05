@@ -226,8 +226,8 @@ export function assertRequestApplies(
   }
   if (!wantsDatabase && wantsStorageUpload && nothingCopied && !manifest.storage!.buckets?.length) {
     throw new Error(
-      "nothing to do: no database restore was requested (--database), none of this snapshot's Storage " +
-        "files were copied when it was taken, and its bucket settings were not recorded."
+      "nothing to do: this snapshot has no Storage files or bucket settings to restore. " +
+        "To restore its database, add --database."
     );
   }
 }

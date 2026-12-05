@@ -1322,18 +1322,18 @@ export async function runDrill(
 
     // 这份快照里 Storage 没备上(整体失败),或一个文件也没复制进来:报告里写明,不影响演练结论
     // (演练验的是快照里有的东西能不能恢复)
-    // (名字不叫 "storage files":打勾的是"演练照常",不是"文件验过了",说明里第一句就是没验)
+    // (打勾的是"不影响演练结论",名字本身就说没验,扫一眼不会读成"Storage 验过了")
     if (manifest.storageFailure) {
       preChecks.push({
-        name: "storage backup status",
+        name: "storage verification skipped",
         pass: true,
-        detail: `verification skipped; Storage backup failed (${manifest.storageFailure.reason})`,
+        detail: `Storage backup failed (${manifest.storageFailure.reason})`,
       });
     } else if (manifest.storage?.partial && manifest.storage.files.length === 0) {
       preChecks.push({
-        name: "storage backup status",
+        name: "storage verification skipped",
         pass: true,
-        detail: `verification skipped; the backup copied 0 of ${manifest.storage.partial.total} Storage files`,
+        detail: `the backup copied 0 of ${manifest.storage.partial.total} Storage files`,
       });
     }
     // Storage 文件完整性(备份含 Storage 时才校验)

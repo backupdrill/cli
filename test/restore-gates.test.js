@@ -287,7 +287,7 @@ test("no-op 恢复拒绝:请求与快照内容必须相交", async () => {
     storage: { fileCount: 0, totalBytes: 0, files: [], partial, buckets: [{ id: "avatars", public: false }] },
   };
   assert.throws(() => assertRequestApplies(emptyPartial, false, false), /nothing to do/);
-  assert.throws(() => assertRequestApplies(emptyPartial, false, true), /bucket settings were not recorded/);
+  assert.throws(() => assertRequestApplies(emptyPartial, false, true), /no Storage files or bucket settings to restore/);
   assert.doesNotThrow(() => assertRequestApplies(emptyPartialWithBuckets, false, true));
   assert.doesNotThrow(() => assertRequestApplies(emptyPartial, true, true));
 });

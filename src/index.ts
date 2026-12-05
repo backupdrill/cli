@@ -107,17 +107,16 @@ program
         },
       });
       const manifest = await runBackup(config);
-      const storageNote = manifest.storageFailure
-        ? " (Storage files not copied)"
-        : manifest.storage?.partial
-          ? ` + ${manifest.storage.partial.copied} of ${manifest.storage.partial.total} Storage files`
-          : manifest.storage
-            ? ` + ${manifest.storage.fileCount} Storage files`
-            : " (database only)";
-      log.ok(
-        `Backup complete — ${manifest.database.tableCount} tables` +
-          `${storageNote}.`
-      );
+      const tables = `${manifest.database.tableCount} tables`;
+      const partial = manifest.storage?.partial;
+      // Storage 没备全时不说 "Backup complete":先说 Storage 的问题,再说数据库存好了
+      if (manifest.storageFailure) {
+        log.warn(`Storage backup failed. Database saved (${tables}).`);
+      } else if (partial) {
+        log.warn(`Storage backup incomplete. Copied ${partial.copied} of ${partial.total} Storage files. Database saved (${tables}).`);
+      } else {
+        log.ok(`Backup complete — ${tables}${manifest.storage ? ` + ${manifest.storage.fileCount} Storage files` : " (database only)"}.`);
+      }
       // 只有显式要求 Auth(--auth / BACKUPDRILL_AUTH=on)而它没备上,才让这次运行报失败:
       // 数据库备份照样完成;退出码 3 与"整个备份失败"的 1 区分开。默认情况下做不了只打警告,
       // 升级到这个版本的定时任务不会因此变红
@@ -303,8 +302,8 @@ program
   .option("--storage-dir <path>", "local directory to write Storage files to (when not uploading)")
   .option(
     "--from-dir <path>",
-    "restore from the folder the BackupDrill download script created, instead of from a bucket. Files are checked " +
-      "against the manifest before anything is written; with --finish, only the database dump is checked"
+    "restore from a BackupDrill download folder instead of from a bucket. Files are checked against the manifest " +
+      "before anything is written to the target; with --finish, only the manifest and the database dump"
   )
   .option("--snapshot <timestamp>", "which snapshot to restore (default: latest)")
   .option("--bucket <name>", "bucket the backups live in")
