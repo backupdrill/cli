@@ -16,6 +16,7 @@ const chainId = "00000000-0000-4000-8000-000000000001";
 const source = { projectRef: "abcdefghijklmnopqrst", databaseOid: 1, generation: "example-generation" };
 const namespace = { endpoint: "", bucket: "backups", prefix: "", project: "demo" };
 const base = { name: "point-0", manifestKey: "demo/point-0/manifest.json", manifestSha256: sha256 };
+const baseCatalogRef = { key: "demo/.incr/meta/point-0/catalog.json.gz", sha256 };
 const file = (name) => ({ key: `demo/point-1/${name}`, sha256 });
 
 function manifest() {
@@ -24,7 +25,7 @@ function manifest() {
     chain: {
       chainId, depth: 1, cursor: "9007199254740993", snapshotXmax: "9007199254740999",
       source, namespace, hashVersion: 1, formats: { digests: "decimal-string-v1", colhash: 1 },
-      parent: { ...base, cursor: "9007199254740992" }, base,
+      parent: { ...base, cursor: "9007199254740992" }, base: { ...base, catalog: baseCatalogRef },
       meta: { schema: file("schema"), catalog: file("catalog"), digests: file("digests") },
     },
     database: { schemas: ["public"], tableCount: 2, grants: [], extensions: [] },
@@ -39,6 +40,8 @@ function manifest() {
     auth: {
       status: "included", dump: { ...file("auth.dump"), bytes: 9, format: "custom" },
       rows: { users: 1, identities: 1 }, passwordHashes: { none: 0, portable: 1, encrypted: 0, unrecognized: 0 },
+      triggers: [{ table: "users", name: "on_auth_user_created", functionSchema: "public", functionName: "handle_new_user", enabled: "O" }],
+      policies: [{ table: "users", name: "self", functionSchemas: ["auth"] }],
     },
     dump: null,
     storage: { location: { base: "demo/point-1" }, fileCount: 1, totalBytes: 7, files: [{ ...file("storage/example"), bucket: "avatars", bytes: 7 }] },
@@ -61,10 +64,7 @@ const pointStatus = {
   point: "point-1", state: "unavailable", reason: "missing_object",
   failedObjects: ["demo/point-1/example"], updatedAt: "2026-01-01T00:00:00.000Z",
 };
-const chainBase = {
-  chainId, base, cursor: "9007199254740992", source, namespace,
-  meta: { schema: { key: "demo/.incr/meta/point-0/schema.pgcustom", sha256 }, catalog: { key: "demo/.incr/meta/point-0/catalog.json.gz", sha256 }, digests: { key: "demo/.incr/meta/point-0/digests.json.gz", sha256 } },
-};
+const chainBase = { chainId, base, cursor: "9007199254740992", source, namespace };
 const bucketSum = { n: "0", pk1: "-9007199254740993", pk2: "9007199254740993" };
 const digests = {
   encoding: "decimal-string-v1",
@@ -187,7 +187,7 @@ test("manifest 拒绝十进制字段中的 JSON number 和大小写、长度不�
     const badRef = manifest();
     badRef.chain.base = { ...badRef.chain.base, manifestSha256: invalid };
     assertMalformed(parseIncrementalManifest, badRef, "chain.base.manifestSha256");
-    badRef.chain.base = base;
+    badRef.chain.base = { ...base, catalog: baseCatalogRef };
     badRef.sequences.sha256 = invalid;
     assertMalformed(parseIncrementalManifest, badRef, "sequences.sha256");
   }
@@ -333,7 +333,7 @@ test("a big-column file only appears in points that declare the column-hash form
 });
 
 test("an included Auth section is checked as strictly as in v2", () => {
-  for (const drop of ["rows", "passwordHashes"]) {
+  for (const drop of ["rows", "passwordHashes", "triggers", "policies"]) {
     const m = manifest();
     delete m.auth[drop];
     assertMalformed(parseIncrementalManifest, m, `auth.${drop}`);
@@ -341,12 +341,21 @@ test("an included Auth section is checked as strictly as in v2", () => {
   const m = manifest();
   m.auth.dump.format = "plain";
   assertMalformed(parseIncrementalManifest, m, "auth.dump.format");
+  const badTrigger = manifest();
+  badTrigger.auth.triggers[0].enabled = "X";
+  assertMalformed(parseIncrementalManifest, badTrigger, "auth.triggers[0].enabled");
+  const badPolicy = manifest();
+  badPolicy.auth.policies[0].functionSchemas = [""];
+  assertMalformed(parseIncrementalManifest, badPolicy, "auth.policies[0].functionSchemas[0]");
   // 其他状态照旧宽松:读端当作没有 Auth
   assert.equal(parseIncrementalManifest(JSON.stringify({ ...manifest(), auth: { status: "skipped", reason: "future-reason" } })).auth.status, "skipped");
 });
 
-test("base.json pins the base's metadata references", () => {
-  assertMalformed(parseChainBase, { ...chainBase, meta: undefined }, "meta");
-  assertMalformed(parseChainBase, { ...chainBase, meta: { ...chainBase.meta, catalog: { key: "x" } } }, "meta.catalog");
-  assert.equal(parseChainBase(JSON.stringify(chainBase)).meta.catalog.sha256, "a".repeat(64));
+test("every point pins the base catalog in chain.base", () => {
+  const m = manifest();
+  delete m.chain.base.catalog;
+  assertMalformed(parseIncrementalManifest, m, "chain.base.catalog");
+  const n = manifest();
+  n.chain.base.catalog = { key: "x" };
+  assertMalformed(parseIncrementalManifest, n, "chain.base.catalog");
 });

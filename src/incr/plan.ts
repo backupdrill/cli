@@ -111,6 +111,10 @@ function checkBinding(actual: ChainRef | ChainBase, expected: ChainRef, key: str
     throw new ChainRefusal("parent_mismatch", key);
   }
   checkSha(actual.base.manifestSha256, expected.base.manifestSha256, key);
+  // base.json 只记基线身份和游标;链上的点还要记同一份基线目录
+  if ("catalog" in actual.base && (actual.base.catalog.key !== expected.base.catalog.key || actual.base.catalog.sha256 !== expected.base.catalog.sha256)) {
+    throw new ChainRefusal("parent_mismatch", key);
+  }
 }
 
 function checkCursor(actual: string, expected: string, key: string): void {
@@ -123,14 +127,14 @@ function checkDepth(actual: number, expected: number, key: string): void {
 
 /** newest:这个位置的工件这个 CLI 认识的最高版本(基线 2、增量 3) */
 function parseAncestor<T>(parse: (text: string) => T, text: string, key: string, newest: number): T {
-  // 先只读版本号:版本比这个 CLI 新就提示升级,不说成链被篡改(不依赖报错文本)
-  const version = manifestVersionOf(text);
-  if (version !== null && version > newest) {
-    throw new ChainRefusal("unsupported_version", `${key}: ${new UnsupportedManifestVersion(version, newest).message}`);
-  }
   try {
     return parse(text);
   } catch (error) {
+    // 解析失败时才看版本号:版本比这个 CLI 新就提示升级,不说成链被篡改(不依赖报错文本)
+    const version = error instanceof UnsupportedManifestVersion ? error.version : manifestVersionOf(text);
+    if (version !== null && version > newest) {
+      throw new ChainRefusal("unsupported_version", `${key}: ${new UnsupportedManifestVersion(version, newest).message}`);
+    }
     // 哈希匹配也不代表对象就是这个位置要求的格式,保留解析器给的字段路径。
     throw new ChainRefusal("parent_mismatch", `${key}: ${(error as Error).message}`);
   }
@@ -138,7 +142,7 @@ function parseAncestor<T>(parse: (text: string) => T, text: string, key: string,
 
 async function readChain(
   src: ChainSource, target: Point, targetKey: string, metaRoot: string, inside: (key: string) => boolean,
-): Promise<{ points: Point[]; base: Manifest; readKeys: string[]; descriptor: ChainBase }> {
+): Promise<{ points: Point[]; base: Manifest; readKeys: string[] }> {
   const binding = target.manifest.chain;
   const points = [target];
   const keys = new Set([targetKey]);
@@ -176,7 +180,7 @@ async function readChain(
       const descriptor = parseAncestor(parseChainBase, baseText, baseKey, Number.MAX_SAFE_INTEGER);
       checkBinding(descriptor, binding, baseKey);
       checkCursor(descriptor.cursor, parent.cursor, baseKey);
-      return { points, base, readKeys: [...keys, key, baseKey], descriptor };
+      return { points, base, readKeys: [...keys, key, baseKey] };
     }
 
     const manifest = parseAncestor(parseIncrementalManifest, text, key, 3);
@@ -214,7 +218,7 @@ export async function planRestore(
   const targetName = pointNameOf(targetManifestKey);
   if (!targetName) throw new ChainRefusal("parent_mismatch", targetManifestKey);
   // 提交了还没发布的点在 staging 里,谁都能往那儿写:必须带提交时记下的 sha256 才能拿它当目标
-  const staged = targetManifestKey.split("/").includes("staging") && targetManifestKey.includes("/.incr/staging/");
+  const staged = targetManifestKey.slice(projectRoot.length + 1).startsWith(".incr/staging/");
   if (staged && targetManifestSha256 === null) throw new ChainRefusal("sha_mismatch", `${targetManifestKey}: a staged target needs its committed sha256`);
   const text = await readDependency(targetManifestKey, () => src.readManifestText(targetManifestKey));
   if (targetManifestSha256 !== null) checkSha(hashText(text), targetManifestSha256, targetManifestKey);
@@ -223,7 +227,12 @@ export async function planRestore(
   if (binding.namespace.prefix !== trusted.prefix || binding.namespace.project !== trusted.project) {
     throw new ChainRefusal("parent_mismatch", `${targetManifestKey}: chain bound to another project`);
   }
-  const { points, base, readKeys, descriptor } = await readChain(src, target, targetManifestKey, metaRoot, insideProject);
+  const { points, base, readKeys } = await readChain(src, target, targetManifestKey, metaRoot, insideProject);
+  // v3 的 Storage 文件按 storage.location.base 定位:必须在这个项目目录下,不能借它读别的项目
+  const storageBase = (target.manifest.storage as { location?: { base?: string } } | null)?.location?.base;
+  if (storageBase !== undefined && !insideProject(`${storageBase}/`)) {
+    throw new ChainRefusal("parent_mismatch", `${storageBase}: storage outside the trusted project`);
+  }
   const baseName = binding.base.name;
   const chain = [baseName, ...points.map(({ name }) => name).reverse()];
 
@@ -267,8 +276,8 @@ export async function planRestore(
     else dependencies.set(ref.key, ref);
   }
 
-  // 基线目录的引用和 sha256 来自 base.json(提交基线时固定),必须就在基线自己的元数据目录里
-  const baseCatalog = descriptor.meta.catalog;
+  // 基线目录的引用和 sha256 来自链上的点(经目标 manifest 的 sha256 核到),必须就在基线自己的元数据目录里
+  const baseCatalog = binding.base.catalog;
   if (baseCatalog.key !== `${metaRoot}/meta/${baseName}/catalog.json.gz`) throw new ChainRefusal("parent_mismatch", `${baseCatalog.key}: not the base's catalog`);
   let baseTables: Map<number, { schema: string; name: string }> | undefined;
   for (const { oid } of catalog.tables) {

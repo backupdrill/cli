@@ -24,7 +24,11 @@ export interface ChainRef {
   hashVersion: 1;
   formats: { digests: "decimal-string-v1"; colhash?: 1 };
   parent: { name: string; manifestKey: string; manifestSha256: string; cursor: string };
-  base: { name: string; manifestKey: string; manifestSha256: string };
+  /**
+   * 基线。catalog:基线目录的引用和 sha256——基线的 v2 manifest 不记它,写进链上每个点,经目标 manifest 的 sha256
+   * (调用方从自己的库里给)一路核到,不依赖桶里可被替换的 base.json
+   */
+  base: { name: string; manifestKey: string; manifestSha256: string; catalog: FileRef };
   meta: { schema: FileRef; catalog: FileRef; digests: FileRef };
 }
 
@@ -85,8 +89,6 @@ export interface ChainBase {
   cursor: string;
   source: ChainRef["source"];
   namespace: ChainRef["namespace"];
-  /** 基线元数据(结构、目录、摘要)的引用和 sha256:基线的 v2 manifest 不记它们,规划读基线目录时按这里核 */
-  meta: ChainRef["meta"];
 }
 
 class MalformedField extends Error {}
@@ -224,7 +226,8 @@ function checkChain(value: unknown): void {
   if (formats.colhash !== undefined) oneOf(formats.colhash, "chain.formats.colhash", [1]);
   const parent = manifestRef(chain.parent, "chain.parent");
   decimal(parent.cursor, "chain.parent.cursor");
-  manifestRef(chain.base, "chain.base");
+  const base = manifestRef(chain.base, "chain.base");
+  requireFile(base.catalog, "chain.base.catalog");
   const meta = requireObject(chain.meta, "chain.meta");
   requireFile(meta.schema, "chain.meta.schema");
   requireFile(meta.catalog, "chain.meta.catalog");
@@ -329,6 +332,24 @@ function checkIncrementalManifest(m: Record<string, unknown>): IncrementalManife
       requireCount(rows.identities, "auth.rows.identities");
       const hashes = requireObject(auth.passwordHashes, "auth.passwordHashes");
       for (const kind of ["none", "portable", "encrypted", "unrecognized"]) requireCount(hashes[kind], `auth.passwordHashes.${kind}`);
+      requireArray(auth.triggers, "auth.triggers").forEach((entry, i) => {
+        const trigger = requireObject(entry, `auth.triggers[${i}]`);
+        for (const field of ["table", "name", "functionSchema", "functionName"]) requireName(trigger[field], `auth.triggers[${i}].${field}`);
+        oneOf(trigger.enabled, `auth.triggers[${i}].enabled`, ["O", "D", "R", "A"]);
+        if (trigger.dependencySchemas !== undefined) requireNames(trigger.dependencySchemas, `auth.triggers[${i}].dependencySchemas`);
+      });
+      if (auth.grants !== undefined) {
+        requireArray(auth.grants, "auth.grants").forEach((entry, i) => {
+          const grant = requireObject(entry, `auth.grants[${i}]`);
+          for (const field of ["table", "grantee", "privilege"]) requireName(grant[field], `auth.grants[${i}].${field}`);
+        });
+      }
+      requireArray(auth.policies, "auth.policies").forEach((entry, i) => {
+        const policy = requireObject(entry, `auth.policies[${i}]`);
+        requireName(policy.table, `auth.policies[${i}].table`);
+        requireName(policy.name, `auth.policies[${i}].name`);
+        requireNames(policy.functionSchemas, `auth.policies[${i}].functionSchemas`);
+      });
     }
   }
   if (m.storage !== null) {
@@ -486,9 +507,5 @@ function checkChainBase(base: Record<string, unknown>): ChainBase {
   manifestRef(base.base, "base");
   decimal(base.cursor, "cursor");
   sourceAndNamespace(base, "");
-  const meta = requireObject(base.meta, "meta");
-  requireFile(meta.schema, "meta.schema");
-  requireFile(meta.catalog, "meta.catalog");
-  requireFile(meta.digests, "meta.digests");
   return base as unknown as ChainBase;
 }

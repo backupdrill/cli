@@ -78,14 +78,10 @@ function makeChain(length, {
   changeBase?.(baseManifest);
   const baseText = `${JSON.stringify(baseManifest, null, 2)}\n`.replaceAll(`"${root}/`, `"${objectRoot}/`);
   const base = { name: pointName(0), manifestKey: keyAt(0), manifestSha256: sha(baseText) };
+  // 链上的点记着基线目录(经目标 manifest 的 sha256 核到)
+  const baseCatalogRef = file(locate(catalogKey(0)));
   texts.set(base.manifestKey, baseText);
-  // base.json 固定基线元数据的引用和 sha256(写端提交基线时记下)
-  const baseMeta = {
-    schema: file(locate(`${root}/.incr/meta/${pointName(0)}/schema.pgcustom`)),
-    catalog: file(locate(catalogKey(0))),
-    digests: file(locate(`${root}/.incr/meta/${pointName(0)}/digests.json.gz`)),
-  };
-  texts.set(locate(descriptorKey), JSON.stringify({ chainId, base, cursor: cursor(0), ...binding, meta: baseMeta }));
+  texts.set(locate(descriptorKey), JSON.stringify({ chainId, base, cursor: cursor(0), ...binding }));
   const last = length - 1;
   let parent = base;
   for (let i = 1; i <= last; i++) {
@@ -97,7 +93,7 @@ function makeChain(length, {
         ...structuredClone(binding), hashVersion: 1,
         // 有大字段文件的点声明按列哈希格式
         formats: { digests: "decimal-string-v1", ...(tables.some((t) => t.big) ? { colhash: 1 } : {}) },
-        parent: { ...parent, cursor: cursor(i - 1) }, base: { ...base },
+        parent: { ...parent, cursor: cursor(i - 1) }, base: { ...base, catalog: { ...baseCatalogRef } },
         meta: {
           schema: file(`${root}/.incr/meta/${pointName(i)}/schema.pgcustom`),
           catalog: file(locate(catalogKey(i))),
@@ -198,6 +194,7 @@ function chainWithFull() {
         manifest.auth = {
           status: "included", dump: { ...artifact(i, "auth.dump"), bytes: 9, format: "custom" },
           rows: { users: 1, identities: 0 }, passwordHashes: { none: 0, portable: 1, encrypted: 0, unrecognized: 0 },
+          triggers: [], policies: [],
         };
       }
     },
@@ -465,12 +462,28 @@ test("each replayed entry says whether it is plain changed rows or column-hashed
   assert.deepEqual(plan.tables[0].replay.map(({ point, format }) => [point, format]), [[pointName(1), "rows"], [pointName(2), "colhash"]]);
 });
 
-test("the base catalog is read with the sha256 pinned in base.json and must be the base's own", async () => {
-  const chain = makeChain(3);
-  const descriptor = JSON.parse(chain.texts.get(chain.descriptor));
-  descriptor.meta.catalog.key = catalogKey(1);
-  chain.texts.set(chain.descriptor, JSON.stringify(descriptor));
-  await refusal(chain.plan(), "parent_mismatch", "not the base's catalog");
+test("the base catalog comes from the chain, must be the base's own, and must agree along the chain", async () => {
+  // 目标点把基线目录指到别的点的目录
+  const elsewhere = makeChain(3, { changeManifest: (m, i) => { if (i === 2) m.chain.base.catalog = file(catalogKey(1)); } });
+  await refusal(elsewhere.plan(), "parent_mismatch");
+  // 只有目标点改了基线目录的 sha256:和祖先对不上
+  const disagreeing = makeChain(3, { changeManifest: (m, i) => { if (i === 2) m.chain.base.catalog.sha256 = "f".repeat(64); } });
+  await refusal(disagreeing.plan(), "parent_mismatch", pointName(1));
+  // 链上一致地指向别的目录:不是基线自己的
+  const consistent = makeChain(3, { changeManifest: (m) => { m.chain.base.catalog = file(catalogKey(1)); } });
+  await refusal(consistent.plan(), "parent_mismatch", "not the base's catalog");
+});
+
+test("a v3 Storage location outside the project is refused", async () => {
+  const chain = makeChain(3, { changeManifest: (m, i) => {
+    if (i === 2) m.storage = { location: { base: "example/other/point-2" }, fileCount: 0, totalBytes: 0, files: [] };
+  } });
+  await refusal(chain.plan(), "parent_mismatch", "storage outside the trusted project");
+});
+
+test("a published point under a prefix that contains .incr/staging is not mistaken for a staged one", async () => {
+  const chain = makeChain(3, { objectRoot: "tenant/.incr/staging/demo" });
+  assert.equal((await chain.plan(null)).chain.length, 3);
 });
 
 test("a table renamed after the base starts from the base under its old name", async () => {
