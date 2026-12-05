@@ -2,7 +2,7 @@
 // * 和 ? 是通配,双引号里按字面,$ 按字面。manifest 的 schema 和表清单、授权记录必须和 pg_dump 实际导出的一致。
 // 2.12.1 之前它们直接拿用户写的字符串去比 schema 名字:写 "APP_*"、"Sales" 这类时 pg_dump 导出了表,
 // manifest 却一张表、一条授权都没记。
-// 另外:能备份的最老服务端是 PostgreSQL 12(读授权要 prokind,查 Auth 表要 attgenerated),
+// 另外:能备份的最老服务端是 PostgreSQL 11(读授权要 prokind),单独的 auth.dump 要 12(查 Auth 表要 attgenerated);
 // 更老的库要在动手之前就说清楚,而不是备到一半报 "column does not exist"。
 import { test } from "node:test";
 import assert from "node:assert/strict";
