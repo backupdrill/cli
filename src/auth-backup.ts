@@ -25,71 +25,14 @@ export const AUTH_TABLES = ["users", "identities"] as const;
 export const AUTH_DUMP_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
 /**
- * 把一个 pg_dump 的 --schema 模式转成正则。只解析最简单、两边规则一定一致的写法:
- *  - 双引号外:普通字符(字母折成小写、数字、_、$)和 * 任意串、? 任意一个字符;
- *  - 双引号内:按字面、保留大小写,"" 表示一个双引号。
- * 其余写法(方括号、括号、|、+、{}、^、反斜杠,以及"库.schema"的点)走的是 PostgreSQL 自己的正则,
- * 和 JavaScript 不完全一样(例如 [[:alpha:]] 这类字符类),一律返回 null,调用方按"可能包含"处理。
- */
-function schemaPatternRegex(pattern: string): RegExp | null {
-  let re = "";
-  let quoted = false;
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i];
-    if (ch === '"') {
-      if (quoted && pattern[i + 1] === '"') {
-        re += '"';
-        i++;
-      } else {
-        quoted = !quoted;
-      }
-      continue;
-    }
-    if (quoted) {
-      re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      continue;
-    }
-    if (ch === "*") re += ".*";
-    else if (ch === "?") re += ".";
-    else if (ch === "$") re += "\\$";
-    else if (/[A-Za-z0-9_]/.test(ch)) re += ch.toLowerCase();
-    else return null;
-  }
-  return new RegExp(`^(?:${re})$`);
-}
-
-/**
- * schemas 配置和 Auth 备份的关系。单独的 Auth 备份只在每一项都是普通 schema 名字时才做:
- * 模式写法(通配、正则、"库.schema")由 PostgreSQL 自己解析,我们在这里算不准它最终选中哪些 schema,
- * 也就没法可靠地判断"会不会重复导出"和"恢复时目标里哪些 schema 该是空的"——干脆不做。
- *  - "yes":明写了 auth(主 dump 里已经有),或某个模式确定匹配得到 auth(例如 "*");
- *  - "maybe":有模式写法,而又不能确定它包含 auth;
- *  - "no":全是普通名字,且没有 auth。
- */
-export function authInSchemas(schemas: string[]): "yes" | "maybe" | "no" {
-  let maybe = false;
-  for (const pattern of schemas) {
-    const plain = plainSchemaName(pattern);
-    if (plain === "auth") return "yes";
-    if (plain !== null) continue;
-    if (schemaPatternRegex(pattern)?.test("auth")) return "yes";
-    maybe = true;
-  }
-  return maybe ? "maybe" : "no";
-}
-
-/**
- * 普通 schema 名字:不加引号、只有字母数字和下划线,按 pg_dump 的规则折成小写。其余一律返回 null,
- * 按模式写法处理(不另备 Auth)。名字会进 RECOVERY.md 里给人复制的 SQL 和 shell,只收这种最朴素的,
- * 加引号的名字(可以含换行、引号、$$)不给任何拼接出错的机会
+ * 小写的普通 schema 名字:按 pg_dump 的规则,不加引号的名字折成小写;只有字母数字和下划线的才返回,其余返回 null。
+ * 名字会进 RECOVERY.md 里给人复制的 SQL 和 shell,只收这种最朴素的,
+ * 加引号的名字(可以含换行、引号、$$)不给任何拼接出错的机会。
+ * 2.12.1 起 manifest.database.schemas 记的是解析好的真实名字(见 schema-patterns.ts),单独的 auth.dump 只在
+ * 每个名字都满足 plainSchemaName(name) === name 时才做;更早的快照记的是用户写的模式,带 Auth 的那些也全是普通名字
  */
 export function plainSchemaName(pattern: string): string | null {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(pattern) ? pattern.toLowerCase() : null;
-}
-
-/** 默认模式用:确定会、或说不准,都算"可能已含 auth"——宁可少做,不碰现有备份 */
-export function schemasMayIncludeAuth(schemas: string[]): boolean {
-  return authInSchemas(schemas) !== "no";
 }
 
 /**
@@ -515,7 +458,7 @@ async function firstNonStockObject(client: pg.Client): Promise<string | null> {
  * 用户自己建在 extensions 之类里的函数不在任何一份归档里,新项目里也没有。
  */
 function schemaCovered(schema: string, backedUpSchemas: string[]): boolean {
-  // 走到这里的 schemas 都是普通名字(带模式写法的根本不做 Auth 备份,见 authInSchemas)
+  // 带 Auth 的快照里 schemas 都是普通名字(见 plainSchemaName)
   return backedUpSchemas.some((name) => plainSchemaName(name) === schema);
 }
 

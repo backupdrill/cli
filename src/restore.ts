@@ -4,12 +4,10 @@ import { createWriteStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { type Readable } from "node:stream";
-import { GetObjectCommand } from "@aws-sdk/client-s3";
 import type { BackupConfig } from "./config.js";
 import { parseManifest } from "./manifest.js";
 import type { Manifest } from "./manifest.js";
-import { s3SnapshotStore, type SnapshotStore } from "./snapshot-store.js";
+import { s3SnapshotStore, s3StorageSource, type SnapshotStore, type StorageObjectSource } from "./snapshot-store.js";
 import {
   afterCommit,
   deferredForeignKeysOf,
@@ -51,6 +49,7 @@ import { primaryAuthRestoreError,
 } from "./auth-restore.js";
 import { parsePgDumpMajor } from "./backup.js";
 import { log } from "./log.js";
+import { schemaNamesText } from "./schema-patterns.js";
 
 /** 归档可读性要求:pg_restore 必须 ≥ max(写入工具版本, 源服务端版本)——格式跟随写入工具。 */
 export function requiredRestoreToolMajor(manifest: Manifest): number {
@@ -217,6 +216,21 @@ export function assertRequestApplies(
         "Storage files to download."
     );
   }
+  // 部分复制、一个文件也没复制进来的快照:本地下载无事可做;上传到目标时,没记下 bucket 设置也无事可做
+  // (没文件也能建 bucket)。不能把空操作报成一次成功恢复。Storage 本来就是空的完整快照不在此列
+  const nothingCopied = Boolean(manifest.storage?.partial) && manifest.storage!.files.length === 0;
+  if (!wantsDatabase && !wantsStorageUpload && nothingCopied) {
+    throw new Error(
+      "nothing to do: no database restore was requested (--database) and none of this snapshot's " +
+        "Storage files were copied when it was taken."
+    );
+  }
+  if (!wantsDatabase && wantsStorageUpload && nothingCopied && !manifest.storage!.buckets?.length) {
+    throw new Error(
+      "nothing to do: this snapshot has no Storage files or bucket settings to restore. " +
+        "To restore its database, add --database."
+    );
+  }
 }
 
 /**
@@ -278,7 +292,7 @@ export function nonEmptyTargetMessage(
   alsoRestoringStorage: boolean
 ): string {
   const message =
-    `target schema(s) ${schemas.join(", ")} contain ${objectCount} existing object(s) — ` +
+    `target schema(s) ${schemaNamesText(schemas)} contain ${objectCount} existing object(s) — ` +
     `restore only writes into an empty target. Create a fresh Supabase project ` +
     `(or empty these schemas) and retry.`;
   if (!alsoRestoringStorage) return message;
@@ -346,7 +360,7 @@ async function targetStateAfterFailure(targetUrl: string, schemas: string[]): Pr
     );
   }
   return (
-    ` The restore runs in one transaction, yet schema(s) ${schemas.join(", ")} now hold ${objectCount} ` +
+    ` The restore runs in one transaction, yet schema(s) ${schemaNamesText(schemas)} now hold ${objectCount} ` +
     `object(s), so it may have committed before pg_restore lost its connection. Check the target before ` +
     `doing anything else; restore won't write into it again while those objects are there.`
   );
@@ -357,7 +371,7 @@ const AUTH_USERS_GUIDE = "https://github.com/backupdrill/cli#tables-that-referen
 
 function referencesHint(schemas: string[]): string {
   return (
-    `This backup only holds schema(s) ${schemas.join(", ")}, so those rows have to be on the target before ` +
+    `This backup only holds schema(s) ${schemaNamesText(schemas)}, so those rows have to be on the target before ` +
     `the restore. Copy them over first (Supabase Auth users: ${AUTH_USERS_GUIDE}), then run restore again.`
   );
 }
@@ -385,7 +399,7 @@ function logExternalReferences(check: ExternalReferenceCheck, schemas: string[],
       );
     }
   } else if (!check.unchecked.length) {
-    log.ok(`references outside the backup: no foreign key points outside ${schemas.join(", ")}`);
+    log.ok(`references outside the backup: no foreign key points outside ${schemaNamesText(schemas)}`);
   }
   return [];
 }
@@ -409,7 +423,7 @@ async function dryRunPreflight(
   const db = manifest.database;
   const mb = (n: number) => (n / 1024 / 1024).toFixed(1);
   log.ok(
-    `coverage: schemas ${db.schemas.join(", ")} — ${db.tableCount} tables, ` +
+    `coverage: schemas ${schemaNamesText(db.schemas)} — ${db.tableCount} tables, ` +
       `~${db.estimatedRowTotal.toLocaleString()} rows, dump ${mb(manifest.dump.bytes)} MB`
   );
   log.ok(
@@ -453,7 +467,7 @@ async function dryRunPreflight(
     }
     try {
       await assertEmptyTarget(targetUrl, db.schemas, alsoRestoringStorage);
-      log.ok(`target schemas (${db.schemas.join(", ")}) are empty`);
+      log.ok(`target schemas (${schemaNamesText(db.schemas)}) are empty`);
     } catch (error) {
       blockers.push((error as Error).message);
       log.error(`empty-target check: ${(error as Error).message}`);
@@ -808,10 +822,21 @@ export async function runRestore(
   };
 
   assertRequestApplies(manifest, !!opts.targetDatabaseUrl, !!storageTarget);
+  // 2.12.0:这份快照里 Storage 只复制了一部分,或这次没备上 —— 恢复前说清楚,别让人以为文件齐了
+  if (manifest.storage?.partial) {
+    const p = manifest.storage.partial;
+    log.warn(`This snapshot holds ${p.copied} of ${p.total} Storage files; the others were not copied when it was taken.`);
+  } else if (manifest.storageFailure) {
+    log.warn(`Storage files are not in this snapshot (copying them failed: ${manifest.storageFailure.reason}).`);
+  }
   // 这次运行会不会碰 Storage(回传到目标,或下载到本地)。只有会碰时,空目标门才该
   // 提示"库已恢复、只重试 Storage";skipStorage 的纯数据库运行(托管恢复)不该看到这句。
   const alsoRestoringStorage = !!manifest.storage && !opts.skipStorage;
-  const storageSource = manifest.storage ? reader.storageFiles(manifest) : null;
+  // 本地目录(restore --from-dir)只提供 storageSource;桶里的快照按 storageFiles 的位置读
+  const storageLocation = manifest.storage && !reader.storageSource ? reader.storageFiles(manifest) : null;
+  const storageSource: StorageObjectSource | null = manifest.storage
+    ? (reader.storageSource?.(manifest) ?? (storageLocation ? s3StorageSource(storageLocation) : null))
+    : null;
   if (alsoRestoringStorage && !storageSource) {
     throw new Error(
       "the manifest lists Storage files, but this snapshot location cannot hold them — " +
@@ -1216,13 +1241,7 @@ export async function runRestore(
           throw new Error(`unsafe storage path escapes output directory: ${f.bucket}/${f.key}`);
         }
         await mkdir(dirname(dest), { recursive: true });
-        const res = await storageSource!.s3.send(
-          new GetObjectCommand({
-            Bucket: storageSource!.bucket,
-            Key: `${storageSource!.base}/storage/${f.bucket}/${f.key}`,
-          })
-        );
-        await pipeline(res.Body as Readable, createWriteStream(dest));
+        await pipeline(await storageSource!.open(f.bucket, f.key), createWriteStream(dest));
         result.storageFilesWritten += 1;
       }
       result.storageDir = outDir;

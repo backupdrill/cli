@@ -1,3 +1,4 @@
+import type { StorageNotCopiedReason } from "./storage.js";
 import { GRANT_PRIVILEGES, GRANT_ROLES, GRANTED_OBJECT_KINDS, type GrantedObject } from "./grants.js";
 
 /**
@@ -66,6 +67,8 @@ export interface ExtensionInfo {
  *  - (仍是 2)2.9.0 加 database.grants:可加字段,旧读取端忽略它、照旧恢复,不升版本,
  *    免得还没升级的 CLI 和 worker 拒读新快照。
  *  - (仍是 2)2.10.0 加 auth:同样是可加字段。旧读取端忽略它和 auth.dump,演练和恢复与之前完全一样。
+ *  - (仍是 2)2.12.0 加 storage.vanished / storage.partial / storageFailure:可加字段。旧读取端把部分
+ *    复制的快照当成"文件清单就是这些",恢复与演练照旧只处理清单里的文件。
  */
 export const MANIFEST_SCHEMA_VERSION = 2;
 
@@ -82,7 +85,9 @@ export interface Manifest {
   database: {
     serverVersion: string;
     pgDumpVersion: string;
-    schemas: string[]; // 实际被 dump 的 schema(默认仅 public)
+    // 实际被 dump 的 schema 名字(默认仅 public)。2.12.1 起是备份范围在源库上解析出来的真实名字(见 schema-patterns.ts);
+    // 更早的快照记的是用户写的 --schema 模式,写了 "Public"、通配或加引号的名字时和真实名字对不上
+    schemas: string[];
     tableCount: number;
     estimatedRowTotal: number;
     tables: TableStat[];
@@ -108,13 +113,25 @@ export interface Manifest {
     fileCount: number;
     totalBytes: number;
     files: StorageFile[];
+    /** 2.12.0 起:列出时在、复制时已被删的文件(不算缺,不在 files 里) */
+    vanished?: { bucket: string; key: string }[];
+    /** 2.12.0 起:有文件没复制时在场;缺席 = 列出的文件(除了被删的)都在 files 里 */
+    partial?: {
+      copied: number;
+      total: number;
+      notCopied: { reason: StorageNotCopiedReason; count: number }[];
+    };
   };
+  /** 2.12.0 起:这次 Storage 整体失败(列不出、读不了、写不进),数据库照常完成;此时 storage 为 null */
+  storageFailure?: { reason: string };
 }
 
 /**
  * Auth 用户备份的结果。只有 included 的快照带 dump 和统计;其余状态说明为什么没备上。
  *  - included:auth.dump 在快照里,行数可以合法为 0
- *  - skipped:默认开启但做不了(无权读取、没有 auth schema、存储不支持、schemas 可能已含 auth、太大),不算失败
+ *  - skipped:默认开启但做不了(无权读取、没有 auth 表、存储不支持、主 dump 已含 auth、schema 名字不是普通名字、太大),不算失败。
+ *    schemas_not_plain 是 2.12.1 之前的"用了模式写法";2.12.1 起按解析出的名字判断,记 schema_names_not_plain。
+ *    server_too_old(2.12.1 起):源库是 PostgreSQL 11,数据库照常备,auth.dump 要 12
  *  - failed:权限够、却在导出或上传时出错;只有显式要求时备份才因此失败
  */
 export const AUTH_STATUSES = ["included", "skipped", "failed"] as const;
@@ -124,8 +141,10 @@ export const AUTH_SKIP_REASONS = [
   "unsupported_destination",
   "schemas_include_auth",
   "schemas_not_plain",
+  "schema_names_not_plain",
   "too_large",
   "snapshot_unavailable",
+  "server_too_old",
 ] as const;
 
 export interface AuthTriggerInfo {
@@ -380,8 +399,41 @@ function assertManifestShape(m: Manifest): void {
         }
       }
     }
+    if (m.storage.vanished !== undefined) {
+      if (!Array.isArray(m.storage.vanished)) malformed("storage.vanished");
+      for (const v of m.storage.vanished) {
+        if (typeof v?.bucket !== "string" || typeof v?.key !== "string") malformed("storage.vanished[]");
+      }
+    }
+    if (m.storage.partial !== undefined) {
+      const p = m.storage.partial;
+      if (typeof p !== "object" || p === null) malformed("storage.partial");
+      // copied 必须就是 files 的条数,total = copied + 各原因没复制的个数:不然"备了 N 个"的说法和清单对不上
+      if (!Number.isSafeInteger(p.copied) || p.copied !== m.storage.files.length || !Number.isSafeInteger(p.total)) {
+        malformed("storage.partial.copied/total");
+      }
+      if (!Array.isArray(p.notCopied) || p.notCopied.length === 0) malformed("storage.partial.notCopied");
+      for (const n of p.notCopied) {
+        if (!STORAGE_NOT_COPIED_REASONS.includes(n?.reason) || !Number.isSafeInteger(n.count) || n.count <= 0) {
+          malformed("storage.partial.notCopied[]");
+        }
+      }
+      if (p.total !== p.copied + p.notCopied.reduce((sum, n) => sum + n.count, 0)) {
+        malformed("storage.partial.total does not match copied + notCopied");
+      }
+    }
+  }
+  if (m.storageFailure !== undefined) {
+    if (typeof m.storageFailure !== "object" || m.storageFailure === null || typeof m.storageFailure.reason !== "string") {
+      malformed("storageFailure");
+    }
+    // 失败的那次 Storage 一个文件也不算进快照:两者同时出现说明 manifest 被拼错了
+    if (m.storage !== null) malformed("storageFailure with a storage section");
   }
 }
+
+/** manifest.storage.partial.notCopied[].reason 的取值 */
+export const STORAGE_NOT_COPIED_REASONS: readonly StorageNotCopiedReason[] = ["time_budget", "read_stalled", "key_too_long"];
 
 /**
  * 解析桶里的 manifest.json,并做**向前兼容**校验:比本程序更新的格式一律拒绝,

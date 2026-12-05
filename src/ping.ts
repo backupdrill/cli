@@ -144,6 +144,26 @@ export function backupSummary(manifest: Manifest): string {
   );
 }
 
+/**
+ * 备份完成、但有要处理的部分没备全时(退出码 3)的通知:先说哪部分出了问题、为什么,再说数据库存在了哪个快照。
+ * Storage 和 Auth 同时出问题时两样都写。
+ */
+export function incompleteBackupSummary(manifest: Manifest, authRequiredButMissing: boolean): string {
+  const problems: string[] = [];
+  const partial = manifest.storage?.partial;
+  if (manifest.storageFailure) problems.push(`Storage backup failed (${manifest.storageFailure.reason}).`);
+  else if (partial) problems.push(`Storage backup incomplete. Copied ${partial.copied} of ${partial.total} files.`);
+  if (authRequiredButMissing) {
+    problems.push(`Auth users were required but not backed up (${manifest.auth?.reason ?? "unknown reason"}).`);
+  }
+  const saved =
+    `Database saved in snapshot ${manifest.dump.key.split("/").at(-2) ?? manifest.createdAt} ` +
+    `(${manifest.database.tableCount} tables` +
+    (manifest.auth?.status === "included" ? `, ${manifest.auth.rows!.users} Auth users` : "") +
+    `).`;
+  return `backupdrill ${TOOL_VERSION}. ${problems.join(" ")} ${saved}`;
+}
+
 /** drill 跑完(没抛错)后发哪种 ping、带什么:通过 = 成功;没通过 = 失败,列出没过的检查 */
 export function drillOutcome(report: DrillReport): { pass: boolean; text: string } {
   const outcome =

@@ -1,5 +1,5 @@
 import type { Readable } from "node:stream";
-import { PutObjectCommand, type S3Client } from "@aws-sdk/client-s3";
+import { GetObjectCommand, PutObjectCommand, type S3Client } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { requireBucket, type BackupConfig } from "./config.js";
 import type { Manifest } from "./manifest.js";
@@ -24,6 +24,34 @@ export interface StorageFilesLocation {
   s3: S3Client;
   bucket: string;
   base: string;
+}
+
+/**
+ * 读快照里的 Storage 文件(恢复回传、本地下载用)。range 为闭区间字节范围。
+ * S3 兼容桶经 s3StorageSource 包一层;下载到本地的快照(restore --from-dir)读本地文件。
+ */
+export interface StorageObjectSource {
+  open(bucket: string, key: string, range?: { start: number; end: number }): Promise<Readable>;
+}
+
+export function s3StorageSource(location: StorageFilesLocation): StorageObjectSource {
+  return {
+    async open(bucket, key, range) {
+      const got = await location.s3.send(
+        new GetObjectCommand({
+          Bucket: location.bucket,
+          Key: `${location.base}/storage/${bucket}/${key}`,
+          ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}),
+        })
+      );
+      return got.Body as Readable;
+    },
+  };
+}
+
+/** 两种形态都收:老调用方传桶位置,新的传 StorageObjectSource */
+export function asStorageSource(source: StorageObjectSource | StorageFilesLocation): StorageObjectSource {
+  return "open" in source ? source : s3StorageSource(source);
 }
 
 export interface DumpUpload {
@@ -61,8 +89,13 @@ export interface SnapshotReader {
   downloadDump(manifest: Manifest, dest: string): Promise<{ bytes: number; sha256: string }>;
   /** 可选(2.10.0 起):下载 auth.dump。没实现时,带 Auth 的快照按不带 Auth 处理 */
   downloadAuthDump?(manifest: Manifest, dest: string, opts?: { signal?: AbortSignal }): Promise<{ bytes: number; sha256: string }>;
-  /** 这份快照的 Storage 文件从哪读;实现不支持 Storage 文件时为 null */
+  /** 这份快照的 Storage 文件在哪个桶位置(演练按它抽样);实现不支持 Storage 文件时为 null */
   storageFiles(manifest: Manifest): StorageFilesLocation | null;
+  /**
+   * 可选(2.12.0 起):恢复时从哪读 Storage 文件。没实现时由 storageFiles 的桶位置读;
+   * 本地目录(restore --from-dir)没有桶,只实现这一个。
+   */
+  storageSource?(manifest: Manifest): StorageObjectSource | null;
 }
 
 /** 写入时的键都在 <prefix>/<projectName>/<快照名>/ 下;读取时 Storage 文件的 base 从 dump.key 反推。 */

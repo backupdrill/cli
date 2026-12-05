@@ -182,9 +182,9 @@ test("drill 跑完但没通过(dump 校验和不符):退出码 1,发 /start 再 
 
 // ── 需要真 Postgres 的两条 ───────────────────────────────────────────────
 
-async function withPostgres(fn) {
+async function withPostgres(fn, image = "postgres:17-alpine") {
   const { stdout } = await x("docker", [
-    "run", "-d", "--rm", "-e", "POSTGRES_PASSWORD=outcomes", "-p", "127.0.0.1:0:5432", "postgres:17-alpine",
+    "run", "-d", "--rm", "-e", "POSTGRES_PASSWORD=outcomes", "-p", "127.0.0.1:0:5432", image,
   ]);
   const id = stdout.trim();
   try {
@@ -236,5 +236,64 @@ test(
       assert.match(unmonitored.stderr, /Could not send the success ping/);
       assert.match(unmonitored.stderr, /Backup complete/);
     });
+  }
+);
+
+test(
+  "backup with --auth on and auth in the schema list, on a database without Auth tables: exit 3, database saved, /fail ping",
+  { skip: canRun ? false : "requires Docker + pg_dump" },
+  async () => {
+    await withPostgres(async (databaseUrl) => {
+      objects.clear();
+      pings = [];
+      const result = await runCli(["backup"], {
+        BACKUPDRILL_DATABASE_URL: databaseUrl,
+        BACKUPDRILL_PING_URL: `${hcBase}/${UUID}`,
+        BACKUPDRILL_AUTH: "on",
+        BACKUPDRILL_SCHEMAS: "public,auth",
+      });
+      assert.equal(result.code, 3, result.stderr);
+      const out = JSON.parse(result.stdout.trim());
+      assert.equal(out.ok, false);
+      assert.deepEqual(out.database, { ok: true });
+      assert.deepEqual(out.auth, { status: "failed", reason: "no_auth_schema" });
+      assert.deepEqual(out.manifest.database.schemas, ["public"]);
+      assert.match(result.stderr, /Auth users backup failed: this database has no Supabase auth schema/);
+      assert.ok([...objects.keys()].some((key) => key.endsWith("/dump.pgcustom")), "the database dump is in the bucket");
+      assert.ok([...objects.keys()].some((key) => key.endsWith("/manifest.json")));
+      assert.deepEqual(pings.map((p) => p.path), [`/${UUID}/start`, `/${UUID}/fail`]);
+    });
+  }
+);
+
+// PostgreSQL 11 的镜像不在本机就跳过,不在测试里顺手拉镜像
+const hasPg11Image = await x("docker", ["image", "inspect", "postgres:11-alpine"]).then(() => true, () => false);
+
+test(
+  "PostgreSQL 11: the database is backed up; with --auth the run exits 3 and says a separate auth.dump needs 12",
+  { skip: canRun && hasPg11Image ? false : "requires Docker + pg_dump + a local postgres:11-alpine image" },
+  async () => {
+    await withPostgres(async (databaseUrl) => {
+      objects.clear();
+      pings = [];
+      const plain = await runCli(["backup", "--no-auth"], { BACKUPDRILL_DATABASE_URL: databaseUrl });
+      assert.equal(plain.code, 0, plain.stderr);
+      const plainOut = JSON.parse(plain.stdout.trim());
+      assert.equal(plainOut.ok, true);
+      assert.match(plainOut.manifest.database.serverVersion, /^11\./);
+      assert.deepEqual(plainOut.manifest.database.tables.map((t) => t.name), ["orders"]);
+
+      const byDefault = await runCli(["backup"], { BACKUPDRILL_DATABASE_URL: databaseUrl });
+      assert.equal(byDefault.code, 0, byDefault.stderr);
+      assert.deepEqual(JSON.parse(byDefault.stdout.trim()).manifest.auth, { status: "skipped", reason: "server_too_old" });
+
+      const required = await runCli(["backup", "--auth"], { BACKUPDRILL_DATABASE_URL: databaseUrl });
+      assert.equal(required.code, 3, required.stderr);
+      const out = JSON.parse(required.stdout.trim());
+      assert.deepEqual(out.database, { ok: true });
+      assert.deepEqual(out.auth, { status: "failed", reason: "server_too_old" });
+      assert.match(required.stderr, /a separate auth\.dump requires PostgreSQL 12 or newer/);
+      assert.doesNotMatch(required.stderr, /does not exist/);
+    }, "postgres:11-alpine");
   }
 );

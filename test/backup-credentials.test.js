@@ -38,6 +38,8 @@ async function pgDumpInvocationFor(databaseUrl) {
     mock.method(pg.Client.prototype, "query", async (sql) => {
       if (sql === "show server_version") return { rows: [{ server_version: "17.2" }] };
       if (sql === "show server_version_num") return { rows: [{ server_version_num: "170002" }] };
+      // 备份范围先在库上解析成 schema 名字(schema-patterns.ts)
+      if (typeof sql === "string" && sql.includes("pg_catalog.pg_namespace")) return { rows: [{ name: "public" }] };
       if (sql.includes("pg_total_relation_size")) return { rows: [{ bytes: "1024" }] };
       return { rows: [] };
     }),

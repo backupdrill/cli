@@ -9,10 +9,10 @@ import pg from "pg";
 const x = promisify(execFile);
 
 
-export async function startPostgres(ids) {
+export async function startPostgres(ids, image = "postgres:17-alpine") {
   const { stdout } = await x("docker", [
     "run", "-d", "--rm", "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=pw",
-    "-p", "127.0.0.1:0:5432", "postgres:17-alpine",
+    "-p", "127.0.0.1:0:5432", image,
   ]);
   const id = stdout.trim();
   ids.push(id);

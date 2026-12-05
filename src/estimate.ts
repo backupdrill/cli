@@ -3,6 +3,7 @@ import type { BackupConfig } from "./config.js";
 import { measureStorage } from "./storage.js";
 import { log } from "./log.js";
 import { connectPg } from "./supabase-ca.js";
+import { resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
 
 /**
  * Supabase egress 定价(2026-07-10 经核实,来源见 README「Egress & cost」)。
@@ -43,13 +44,15 @@ export async function relationBytes(client: Client, schemas: string[]): Promise<
   return Number(res.rows[0].bytes);
 }
 
+/** schemas 是 pg_dump 的 --schema 模式,先在库上解析成名字(和 backup 一样,见 schema-patterns.ts)再量 */
 async function measureDbBytes(
   databaseUrl: string,
-  schemas: string[]
-): Promise<number> {
+  patterns: string[]
+): Promise<{ bytes: number; schemas: string[] }> {
   const client = await connectPg(databaseUrl);
   try {
-    return await relationBytes(client, schemas);
+    const schemas = await resolveSchemaPatterns(client, patterns);
+    return { bytes: await relationBytes(client, schemas), schemas };
   } finally {
     await client.end();
   }
@@ -118,8 +121,8 @@ export async function runEstimate(
   pricing: EgressPricing
 ): Promise<EgressProjection> {
   log.step("Measuring database size…");
-  const dbBytes = await measureDbBytes(config.databaseUrl, config.schemas);
-  log.ok(`Database (schema ${config.schemas.join(", ")}): ${(dbBytes / GB).toFixed(2)} GB (upper bound)`);
+  const { bytes: dbBytes, schemas } = await measureDbBytes(config.databaseUrl, config.schemas);
+  log.ok(`Database (schema ${schemaNamesText(schemas)}): ${(dbBytes / GB).toFixed(2)} GB (upper bound)`);
 
   let storageBytes = 0;
   if (config.supabaseStorage) {
