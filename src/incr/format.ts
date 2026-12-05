@@ -349,6 +349,16 @@ function checkCatalog(c: Record<string, unknown>): Catalog {
   requireName(c.timezone, "timezone");
   requireName(c.lcMonetary, "lcMonetary");
   requireName(c.sessionSettings, "sessionSettings");
+  // worker readSettings 的格式:固定键序的 JSON 对象文本。回放要从里面取 bytea_output,坏目录在解析时就拒绝
+  let settings: unknown;
+  try {
+    settings = JSON.parse(c.sessionSettings);
+  } catch {
+    settings = null;
+  }
+  const byteaOutput = settings !== null && typeof settings === "object" && !Array.isArray(settings)
+    ? (settings as Record<string, unknown>).byteaOutput : undefined;
+  if (byteaOutput !== "hex" && byteaOutput !== "escape") malformed("sessionSettings", "a settings object with byteaOutput hex or escape");
   requireName(c.datcollate, "datcollate");
   requireName(c.datctype, "datctype");
   requireCount(c.serverVersionNum, "serverVersionNum");
@@ -365,11 +375,11 @@ function checkCatalog(c: Record<string, unknown>): Catalog {
     requireCount(table.dataBytes, `${path}.dataBytes`);
     if (table.pkColumns !== null) requireNames(table.pkColumns, `${path}.pkColumns`);
     if (table.pkColumns === null) oneOf(table.pkName, `${path}.pkName`, [null]);
-    else requireIdentifier(table.pkName, `${path}.pkName`);
+    else requireName(table.pkName, `${path}.pkName`);
     const columns = new Set<string>();
     requireArray(table.columns, `${path}.columns`).forEach((column, j) => {
       const columnPath = `${path}.columns[${j}]`;
-      requireIdentifier(column, columnPath);
+      requireName(column, columnPath);
       if (columns.has(column)) malformed(columnPath, "a unique column name");
       columns.add(column);
     });
@@ -391,9 +401,6 @@ function checkCatalog(c: Record<string, unknown>): Catalog {
   return c as unknown as Catalog;
 }
 
-function requireIdentifier(value: unknown, path: string): asserts value is string {
-  requireName(value, path);
-}
 
 function record<T>(
   value: unknown, path: string, parseEntry: (entry: unknown, key: string, path: string) => T,

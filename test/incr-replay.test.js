@@ -162,6 +162,8 @@ async function fixture(dir, url) {
     ["blobs", { before: "blobs", deletion: "k = '\\x01'::bytea", rows: "k in ('\\x02'::bytea, '\\x03'::bytea)" }],
     // citext 的 = 在 extensions schema 里,回放会话的 search_path 只有 pg_catalog
     ["tags", { before: "tags", deletion: "name::text = 'Beta'", rows: "name::text in ('Alpha', 'Delta')" }],
+    // ltree 没有到 text 的隐式转换,不带 schema 的 = 在只有 pg_catalog 的 search_path 下根本找不到
+    ["paths", { before: "paths", deletion: "path::text = 'top.b'", rows: "path::text in ('top.a', 'top.d')" }],
   ]);
   for (const change of changes.values()) {
     const table = baseCatalog.tables.find(({ name }) => name === change.before);
@@ -188,6 +190,9 @@ async function fixture(dir, url) {
     DELETE FROM public.tags WHERE name::text = 'Beta';
     UPDATE public.tags SET n = 10 WHERE name::text = 'Alpha';
     INSERT INTO public.tags VALUES ('Delta', 4);
+    DELETE FROM public.paths WHERE path::text = 'top.b';
+    UPDATE public.paths SET n = 10 WHERE path::text = 'top.a';
+    INSERT INTO public.paths VALUES ('top.d', 4);
     CREATE TABLE public.added (id integer PRIMARY KEY, twice integer GENERATED ALWAYS AS (id * 2) STORED);
     INSERT INTO public.added (id) VALUES (1), (3);
     SELECT pg_catalog.setval('public.example_seq', 47, false);
@@ -270,6 +275,8 @@ async function setupSource(url) {
     INSERT INTO public.blobs VALUES ('\\x01', 'delete'), ('\\x02', 'old'), ('\\x5c00', 'keep');
     CREATE TABLE public.tags (name extensions.citext PRIMARY KEY, n int);
     INSERT INTO public.tags VALUES ('Alpha', 1), ('Beta', 2), ('Gamma', 3);
+    CREATE TABLE public.paths (path extensions.ltree PRIMARY KEY, n int);
+    INSERT INTO public.paths VALUES ('top.a', 1), ('top.b', 2), ('top.c', 3);
     CREATE TABLE public.plain (item_id uuid REFERENCES public.items, payload text);
     INSERT INTO public.plain VALUES ('${u(2)}', 'orphan'), (NULL, 'keep');
     CREATE SEQUENCE public.example_seq;
@@ -295,7 +302,7 @@ test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体�
     await sql(`${host}/postgres`, "CREATE DATABASE replay_target");
     await sql(`${host}/postgres`, "ALTER DATABASE replay_source SET bytea_output = 'escape'");
     for (const db of ["replay_source", "replay_target"]) {
-      await sql(`${host}/${db}`, "CREATE SCHEMA extensions; CREATE EXTENSION citext SCHEMA extensions");
+      await sql(`${host}/${db}`, "CREATE SCHEMA extensions; CREATE EXTENSION citext SCHEMA extensions; CREATE EXTENSION ltree SCHEMA extensions");
     }
     const src = `${host}/replay_source`;
     const target = `${host}/replay_target`;
@@ -364,6 +371,50 @@ process.exitCode = restored.status || (args.includes("-a") ? 71 : 0);
       }
       await assertNoSideEffects();
     });
+    // 包一层 pg_restore,在 pre-data 输出里、它自己的 \unrestrict 之前插入一段文本,模拟被改过的结构快照
+    const evilRestore = async (name, injection) => {
+      const wrapper = join(dir, `${name}.mjs`);
+      await writeFile(wrapper, `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { encoding: "utf8", maxBuffer: 1 << 30 });
+let out = restored.stdout;
+if (args.includes("--section=pre-data")) out = out.replace(/^\\\\unrestrict \\S+$/m, (line) => ${JSON.stringify(injection)} + "\\n" + line);
+process.stdout.write(out);
+process.stderr.write(restored.stderr);
+process.exitCode = restored.status;
+`, { mode: 0o700 });
+      return wrapper;
+    };
+    await t.test("恶意结构快照:改了目标库原有序列的目录行,序列文件再点名它时照样中止", async () => {
+      // GRANT 会在回放事务里重写那条序列的 pg_class 行,只看 xmin 会把它当成本次新建的
+      await sql(target, "CREATE SCHEMA keep; CREATE SEQUENCE keep.outside_seq; SELECT setval('keep.outside_seq', 5)");
+      try {
+        const pgRestoreBin = await evilRestore("pg-restore-grant", "GRANT SELECT ON SEQUENCE keep.outside_seq TO PUBLIC;");
+        const sequencesRef = await save(`${root}/point-1/evil-sequences-4.sql`, "SELECT pg_catalog.setval('keep.outside_seq', 999, true);\n");
+        await assert.rejects(replayChain({ ...opts, pgRestoreBin, sequencesRef, commit: false }),
+          /restoring sequences: sequences\.sql names a sequence that this replay did not create/);
+        assert.equal((await sql(target, "SELECT last_value FROM keep.outside_seq")).trim(), "5");
+      } finally {
+        await sql(target, "DROP SCHEMA keep CASCADE");
+      }
+      await assertNoSideEffects();
+    });
+    await t.test("恶意结构快照:很长的输出行不进内存,回放照常", async () => {
+      // 不以随机标记开头的行一旦确定不是标记就丢弃,不整行缓存
+      const pgRestoreBin = await evilRestore("pg-restore-long-line", "SELECT repeat('x', 5000000);");
+      assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+      await assertNoSideEffects();
+    });
+    await t.test("调用方的截止时间到了就结束 psql,整笔回滚", async () => {
+      // 工件里的 SQL 可以先把 statement_timeout 关掉,服务端的超时管不住;只能由调用方结束会话
+      const pgRestoreBin = await evilRestore("pg-restore-sleep", "SET statement_timeout = 0; SELECT pg_sleep(60);");
+      const started = Date.now();
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin, signal: AbortSignal.timeout(1500) }), /restoring pre-data/);
+      assert.ok(Date.now() - started < 20_000, "the replay must stop soon after the deadline");
+      await assert.rejects(replayChain({ ...opts, signal: AbortSignal.abort() }), /abort/i);
+      await assertNoSideEffects();
+    });
     await t.test("恶意结构快照:pg_restore 输出里夹带 \\! 元命令时被 \\restrict 拦下并中止", async () => {
       // 把元命令插在 pg_restore 自己的 \unrestrict 之前,模拟 CVE-2025-8714 那类工件:不靠我们去掉的包装行也要拦住
       const wrapper = join(dir, "pg-restore-evil.mjs");
@@ -385,7 +436,7 @@ process.exitCode = restored.status;
       const targetCatalog = structuredClone(opts.targetCatalog);
       const items = targetCatalog.tables.find(({ name }) => name === "renamed items");
       items.checks[0].def = "CHECK (units >= 0)); COPY (SELECT 1) TO PROGRAM 'touch /tmp/pwned-check'; --";
-      assert.deepEqual(await replayChain({ ...opts, targetCatalog, commit: false }), { tablesLoaded: 7, rowsReplayed: 10 });
+      assert.deepEqual(await replayChain({ ...opts, targetCatalog, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
       await assert.rejects(run("docker", ["exec", id, "test", "-e", "/tmp/pwned-check"]));
       await assertNoSideEffects();
     });
@@ -397,11 +448,11 @@ process.exitCode = restored.status;
       await assertNoSideEffects();
     });
     await t.test("commit=false 执行完整回放后回滚", async () => {
-      assert.deepEqual(await replayChain({ ...opts, commit: false }), { tablesLoaded: 7, rowsReplayed: 10 });
+      assert.deepEqual(await replayChain({ ...opts, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
       await assertEmpty();
     });
     await t.test("提交后数据、序列、CHECK 和物化视图与目标点一致", async () => {
-      assert.deepEqual(await replayChain(opts), { tablesLoaded: 7, rowsReplayed: 10 });
+      assert.deepEqual(await replayChain(opts), { tablesLoaded: 8, rowsReplayed: 12 });
       for (const table of opts.targetCatalog.tables) {
         const query = `SELECT * FROM ONLY ${relation(table)}`;
         // 源库默认 escape、目标库默认 hex:两边用同一种 bytea 文本格式比较

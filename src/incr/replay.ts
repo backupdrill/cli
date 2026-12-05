@@ -4,7 +4,6 @@ import { createReadStream } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { drainOrExit, firstPsqlError, transactionOutcome, type TargetIdentity } from "../auth-restore.js";
@@ -30,10 +29,6 @@ interface TocEntry {
   description: string;
 }
 
-/**
- * pg_restore 17 起在脚本开头写 `SET transaction_timeout = 0;`,PG15/16 不认识这个参数;回放的 psql 遇错即停,
- * 往旧版本目标回放就会在第一步失败(2026-12-05 PG15 补测发现)。设成 0 就是关闭,等于默认值,去掉不改变任何行为。
- */
 /** 导出端记下的会话设置(worker readSettings:固定键序的 JSON)里的 bytea_output */
 export function sourceByteaOutput(sessionSettings: string): "hex" | "escape" {
   let value: unknown;
@@ -46,6 +41,10 @@ export function sourceByteaOutput(sessionSettings: string): "hex" | "escape" {
   return value;
 }
 
+/**
+ * pg_restore 17 起在脚本开头写 `SET transaction_timeout = 0;`,PG15/16 不认识这个参数;回放的 psql 遇错即停,
+ * 往旧版本目标回放就会在第一步失败(2026-12-05 PG15 补测发现)。只对 17 以前的目标去掉,设成 0 等于默认值。
+ */
 export function withoutUnknownSettings(sql: string): string {
   // 只动 pg_restore 生成的开头那段会话设置(注释、空行、SET、set_config);对象定义、函数体和注释里同样的文本原样保留
   const lines = sql.split("\n");
@@ -199,6 +198,9 @@ function childResult(child: ChildProcess) {
   });
 }
 
+/** 一条查询回复(JSON)的上限:表再多,目录类的回复也远小于它 */
+const MAX_REPLY_CHARS = 64 * 1024 * 1024;
+
 async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
   const { url, env } = credentialSafeDbArgs(dumpUrlFor(databaseUrl));
   const service = "backupdrill-replay";
@@ -250,8 +252,28 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     reply?.(undefined);
     return result;
   });
-  createInterface({ input: child.stdout }).on("line", (line) => {
-    if (line.startsWith(marker)) reply?.(line.slice(marker.length));
+  // 不用 readline:它把每一行整行缓存,工件里一条 select repeat('x', 600000000) 就能撑爆 worker 进程。
+  // 只有以随机标记开头的行才是我们要的回复,其余的行一旦确定不是标记就丢弃,不缓存;回复行也有上限
+  let pending = "";
+  let skipping = false;
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    let start = 0;
+    for (let newline = chunk.indexOf("\n"); newline !== -1; newline = chunk.indexOf("\n", start)) {
+      if (!skipping) {
+        const line = pending + chunk.slice(start, newline);
+        if (line.startsWith(marker)) reply?.(line.slice(marker.length));
+      }
+      pending = "";
+      skipping = false;
+      start = newline + 1;
+    }
+    if (skipping) return;
+    pending += chunk.slice(start);
+    const head = pending.slice(0, marker.length);
+    if (!marker.startsWith(head) || pending.length > MAX_REPLY_CHARS) {
+      pending = "";
+      skipping = true;
+    }
   });
   child.stdin.on("error", () => { inputFailed = true; });
   child.stdin.write(`\\restrict ${restrictKey}\n`);
@@ -325,13 +347,35 @@ export async function replayChain(opts: {
   pgRestoreBin: string;
   psqlBin: string;
   commit: boolean;
+  /** 调用方的截止或取消:触发时结束 psql,服务器回滚整笔事务(工件里的 SQL 可以先把 statement_timeout 关掉) */
+  signal?: AbortSignal;
 }): Promise<{ tablesLoaded: number; rowsReplayed: number }> {
+  // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
+  const byteaOutput = sourceByteaOutput(opts.targetCatalog.sessionSettings);
+  const catalogByOid = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
+  for (const { oid, replay } of opts.plan.tables) {
+    const table = catalogByOid.get(oid);
+    if (!table) throw new Error(`OID ${oid} is missing from the target catalog`);
+    if (!replay.length) continue;
+    if (!table.pkColumns?.length || !table.bucketing || table.pkHasGenerated) {
+      throw new Error(`rows replay for ${qualified(table.schema, table.name)} requires a non-generated primary key and bucketing`);
+    }
+    // 大字段按列哈希拆出去的点(.big)还没有回放实现,不能装作读过
+    if (replay.some(({ big }) => big)) throw new Error("points with column-hash (.big) files are not supported by this replay");
+  }
+  opts.signal?.throwIfAborted();
   const dir = await mkdtemp(join(tmpdir(), "backupdrill-replay-"));
   const cleanup = () => rm(dir, { recursive: true, force: true });
   const forget = onInterrupt(cleanup);
+  let forgetCaller = () => {};
   try {
     const psql = await openPsql(opts.psqlBin, opts.databaseUrl, join(dir, "pg_service.conf"));
     const { send, query, barrier, signal } = psql;
+    const stopForCaller = () => psql.child.kill("SIGTERM");
+    if (opts.signal?.aborted) stopForCaller();
+    opts.signal?.addEventListener("abort", stopForCaller, { once: true });
+    forgetCaller = () => opts.signal?.removeEventListener("abort", stopForCaller);
+    let olderTarget = true;
     const listPath = join(dir, "restore.list");
     const listFile = (entries: TocEntry[]) => writeFile(listPath, entries.map((entry) => entry.line).join("\n") + "\n");
     const offline = async (args: string[]) => {
@@ -344,7 +388,9 @@ export async function replayChain(opts: {
     const ddl = async (path: string, entries: TocEntry[], args: string[] = []) => {
       if (!entries.length) return "";
       await listFile(entries);
-      return withoutUnknownSettings(withoutRestrictWrapper(await offline(["--no-owner", "--no-privileges", ...args, "-L", listPath, "-f", "-", "--", path])));
+      const script = withoutRestrictWrapper(await offline(["--no-owner", "--no-privileges", ...args, "-L", listPath, "-f", "-", "--", path]));
+      // PG17 起才有 transaction_timeout;17+ 的目标上保留它(=0),角色或库设了非零值时长事务不会被中途杀掉
+      return olderTarget ? withoutUnknownSettings(script) : script;
     };
     async function step<T>(name: string, run: () => Promise<T>): Promise<T> {
       try {
@@ -410,10 +456,12 @@ export async function replayChain(opts: {
             then (select system_identifier::text from pg_control_system()) end,
           'version', current_setting('server_version_num')::int, 'encoding', current_setting('server_encoding'),
           'schemas', array(select nspname from pg_namespace),
-          'views', array(select oid::int8 from pg_class where relkind = 'm'))`)) as TargetIdentity & {
-          version: number; encoding: string; schemas: string[]; views: number[];
+          'views', array(select oid::int8 from pg_class where relkind = 'm'),
+          'sequences', array(select oid::int8 from pg_class where relkind = 'S'))`)) as TargetIdentity & {
+          version: number; encoding: string; schemas: string[]; views: number[]; sequences: number[];
         };
         identity = { databaseOid: info.databaseOid, systemIdentifier: info.systemIdentifier };
+        olderTarget = info.version < 170000;
         if (Math.floor(info.version / 10000) !== Math.floor(opts.targetCatalog.serverVersionNum / 10000)) {
           throw new Error("the target PostgreSQL major version differs from the source; restore the baseline instead");
         }
@@ -440,7 +488,7 @@ export async function replayChain(opts: {
         // 删除桶号是对主键文本取哈希,文本格式要和导出端一致:bytea 的文本还取决于源库的 bytea_output
         await send(`\nSET DateStyle = 'ISO';\nSET IntervalStyle = 'postgres';\nSET extra_float_digits = 3;\n` +
           `SET TIME ZONE ${literal(opts.targetCatalog.timezone)};\nSET lc_monetary = ${literal(opts.targetCatalog.lcMonetary)};\n` +
-          `SET bytea_output = ${literal(sourceByteaOutput(opts.targetCatalog.sessionSettings))};\n`);
+          `SET bytea_output = ${literal(byteaOutput)};\n`);
       });
       // CHECK 在回放期间去掉、最后装回。定义不从目录(工件)的文本里取:直接读目标库里刚由结构快照(受 \restrict 保护)
       // 建出来的约束,存进临时表,删和装都用服务端的动态 SQL,工件文本不进 psql。只有 pre-data 里内联的(已验证的)CHECK;
@@ -530,12 +578,10 @@ END $bd$;
       for (const planned of opts.plan.tables) {
         const table = catalog.get(planned.oid)!;
         const relation = qualified(table.schema, table.name);
-        for (const { point, rows, pk, big } of planned.replay) {
+        for (const { point, rows, pk } of planned.replay) {
           await step(`replaying rows at ${point} for ${relation}`, async () => {
-            const { pkColumns, bucketing } = table;
-            if (!pkColumns?.length || !bucketing || table.pkHasGenerated) throw new Error("rows replay requires a non-generated primary key and bucketing");
-            // 大字段按列哈希拆出去的点(.big)还没有回放实现,不能装作读过
-            if (big) throw new Error("points with column-hash (.big) files are not supported by this replay");
+            const pkColumns = table.pkColumns!;
+            const bucketing = table.bucketing!;
             const keys = columnList(pkColumns);
             const cols = columnList(rows.columns);
             // 会话的 search_path 只有 pg_catalog,扩展类型(ltree、citext 等)的 = 不在里面。按主键索引的 btree 等号逐列比较,
@@ -614,9 +660,11 @@ END $bd$;
         // setval 不随回滚撤销:只许设置这次回放自己建出来的序列(pg_class 行由本事务写入),目标库原有的序列一个都不碰
         if (records.length) {
           const names = records.map(({ qualified }) => `${literal(qualified)}::pg_catalog.regclass`).join(", ");
+          // 开事务时记下的既有序列在本进程里,工件里的 SQL 改不到;既有序列的目录行在回放中被改过(比如 GRANT)也照样排除
           const outside = await query(`select count(*) from unnest(ARRAY[${names}]) r(oid)
             left join pg_catalog.pg_class c on c.oid = r.oid and c.relkind = 'S'
               and c.xmin = pg_catalog.xid(pg_catalog.pg_current_xact_id())
+              and not (c.oid = any (${literal(`{${target.sequences.join(",")}}`)}::pg_catalog.oid[]))
             where c.oid is null`);
           if (outside !== "0") throw new Error("sequences.sql names a sequence that this replay did not create");
         }
@@ -655,6 +703,7 @@ END $bd$;
       throw error;
     }
   } finally {
+    forgetCaller();
     forget();
     await cleanup();
   }

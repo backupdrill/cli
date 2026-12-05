@@ -45,7 +45,7 @@ function manifest() {
 function catalog() {
   return {
     timezone: "UTC", lcMonetary: "C", datcollate: "C", datctype: "C", serverVersionNum: 170006,
-    sessionSettings: "DateStyle=ISO;IntervalStyle=postgres",
+    sessionSettings: JSON.stringify({ timezone: "UTC", dateStyle: "ISO, MDY", intervalStyle: "postgres", byteaOutput: "hex" }),
     tables: [{
       oid: 10, schema: "public", name: "items", relkind: "r", relpersistence: "p",
       relfilenode: "42", dataBytes: 1, pkColumns: ["id"], pkHasGenerated: false,
@@ -198,6 +198,10 @@ test("目录的每个必填字段拒绝缺失和错型,检查枚举和十进制�
     const input = catalog();
     input.tables[0][key] = value;
     assertMalformed(parseCatalog, input, `tables[0].${key}`);
+  }
+  // 会话设置必须是 worker 的 JSON 格式并记下 bytea_output:回放要用它算删除桶号
+  for (const sessionSettings of ["DateStyle=ISO;IntervalStyle=postgres", "{}", "[]", JSON.stringify({ byteaOutput: "base64" })]) {
+    assertMalformed(parseCatalog, { ...catalog(), sessionSettings }, "sessionSettings");
   }
   const bucketing = fixture.tables[0].bucketing;
   bucketing.kind = "unknown";

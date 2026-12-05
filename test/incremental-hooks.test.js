@@ -119,7 +119,8 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
       await t.test("a tap or mode callback that fails never fails the backup", async () => {
         for (const incremental of [
           { snapshotId: "00000003-0000000F-1", tap: () => { throw new Error("tap broke"); }, onDumpMode: () => { throw new Error("mode broke"); } },
-          { snapshotId: "00000003-0000000F-1", tap: async () => { throw new Error("async tap broke"); } },
+          { snapshotId: "00000003-0000000F-1", tap: async () => { throw new Error("async tap broke"); },
+            onDumpMode: async () => { throw new Error("async mode broke"); } },
         ]) {
           const mem = memoryStore();
           const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url }, { store: mem.store, incremental });
@@ -148,4 +149,18 @@ test("a tap that falls behind is cut off on its own; the dump keeps flowing", as
   assert.match((await failed).message, /fell more than \d+ bytes behind/);
   assert.ok(tap.destroyed);
   feedTap(tap, chunk); // 断开之后再喂也不抛错
+
+  // 最后一块就越界时也要断开:写进去之后再算积压,不等下一块
+  const last = new PassThrough();
+  last.on("error", () => {});
+  feedTap(last, Buffer.alloc(TAP_BUFFER_LIMIT + 1));
+  assert.ok(last.destroyed);
+});
+
+test("pgDumpConnection refuses URLs that would point pg_dump somewhere else", async () => {
+  const { pgDumpConnection } = await import("../dist/lib.js");
+  assert.throws(() => pgDumpConnection("postgresql://u:p@db.example.com:5432/postgres?hostaddr=10.0.0.1"));
+  assert.throws(() => pgDumpConnection("postgresql://u:p@db.example.com:5432/postgres?service=other"));
+  const ok = pgDumpConnection("postgresql://u:secret@db.example.com:5432/postgres");
+  assert.ok(!ok.args.join(" ").includes("secret"), "the password never reaches argv");
 });

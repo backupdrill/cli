@@ -34,7 +34,7 @@ function full(i, oid, reason) {
 function makeCatalog(oids) {
   return {
     timezone: "UTC", lcMonetary: "C", datcollate: "C", datctype: "C", serverVersionNum: 170006,
-    sessionSettings: "DateStyle=ISO;IntervalStyle=postgres",
+    sessionSettings: JSON.stringify({ timezone: "UTC", dateStyle: "ISO, MDY", intervalStyle: "postgres", byteaOutput: "hex" }),
     tables: oids.map((oid) => ({
       oid, schema: "public", name: oid === 10 ? "items" : `items_${oid}`,
       relkind: "r", relpersistence: "p", relfilenode: String(oid), dataBytes: 42,

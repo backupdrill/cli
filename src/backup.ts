@@ -181,7 +181,7 @@ export interface IncrementalHooks {
    * 不施加背压:积压超过 TAP_BUFFER_LIMIT 就单独断开副本(带错结束),备份照常完成,这份副本作废。
    * 调用方的回调抛错或返回失败的 Promise 也只作废副本,不影响备份
    */
-  tap?: (copy: Readable) => void | Promise<void>;
+  tap?: (copy: Readable) => void;
   /** 主 dump 最终导入了这个快照(snapshot),还是回退成了普通导出(plain,这份全量不能入链,PRD §3.2) */
   onDumpMode?: (mode: "snapshot" | "plain") => void;
 }
@@ -197,29 +197,32 @@ function openTap(hooks: IncrementalHooks | undefined): PassThrough | undefined {
   copy.on("error", () => {});
   const fail = (error: unknown) => copy.destroy(error instanceof Error ? error : new Error(String(error)));
   try {
-    Promise.resolve(hooks.tap(copy)).catch(fail);
+    // 类型是 void,但调用方传 async 函数 TS 也放行:返回的失败 Promise 必须在这里接住
+    Promise.resolve(hooks.tap(copy) as unknown).catch(fail);
   } catch (error) {
     fail(error);
   }
   return copy;
 }
 
-/** 把一块主 dump 字节交给副本;积压超限就只断开副本 */
+/** 把一块主 dump 字节交给副本;写进去之后连同可读端的缓冲一起算积压,超限就只断开副本(最后一块也算) */
 export function feedTap(tap: PassThrough | undefined, chunk: Buffer): void {
   if (!tap || tap.destroyed) return;
-  if (tap.writableLength > TAP_BUFFER_LIMIT) {
-    tap.destroy(new Error(`the incremental tap fell more than ${TAP_BUFFER_LIMIT} bytes behind the dump`));
-    return;
-  }
   tap.write(chunk);
+  if (tap.writableLength + tap.readableLength > TAP_BUFFER_LIMIT) {
+    tap.destroy(new Error(`the incremental tap fell more than ${TAP_BUFFER_LIMIT} bytes behind the dump`));
+  }
 }
 
 /** 通知调用方 dump 的模式;回调出错只记一句,不能打断备份和 Auth 的收尾 */
 function notifyDumpMode(hooks: IncrementalHooks | undefined, mode: "snapshot" | "plain"): void {
-  try {
-    hooks?.onDumpMode?.(mode);
-  } catch (error) {
+  const warn = (error: unknown) =>
     log.warn(`The incremental backup hook failed (${shortReason(error)}); the backup itself is unaffected.`);
+  try {
+    // 和 tap 一样:async 回调的失败 Promise 也要接住,否则未处理的 rejection 会让进程退出
+    Promise.resolve(hooks?.onDumpMode?.(mode) as unknown).catch(warn);
+  } catch (error) {
+    warn(error);
   }
 }
 
@@ -229,6 +232,8 @@ function notifyDumpMode(hooks: IncrementalHooks | undefined, mode: "snapshot" | 
  * 先改写 SSL 再拆密码,密码经 PGPASSWORD 交给 libpq;环境剔除改写目标/身份的 PG* 变量,pg_dump 只认 --dbname 里的 URL(TLS 策略等保留)
  */
 export function pgDumpConnection(databaseUrl: string): { args: string[]; env: NodeJS.ProcessEnv } {
+  // 和 runBackup 入口同一道检查:URL 里的 host/hostaddr/service 等会让 pg_dump 连到和调用方核对过的不同的库
+  assertNoHostOverride(databaseUrl);
   const { url, env } = credentialSafeDbArgs(dumpUrlFor(databaseUrl));
   return {
     args: ["--dbname", url],

@@ -847,6 +847,9 @@ export function splitPostDataList(listing: string): { indexBuilds: string[]; res
 }
 
 /** 不连库的 pg_restore(--list、-f - 出 SQL),整段收集 stdout。只用于目录和 DDL 这类小输出。 */
+/** pgRestoreOutput 读进内存的上限(字符);导出给测试 */
+export const PG_RESTORE_OUTPUT_LIMIT = 384 * 1024 * 1024;
+
 export function pgRestoreOutput(
   bin: string,
   args: string[],
@@ -868,15 +871,34 @@ export function pgRestoreOutput(
     proc.once("close", () => opts.signal?.removeEventListener("abort", stopOnAbort));
     let stdout = "";
     let stderr = "";
+    let tooLarge = false;
     // 按流解码:一个多字节字符可能被拆在两块里,逐块 toString 会把它解坏(schema 名里的中文就会对不上)
     proc.stdout.setEncoding("utf8");
     proc.stderr.setEncoding("utf8");
-    proc.stdout.on("data", (d: string) => (stdout += d));
-    proc.stderr.on("data", (d: string) => (stderr += d));
+    // 归档来自客户的桶:输出拼成一个字符串,超过 V8 的字符串上限会在事件回调里抛错、带走整个进程。
+    // 正常的目录和结构脚本远小于这个上限,超了就停掉这一次,报成这次恢复的错误
+    proc.stdout.on("data", (d: string) => {
+      if (tooLarge) return;
+      if (stdout.length + d.length > PG_RESTORE_OUTPUT_LIMIT) {
+        tooLarge = true;
+        stdout = "";
+        proc.kill("SIGKILL");
+        return;
+      }
+      stdout += d;
+    });
+    // 调用方只看第一条错误,留开头就够
+    proc.stderr.on("data", (d: string) => {
+      if (stderr.length < 64 * 1024) stderr += d;
+    });
     proc.on("error", (error) =>
       reject(new Error(`${bin} failed to start: ${(error as NodeJS.ErrnoException).code ?? error.message}`))
     );
-    proc.on("close", (code) => resolve({ code, stdout, stderr }));
+    proc.on("close", (code) =>
+      tooLarge
+        ? reject(new Error(`${bin} output is larger than ${PG_RESTORE_OUTPUT_LIMIT} characters; refusing to read it`))
+        : resolve({ code, stdout, stderr })
+    );
   });
 }
 
