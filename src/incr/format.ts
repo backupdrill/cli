@@ -123,7 +123,8 @@ function requireArray(value: unknown, path: string): unknown[] {
 }
 
 function requireName(value: unknown, path: string): asserts value is string {
-  if (typeof value !== "string" || !value) malformed(path, "a nonempty string");
+  // 名字会被引号包好拼进回放的 SQL;NUL 在 PostgreSQL 的名字和文本里都不可能出现,出现就是坏工件
+  if (typeof value !== "string" || !value || value.includes("\0")) malformed(path, "a nonempty string without NUL");
 }
 
 function pathSegment(value: unknown, path: string): void {

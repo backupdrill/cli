@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { deleteBucketSql, parseCatalog, planRestore, replayChain } from "../dist/lib.js";
-import { extractCopyData, parseTocLine } from "../dist/incr/replay.js";
+import { extractCopyData, parseSequenceFile, parseTocLine } from "../dist/incr/replay.js";
 import { quoteIdent } from "../dist/restore-engine.js";
 
 test("删除桶 SQL 与 worker 的文本契约一致", () => {
@@ -310,8 +311,59 @@ process.exitCode = restored.status || (args.includes("-a") ? 71 : 0);
       const items = opts.targetCatalog.tables.find(({ name }) => name === "renamed items");
       const delta = plan.tables.find(({ oid }) => oid === items.oid).replay[0];
       Object.assign(delta.rows, await save(`${root}/point-1/bad-check.copy.gz`, gzipSync(`${u(1)}\t-5\tbad\n${u(3)}\t11\tgood\n`)));
-      await assert.rejects(replayChain({ ...opts, plan }), /restoring CHECK "units_valid" on "public"\."renamed items".*violates a validated CHECK/);
+      await assert.rejects(replayChain({ ...opts, plan }), /restoring CHECK constraints.*violates the validated CHECK constraint units_valid on public\."renamed items"/);
       await assertEmpty();
+    });
+
+    // 下面几条模拟客户改过自己桶里的工件:工件一律不可信,psql 元命令(\!)不能执行,工件里的 SQL 文本不能拼进语句
+    const pwned = join(dir, "pwned");
+    const assertNoSideEffects = async () => {
+      assert.equal(existsSync(pwned), false, "a psql meta-command from an artifact ran on the worker");
+      await assertEmpty();
+    };
+    await t.test("恶意序列文件:夹带 \\! 元命令时中止且没有副作用", async () => {
+      const sequencesRef = await save(`${root}/point-1/evil-sequences-1.sql`,
+        `SELECT pg_catalog.setval('public.example_seq', 1, true);\n\\! touch ${pwned}\n`);
+      await assert.rejects(replayChain({ ...opts, sequencesRef }), /restoring sequences: sequences\.sql line 2 is not a plain setval record/);
+      await assertNoSideEffects();
+    });
+    await t.test("恶意序列文件:setval 后面接 SQL 时中止且没有副作用", async () => {
+      const sequencesRef = await save(`${root}/point-1/evil-sequences-2.sql`,
+        `SELECT pg_catalog.setval('public.example_seq', 1, true); DROP TABLE public.events;\n`);
+      await assert.rejects(replayChain({ ...opts, sequencesRef }), /restoring sequences: sequences\.sql line 1 is not a plain setval record/);
+      await assertNoSideEffects();
+    });
+    await t.test("恶意结构快照:pg_restore 输出里夹带 \\! 元命令时被 \\restrict 拦下并中止", async () => {
+      // 把元命令插在 pg_restore 自己的 \unrestrict 之前,模拟 CVE-2025-8714 那类工件:不靠我们去掉的包装行也要拦住
+      const wrapper = join(dir, "pg-restore-evil.mjs");
+      await writeFile(wrapper, `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { encoding: "utf8", maxBuffer: 1 << 30 });
+let out = restored.stdout;
+if (args.includes("--section=pre-data")) out = out.replace(/^(\\\\unrestrict \\S+)$/m, ${JSON.stringify(`\\! touch ${pwned}\n`)} + "$1");
+process.stdout.write(out);
+process.stderr.write(restored.stderr);
+process.exitCode = restored.status;
+`, { mode: 0o700 });
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /restoring pre-data: psql exited \(3\).*restrict/i);
+      await assertNoSideEffects();
+    });
+    await t.test("恶意目录:CHECK 文本夹带 ); 加语句时不被执行,回放照常", async () => {
+      // CHECK 的定义取自目标库里由结构快照建出的约束,目录里的文本根本不进 psql;夹带的语句一旦执行就会在服务器上留下文件
+      const targetCatalog = structuredClone(opts.targetCatalog);
+      const items = targetCatalog.tables.find(({ name }) => name === "renamed items");
+      items.checks[0].def = "CHECK (units >= 0)); COPY (SELECT 1) TO PROGRAM 'touch /tmp/pwned-check'; --";
+      assert.deepEqual(await replayChain({ ...opts, targetCatalog, commit: false }), { tablesLoaded: 5, rowsReplayed: 6 });
+      await assert.rejects(run("docker", ["exec", id, "test", "-e", "/tmp/pwned-check"]));
+      await assertNoSideEffects();
+    });
+    await t.test("恶意目录:CHECK 名字和结构快照对不上时中止且没有副作用", async () => {
+      const targetCatalog = structuredClone(opts.targetCatalog);
+      const items = targetCatalog.tables.find(({ name }) => name === "renamed items");
+      items.checks[0].name = "units_valid\"); DROP TABLE public.events; --";
+      await assert.rejects(replayChain({ ...opts, targetCatalog }), /setting aside CHECK constraints: the CHECK constraints in the schema archive do not match the catalog/);
+      await assertNoSideEffects();
     });
     await t.test("commit=false 执行完整回放后回滚", async () => {
       assert.deepEqual(await replayChain({ ...opts, commit: false }), { tablesLoaded: 5, rowsReplayed: 6 });
@@ -343,6 +395,28 @@ process.exitCode = restored.status || (args.includes("-a") ? 71 : 0);
     if (id) await run("docker", ["rm", "-fv", id]);
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("序列文件只认写端的两种字面量写法,其他一律拒绝", () => {
+  assert.deepEqual(parseSequenceFile(""), []);
+  assert.deepEqual(parseSequenceFile("SELECT pg_catalog.setval('public.a_seq', 5, true);\n" +
+    "SELECT pg_catalog.setval('\"My\"\"S\".\"it''s\"', -9223372036854775808, false);\n" +
+    "SELECT pg_catalog.setval(E'public.\"a\\\\b\\nc''\"', 1, true);\n"), [
+    { qualified: "public.a_seq", value: "5", isCalled: true },
+    { qualified: '"My""S"."it\'s"', value: "-9223372036854775808", isCalled: false },
+    { qualified: 'public."a\\b\nc\'"', value: "1", isCalled: true },
+  ]);
+  for (const bad of [
+    "\\! touch /tmp/pwned\n",
+    "SELECT pg_catalog.setval('public.a', 1, true); DROP TABLE x;\n",
+    "SELECT pg_catalog.setval('public.a', 1, true);\n\\! id\n",
+    "SELECT pg_catalog.setval('public.a', 9223372036854775808, true);\n",
+    "SELECT pg_catalog.setval('a', 1, true);\n",
+    "SELECT pg_catalog.setval('public.a'')::regclass, 1, true); --', 1, true);\n",
+    "SELECT pg_catalog.setval(E'public.\\x41', 1, true);\n",
+    "\nSELECT pg_catalog.setval('public.a', 1, true);\n",
+    "select pg_catalog.setval('public.a', 1, true);\n",
+  ]) assert.throws(() => parseSequenceFile(bad), /sequences\.sql line \d/, JSON.stringify(bad));
 });
 
 test("SET transaction_timeout from a newer pg_restore is dropped so older targets accept the script", async () => {

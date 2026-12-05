@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -36,6 +36,35 @@ interface TocEntry {
  */
 export function withoutUnknownSettings(sql: string): string {
   return sql.replace(/^SET transaction_timeout = 0;\n/gm, "");
+}
+
+// 写端(worker point-data.ts)的格式:名字不含反斜杠和换行时写成 '…',否则写成 E'…' 并只转义 \\、\r、\n;单引号一律双写
+const SEQ_LINE = /^SELECT pg_catalog\.setval\((?:'((?:[^'\\\r\n]|'')*)'|E'((?:[^'\\\r\n]|''|\\[\\rn])*)'), (-?\d{1,19}), (true|false)\);$/;
+const SEQ_PART = String.raw`(?:"(?:[^"\0]|"")+"|[a-z_][a-z0-9_$]*)`;
+const SEQ_NAME = new RegExp(String.raw`^${SEQ_PART}\.${SEQ_PART}$`);
+
+/**
+ * 解析工件契约里的 sequences.sql(每行一条 setval,见接口文档)。只接受写端会写出的这一种格式:
+ * 名字是 quote_ident(schema).quote_ident(name),值在 bigint 范围内。原文从不送进 psql,
+ * 由调用方用解析出的字段重新生成语句;任何一行不符都抛错,回放随之中止。
+ */
+export function parseSequenceFile(text: string): Array<{ qualified: string; value: string; isCalled: boolean }> {
+  const out: Array<{ qualified: string; value: string; isCalled: boolean }> = [];
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  for (const [i, line] of lines.entries()) {
+    const match = SEQ_LINE.exec(line);
+    if (!match) throw new Error(`sequences.sql line ${i + 1} is not a plain setval record`);
+    const [, plain, escaped, digits, called] = match;
+    const name = plain !== undefined
+      ? plain.replace(/''/g, "'")
+      : escaped.replace(/''|\\[\\rn]/g, (token) => ({ "''": "'", "\\\\": "\\", "\\r": "\r", "\\n": "\n" })[token]!);
+    if (!SEQ_NAME.test(name)) throw new Error(`sequences.sql line ${i + 1} does not name a schema-qualified sequence`);
+    const value = BigInt(digits);
+    if (value < -(2n ** 63n) || value > 2n ** 63n - 1n) throw new Error(`sequences.sql line ${i + 1}: value out of range`);
+    out.push({ qualified: name, value: value.toString(), isCalled: called === "true" });
+  }
+  return out;
 }
 
 export function parseTocLine(line: string): TocEntry | null {
@@ -185,6 +214,11 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
   });
   const controller = new AbortController();
   const marker = `backupdrill-${randomUUID()}:`;
+  // 整个会话在 \restrict 之下运行(CVE-2025-8714 的防护):工件来自客户的桶,一律不可信;psql 的 \! 等
+  // 元命令能在 worker 上执行命令。第一行就进入受限模式,之后除了 \unrestrict <这把随机钥匙> 之外的元命令一律拒绝,
+  // 钥匙从不写出,工件里的任何文本都猜不到它。pg_restore 自带的 \restrict 包装不能嵌套(受限模式下再 \restrict 会报错),
+  // 所以 ddl() 去掉它们,由这一层统一保护。psql 不支持 \restrict(早于 17.6/16.10/15.14)时这一行就报错、回放中止,不会无保护地跑下去。
+  const restrictKey = randomUUID().replace(/-/g, "") + randomUUID().replace(/-/g, "");
   let reply: ((value: string | undefined) => void) | undefined;
   let inputFailed = false;
   const closed = childResult(child).then((result) => {
@@ -196,6 +230,7 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     if (line.startsWith(marker)) reply?.(line.slice(marker.length));
   });
   child.stdin.on("error", () => { inputFailed = true; });
+  child.stdin.write(`\\restrict ${restrictKey}\n`);
   const psqlError = async () => {
     const { code, spawnError, stderr } = await closed;
     return new Error(`psql ${spawnError ? `failed to start (${spawnError})` : `exited (${code ?? "signal"}): ${firstPsqlError(stderr)}`}`);
@@ -219,7 +254,8 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
   return {
     child, closed, send, psqlError, signal: controller.signal,
     // 每步等 psql 执行到标记再前进,管道里尚未执行完的 SQL 不能被误认为成功。
-    barrier: () => exchange(`\n\\echo ${marker}\n`),
+    // 用查询而不是 \echo 打标记:会话处于 \restrict 之下,不用任何元命令
+    barrier: () => exchange(`\nselect '${marker}';\n`),
     query: (sql: string) => exchange(`\nselect '${marker}' || (${sql})::text;\n`),
   };
 }
@@ -365,7 +401,6 @@ export async function replayChain(opts: {
         return { path, entries: await list(path), post: await list(path, ["--section=post-data"]) };
       });
 
-      const checks = opts.targetCatalog.tables.flatMap((table) => table.checks.map((check) => ({ table, check })));
       // 内联 CHECK 被重新建立,外键也可能延后。等约束全部就位再还原注释,不用拆 TOC 里的名字。
       const constraintComments = schema.entries.filter(({ type, description }) => type === "COMMENT" && description.includes(" CONSTRAINT "));
       const removed = new Set(constraintComments.map(({ id }) => id));
@@ -381,11 +416,37 @@ export async function replayChain(opts: {
         await send(`\nSET DateStyle = 'ISO';\nSET IntervalStyle = 'postgres';\nSET extra_float_digits = 3;\n` +
           `SET TIME ZONE ${literal(opts.targetCatalog.timezone)};\nSET lc_monetary = ${literal(opts.targetCatalog.lcMonetary)};\n`);
       });
-      for (const { table, check } of checks) {
-        const relation = qualified(table.schema, table.name);
-        await step(`dropping CHECK ${quoteIdent(check.name)} on ${relation}`, () =>
-          send(`ALTER TABLE ONLY ${relation} DROP CONSTRAINT IF EXISTS ${quoteIdent(check.name)};\n`));
-      }
+      // CHECK 在回放期间去掉、最后装回。定义不从目录(工件)的文本里取:直接读目标库里刚由结构快照(受 \restrict 保护)
+      // 建出来的约束,存进临时表,删和装都用服务端的动态 SQL,工件文本不进 psql。只有 pre-data 里内联的(已验证的)CHECK;
+      // 源库里 NOT VALID 的 CHECK 在 post-data 里,按归档原样以 NOT VALID 装上,不经过这里。
+      // CHECK 在回放期间去掉、最后装回。定义不从目录(工件)的文本里取:直接读目标库里刚由结构快照(受 \restrict 保护)
+      // 建出来的约束,存进临时表,删和装都用服务端的动态 SQL,目录里的 CHECK 文本从不进 psql。
+      // 只处理目录里的表和 pre-data 里内联的已验证 CHECK;NOT VALID 的 CHECK 在 post-data 里,按归档原样装上。
+      // 托管恢复的目标库还有 Supabase 自己的表(auth、storage 等),范围必须限定在目录里的表。
+      await step("setting aside CHECK constraints", async () => {
+        const tables = opts.targetCatalog.tables.map((table) => `${literal(qualified(table.schema, table.name))}::pg_catalog.regclass`);
+        await send(`CREATE TEMP TABLE pg_temp._bd_checks ON COMMIT DROP AS
+  SELECT c.conrelid, c.conname, pg_catalog.pg_get_expr(c.conbin, c.conrelid) AS expr, c.connoinherit
+    FROM pg_catalog.pg_constraint c
+   WHERE c.contype = 'c' AND c.convalidated AND c.conislocal AND c.coninhcount = 0
+     AND c.conrelid = ANY (ARRAY[${tables.join(", ") || "NULL"}]::pg_catalog.regclass[]);
+`);
+        // 目录和结构快照来自同一个点;两边的已验证 CHECK 对不上,说明工件被改过或不完整,不往下猜
+        const restored = JSON.parse(await query(`select coalesce(json_agg(json_build_array(n.nspname, r.relname, k.conname)), '[]')
+          from pg_temp._bd_checks k join pg_catalog.pg_class r on r.oid = k.conrelid join pg_catalog.pg_namespace n on n.oid = r.relnamespace`)) as string[][];
+        const expected = opts.targetCatalog.tables.flatMap((table) =>
+          table.checks.filter(({ validated }) => validated).map(({ name }) => [table.schema, table.name, name]));
+        const canonical = (rows: string[][]) => rows.map((row) => JSON.stringify(row)).sort().join("\n");
+        if (canonical(restored) !== canonical(expected)) {
+          throw new Error("the CHECK constraints in the schema archive do not match the catalog");
+        }
+        await send(`DO $bd$ DECLARE c record; BEGIN
+  FOR c IN SELECT * FROM pg_temp._bd_checks LOOP
+    EXECUTE pg_catalog.format('ALTER TABLE ONLY %s DROP CONSTRAINT %I', c.conrelid::pg_catalog.regclass, c.conname);
+  END LOOP;
+END $bd$;
+`);
+      });
 
       await step("restoring primary keys", async () => {
         const entries = schema.post.filter((entry) => entry.type === "CONSTRAINT" || entry.type === "CHECK CONSTRAINT");
@@ -403,7 +464,6 @@ export async function replayChain(opts: {
             pks.delete(key);
             removed.add(entry.id);
           }
-          if (kind === "CHECK" && checks.some(({ table: t, check }) => tableKey(t) === key && check.name === constraint)) removed.add(entry.id);
         }
         for (const [key, pk] of pks) {
           const [s, n] = key.split("\0");
@@ -490,23 +550,27 @@ export async function replayChain(opts: {
           // 异常块是子事务,加外键失败后仍能在同一个回放事务里降为 NOT VALID。
           send(`DO ${literal(`BEGIN EXECUTE ${literal(fk.statement)}; EXCEPTION WHEN foreign_key_violation THEN EXECUTE ${literal(notValidStatement(fk.statement))}; END;`)};\n`));
       }
-      for (const { table, check } of checks) {
-        const relation = qualified(table.schema, table.name);
-        await step(`restoring CHECK ${quoteIdent(check.name)} on ${relation}`, async () => {
-          const def = /^CHECK\s*\(([\s\S]*)\)(\s+NO INHERIT)?(?:\s+NOT VALID)?$/i.exec(check.def);
-          if (!def) throw new Error("invalid CHECK definition in the target catalog");
-          const [, expression, noInherit = ""] = def;
-          const violates = await query(`select exists (select 1 from only ${relation} where not (${expression}))`);
-          if (violates === "true" && check.validated) throw new Error("restored data violates a validated CHECK constraint");
-          await send(`ALTER TABLE ONLY ${relation} ADD CONSTRAINT ${quoteIdent(check.name)} CHECK (${expression})${noInherit}${check.validated ? "" : " NOT VALID"};\n`);
-        });
-      }
+      await step("restoring CHECK constraints", () => send(`DO $bd$ DECLARE c record; bad boolean; BEGIN
+  FOR c IN SELECT * FROM pg_temp._bd_checks ORDER BY conrelid, conname LOOP
+    EXECUTE pg_catalog.format('SELECT EXISTS (SELECT 1 FROM ONLY %s WHERE NOT (%s))', c.conrelid::pg_catalog.regclass, c.expr) INTO bad;
+    IF bad THEN
+      RAISE EXCEPTION 'restored data violates the validated CHECK constraint % on %', c.conname, c.conrelid::pg_catalog.regclass;
+    END IF;
+    EXECUTE pg_catalog.format('ALTER TABLE ONLY %s ADD CONSTRAINT %I CHECK (%s)%s', c.conrelid::pg_catalog.regclass, c.conname, c.expr,
+      CASE WHEN c.connoinherit THEN ' NO INHERIT' ELSE '' END);
+  END LOOP;
+END $bd$;
+`));
       await step("restoring constraint comments", async () => {
         await send(await ddl(schema.path, constraintComments));
       });
       await step("restoring sequences", async () => {
         const path = await opts.inputs.localPath(opts.sequencesRef);
-        for await (const chunk of createReadStream(path, { signal })) await send(chunk);
+        // 序列文件来自客户的桶:不把原文送进 psql,解析成 (序列名, bigint, bool) 后自己生成语句,格式不符就中止
+        const text = await readFile(path, "utf8");
+        for (const record of parseSequenceFile(text)) {
+          await send(`SELECT pg_catalog.setval(${literal(record.qualified)}::pg_catalog.regclass, ${record.value}, ${record.isCalled});\n`);
+        }
       });
       const views = await step("finding materialized views", async () =>
         JSON.parse(await query(materializedViewsSql(target.views))) as Array<{ schema: string; name: string }>);
