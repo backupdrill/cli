@@ -178,12 +178,16 @@ export interface IncrementalHooks {
   /**
    * 主 dump 字节流的副本(和上传的是同一批字节、同样的顺序),调用方用来在途解析真值,不落盘、不多读源库。
    * 每次尝试导出都会调用一次;那次失败时交出去的流会带错结束,只有最后一次成功的那份算数。
-   * 不施加背压:调用方必须消费得比上传快(pg_restore 解析每秒数百 MB,远快于网络)
+   * 不施加背压:积压超过 TAP_BUFFER_LIMIT 就单独断开副本(带错结束),备份照常完成,这份副本作废。
+   * 调用方的回调抛错或返回失败的 Promise 也只作废副本,不影响备份
    */
-  tap?: (copy: Readable) => void;
+  tap?: (copy: Readable) => void | Promise<void>;
   /** 主 dump 最终导入了这个快照(snapshot),还是回退成了普通导出(plain,这份全量不能入链,PRD §3.2) */
   onDumpMode?: (mode: "snapshot" | "plain") => void;
 }
+
+/** 副本流最多积压这么多字节;调用方的解析掉队时宁可丢掉副本,也不能让 worker 内存跟着整份 dump 涨 */
+export const TAP_BUFFER_LIMIT = 64 * 1024 * 1024;
 
 /** 给一次主 dump 尝试开一个副本流;没有钩子时返回 undefined */
 function openTap(hooks: IncrementalHooks | undefined): PassThrough | undefined {
@@ -191,8 +195,45 @@ function openTap(hooks: IncrementalHooks | undefined): PassThrough | undefined {
   const copy = new PassThrough();
   // 副本那一侧出错不能连累备份本身:错误只交给调用方自己的消费者
   copy.on("error", () => {});
-  hooks.tap(copy);
+  const fail = (error: unknown) => copy.destroy(error instanceof Error ? error : new Error(String(error)));
+  try {
+    Promise.resolve(hooks.tap(copy)).catch(fail);
+  } catch (error) {
+    fail(error);
+  }
   return copy;
+}
+
+/** 把一块主 dump 字节交给副本;积压超限就只断开副本 */
+export function feedTap(tap: PassThrough | undefined, chunk: Buffer): void {
+  if (!tap || tap.destroyed) return;
+  if (tap.writableLength > TAP_BUFFER_LIMIT) {
+    tap.destroy(new Error(`the incremental tap fell more than ${TAP_BUFFER_LIMIT} bytes behind the dump`));
+    return;
+  }
+  tap.write(chunk);
+}
+
+/** 通知调用方 dump 的模式;回调出错只记一句,不能打断备份和 Auth 的收尾 */
+function notifyDumpMode(hooks: IncrementalHooks | undefined, mode: "snapshot" | "plain"): void {
+  try {
+    hooks?.onDumpMode?.(mode);
+  } catch (error) {
+    log.warn(`The incremental backup hook failed (${shortReason(error)}); the backup itself is unaffected.`);
+  }
+}
+
+/**
+ * pg_dump 子进程的连接参数,主 dump 和调用方自己起的 pg_dump(增量备份的结构导出)共用这一份:
+ * Supabase 主机才改写成 sslmode=verify-full + sslrootcert=<打包CA临时文件>;凭据不进 argv(D6,argv 对同机任何进程的 `ps` 可见),
+ * 先改写 SSL 再拆密码,密码经 PGPASSWORD 交给 libpq;环境剔除改写目标/身份的 PG* 变量,pg_dump 只认 --dbname 里的 URL(TLS 策略等保留)
+ */
+export function pgDumpConnection(databaseUrl: string): { args: string[]; env: NodeJS.ProcessEnv } {
+  const { url, env } = credentialSafeDbArgs(dumpUrlFor(databaseUrl));
+  return {
+    args: ["--dbname", url],
+    env: libpqChildEnv(env, process.env, { supabaseHost: isSupabaseHost(databaseUrl), urlSslMode: urlSslModeOf(url) }),
+  };
 }
 
 /**
@@ -226,7 +267,7 @@ async function streamPgDump(opts: {
       if (bytes === 0) opts.onFirstByte?.();
       hash.update(chunk);
       bytes += chunk.length;
-      opts.tap?.write(chunk);
+      feedTap(opts.tap, chunk);
       if (opts.maxBytes !== undefined && bytes > opts.maxBytes) {
         cb(new AuthDumpTooLarge(`archive is larger than ${opts.maxBytes} bytes`));
         return;
@@ -241,19 +282,8 @@ async function streamPgDump(opts: {
   // pg_dump(libpq):Supabase 主机才改写成 sslmode=verify-full + sslrootcert=<打包CA临时文件>
   // 凭据不进 argv(D6):argv 对同机任何进程的 `ps` 可见。与恢复路径同一个函数——
   // 先改写 SSL 再拆密码,密码经 PGPASSWORD 交给 libpq
-  const { url: dumpDbUrl, env: credentialEnv } = credentialSafeDbArgs(dumpUrlFor(opts.databaseUrl));
-  const dump = spawn(
-    opts.pgDumpBin,
-    [...opts.args, "--dbname", dumpDbUrl],
-    // 环境剔除改写目标/身份的 PG* 变量:pg_dump 只认 --dbname 里的 URL(TLS 策略等保留)
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: libpqChildEnv(credentialEnv, process.env, {
-        supabaseHost: isSupabaseHost(opts.databaseUrl),
-        urlSslMode: urlSslModeOf(dumpDbUrl),
-      }),
-    }
-  );
+  const connection = pgDumpConnection(opts.databaseUrl);
+  const dump = spawn(opts.pgDumpBin, [...opts.args, ...connection.args], { stdio: ["ignore", "pipe", "pipe"], env: connection.env });
   // 调用方要求停下(例如主 dump 失败了、或 Auth 等太久):杀掉 pg_dump,并直接中止上传和数据流——
   // pg_dump 可能早已退出、卡住的是上传,只杀进程停不下来
   let upload: DumpUpload | null = null;
@@ -323,7 +353,7 @@ async function streamPgDump(opts: {
     const finished = Promise.all([dumpDone, upload.done]);
     finished.catch(() => {}); // 被叫停后它可能才失败,不能变成没人接的 rejection
     await Promise.race([finished, stopped]);
-    opts.tap?.end();
+    if (opts.tap && !opts.tap.destroyed) opts.tap.end();
   } catch (error) {
     opts.tap?.destroy(error instanceof Error ? error : new Error(String(error)));
     dumpDone.catch(() => {}); // 没走到 Promise.all 时,被杀的 pg_dump 的退出也得有人接住
@@ -560,14 +590,14 @@ async function dumpWithAuth(
     if (!mainStarted) {
       log.warn(`The database dump couldn't start alongside the Auth export (${shortReason(error)}); dumping it the usual way.`);
       const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks);
-      hooks?.onDumpMode?.("plain");
+      notifyDumpMode(hooks, "plain");
       return { main: plain, auth: authNotDone(mode, "snapshot_unavailable") };
     }
     throw error;
   }
 
   clearTimeout(mainStartWatchdog);
-  hooks?.onDumpMode?.("snapshot");
+  notifyDumpMode(hooks, "snapshot");
   // 主 dump 已经完成:Auth 两张表通常几秒就导完。万一那边卡住,最多再等这么久就放弃,
   // 不能让整份备份(以及 worker 的串行队列)陪着它挂住。到点就立刻判失败往下走,
   // 不再等 authRun 收尾——卡住的可能正是它
@@ -702,13 +732,13 @@ async function dumpUnderCallerSnapshot(
       endOnlyOnSuccess: true,
       boundedCleanup: true,
     });
-    hooks.onDumpMode?.("snapshot");
+    notifyDumpMode(hooks, "snapshot");
     return result;
   } catch (error) {
     if (started) throw error;
     log.warn(`The database dump couldn't import the incremental snapshot (${shortReason(error)}); dumping it the usual way.`);
     const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks);
-    hooks.onDumpMode?.("plain");
+    notifyDumpMode(hooks, "plain");
     return plain;
   }
 }

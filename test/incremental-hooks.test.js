@@ -9,6 +9,7 @@ import pg from "pg";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { runBackup } from "../dist/backup.js";
 import { sql, startPostgres } from "./auth-fixtures.js";
 
@@ -115,6 +116,18 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
         assert.equal(createHash("sha256").update(results.at(-1)).digest("hex"), manifest.dump.sha256);
       });
 
+      await t.test("a tap or mode callback that fails never fails the backup", async () => {
+        for (const incremental of [
+          { snapshotId: "00000003-0000000F-1", tap: () => { throw new Error("tap broke"); }, onDumpMode: () => { throw new Error("mode broke"); } },
+          { snapshotId: "00000003-0000000F-1", tap: async () => { throw new Error("async tap broke"); } },
+        ]) {
+          const mem = memoryStore();
+          const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url }, { store: mem.store, incremental });
+          assert.ok(mem.files.get("dump.pgcustom").length > 0);
+          assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+        }
+      });
+
       await t.test("without hooks the backup is unchanged", async () => {
         const mem = memoryStore();
         const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url }, { store: mem.store });
@@ -125,3 +138,14 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
       for (const id of ids) await x("docker", ["rm", "-f", id]).catch(() => {});
     }
   });
+
+test("a tap that falls behind is cut off on its own; the dump keeps flowing", async () => {
+  const { feedTap, TAP_BUFFER_LIMIT } = await import("../dist/backup.js");
+  const tap = new PassThrough();
+  const failed = new Promise((resolve) => tap.on("error", resolve));
+  const chunk = Buffer.alloc(1024 * 1024);
+  for (let written = 0; written <= TAP_BUFFER_LIMIT + 2 * chunk.length; written += chunk.length) feedTap(tap, chunk);
+  assert.match((await failed).message, /fell more than \d+ bytes behind/);
+  assert.ok(tap.destroyed);
+  feedTap(tap, chunk); // 断开之后再喂也不抛错
+});

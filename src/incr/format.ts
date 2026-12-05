@@ -393,7 +393,6 @@ function checkCatalog(c: Record<string, unknown>): Catalog {
 
 function requireIdentifier(value: unknown, path: string): asserts value is string {
   requireName(value, path);
-  if (value.includes("\0")) malformed(path, "a PostgreSQL identifier without NUL");
 }
 
 function record<T>(

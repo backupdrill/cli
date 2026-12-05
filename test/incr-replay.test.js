@@ -93,7 +93,8 @@ async function catalogOfSource(url) {
   const raw = await sql(url, `SET search_path = pg_catalog;
     SELECT json_build_object(
       'timezone', current_setting('TimeZone'), 'lcMonetary', current_setting('lc_monetary'),
-      'sessionSettings', concat_ws(',', current_setting('DateStyle'), current_setting('IntervalStyle'), current_setting('client_encoding')),
+      'sessionSettings', json_build_object('timezone', current_setting('TimeZone'), 'dateStyle', current_setting('DateStyle'),
+        'intervalStyle', current_setting('IntervalStyle'), 'byteaOutput', current_setting('bytea_output'))::text,
       'datcollate', d.datcollate, 'datctype', d.datctype, 'serverVersionNum', current_setting('server_version_num')::int,
       'tables', (SELECT json_agg(json_build_object(
         'oid', c.oid::int8, 'schema', n.nspname, 'name', c.relname, 'relkind', c.relkind, 'relpersistence', c.relpersistence,
@@ -157,6 +158,10 @@ async function fixture(dir, url) {
     ["renamed items", { before: "items", deletion: `id = '${u(2)}'`, rows: `id in ('${u(1)}','${u(3)}')` }],
     ["events", { before: "events", deletion: "id in (-1, 2)", rows: "id in (3, 4)" }],
     ["pairs", { before: "pairs", deletion: "_bd_bucket = 'x' and flag", rows: "_bd_bucket = 'y' or _bd_bucket = 'z'" }],
+    // 源库默认 bytea_output = escape、目标库默认 hex:删除桶号按主键文本取哈希,回放必须用源库的格式
+    ["blobs", { before: "blobs", deletion: "k = '\\x01'::bytea", rows: "k in ('\\x02'::bytea, '\\x03'::bytea)" }],
+    // citext 的 = 在 extensions schema 里,回放会话的 search_path 只有 pg_catalog
+    ["tags", { before: "tags", deletion: "name::text = 'Beta'", rows: "name::text in ('Alpha', 'Delta')" }],
   ]);
   for (const change of changes.values()) {
     const table = baseCatalog.tables.find(({ name }) => name === change.before);
@@ -177,6 +182,12 @@ async function fixture(dir, url) {
     UPDATE public.pairs SET payload = E'changed\\tvalue' WHERE _bd_bucket = 'y';
     INSERT INTO public.pairs VALUES ('z', false, NULL);
     INSERT INTO public.plain VALUES (NULL, 'new full image');
+    DELETE FROM public.blobs WHERE k = '\\x01';
+    UPDATE public.blobs SET v = 'new' WHERE k = '\\x02';
+    INSERT INTO public.blobs VALUES ('\\x03', 'added');
+    DELETE FROM public.tags WHERE name::text = 'Beta';
+    UPDATE public.tags SET n = 10 WHERE name::text = 'Alpha';
+    INSERT INTO public.tags VALUES ('Delta', 4);
     CREATE TABLE public.added (id integer PRIMARY KEY, twice integer GENERATED ALWAYS AS (id * 2) STORED);
     INSERT INTO public.added (id) VALUES (1), (3);
     SELECT pg_catalog.setval('public.example_seq', 47, false);
@@ -255,6 +266,10 @@ async function setupSource(url) {
     COMMENT ON CONSTRAINT units_valid ON public.items IS 'units are nonnegative';
     CREATE TABLE public.pairs (_bd_bucket char(4), flag boolean, payload text, PRIMARY KEY (_bd_bucket, flag));
     INSERT INTO public.pairs VALUES ('x', true, 'delete'), ('y', false, 'old'), ('x', false, 'keep');
+    CREATE TABLE public.blobs (k bytea PRIMARY KEY, v text);
+    INSERT INTO public.blobs VALUES ('\\x01', 'delete'), ('\\x02', 'old'), ('\\x5c00', 'keep');
+    CREATE TABLE public.tags (name extensions.citext PRIMARY KEY, n int);
+    INSERT INTO public.tags VALUES ('Alpha', 1), ('Beta', 2), ('Gamma', 3);
     CREATE TABLE public.plain (item_id uuid REFERENCES public.items, payload text);
     INSERT INTO public.plain VALUES ('${u(2)}', 'orphan'), (NULL, 'keep');
     CREATE SEQUENCE public.example_seq;
@@ -278,6 +293,10 @@ test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体�
     const host = `postgresql://postgres@127.0.0.1:${port}`;
     await sql(`${host}/postgres`, "CREATE DATABASE replay_source");
     await sql(`${host}/postgres`, "CREATE DATABASE replay_target");
+    await sql(`${host}/postgres`, "ALTER DATABASE replay_source SET bytea_output = 'escape'");
+    for (const db of ["replay_source", "replay_target"]) {
+      await sql(`${host}/${db}`, "CREATE SCHEMA extensions; CREATE EXTENSION citext SCHEMA extensions");
+    }
     const src = `${host}/replay_source`;
     const target = `${host}/replay_target`;
     const databaseUrl = target.replace("postgres@", "postgres:replay-test@");
@@ -333,6 +352,18 @@ process.exitCode = restored.status || (args.includes("-a") ? 71 : 0);
       await assert.rejects(replayChain({ ...opts, sequencesRef }), /restoring sequences: sequences\.sql line 1 is not a plain setval record/);
       await assertNoSideEffects();
     });
+    await t.test("恶意序列文件:点名目标库原有的序列时中止,那条序列的值不变", async () => {
+      // setval 不随回滚撤销,哪怕 dry run 也会改掉目标库里原有的序列
+      await sql(target, "CREATE SCHEMA keep; CREATE SEQUENCE keep.outside_seq; SELECT setval('keep.outside_seq', 5)");
+      try {
+        const sequencesRef = await save(`${root}/point-1/evil-sequences-3.sql`, "SELECT pg_catalog.setval('keep.outside_seq', 999, true);\n");
+        await assert.rejects(replayChain({ ...opts, sequencesRef, commit: false }), /restoring sequences: sequences\.sql names a sequence that this replay did not create/);
+        assert.equal((await sql(target, "SELECT last_value FROM keep.outside_seq")).trim(), "5");
+      } finally {
+        await sql(target, "DROP SCHEMA keep CASCADE");
+      }
+      await assertNoSideEffects();
+    });
     await t.test("恶意结构快照:pg_restore 输出里夹带 \\! 元命令时被 \\restrict 拦下并中止", async () => {
       // 把元命令插在 pg_restore 自己的 \unrestrict 之前,模拟 CVE-2025-8714 那类工件:不靠我们去掉的包装行也要拦住
       const wrapper = join(dir, "pg-restore-evil.mjs");
@@ -354,7 +385,7 @@ process.exitCode = restored.status;
       const targetCatalog = structuredClone(opts.targetCatalog);
       const items = targetCatalog.tables.find(({ name }) => name === "renamed items");
       items.checks[0].def = "CHECK (units >= 0)); COPY (SELECT 1) TO PROGRAM 'touch /tmp/pwned-check'; --";
-      assert.deepEqual(await replayChain({ ...opts, targetCatalog, commit: false }), { tablesLoaded: 5, rowsReplayed: 6 });
+      assert.deepEqual(await replayChain({ ...opts, targetCatalog, commit: false }), { tablesLoaded: 7, rowsReplayed: 10 });
       await assert.rejects(run("docker", ["exec", id, "test", "-e", "/tmp/pwned-check"]));
       await assertNoSideEffects();
     });
@@ -366,15 +397,16 @@ process.exitCode = restored.status;
       await assertNoSideEffects();
     });
     await t.test("commit=false 执行完整回放后回滚", async () => {
-      assert.deepEqual(await replayChain({ ...opts, commit: false }), { tablesLoaded: 5, rowsReplayed: 6 });
+      assert.deepEqual(await replayChain({ ...opts, commit: false }), { tablesLoaded: 7, rowsReplayed: 10 });
       await assertEmpty();
     });
     await t.test("提交后数据、序列、CHECK 和物化视图与目标点一致", async () => {
-      assert.deepEqual(await replayChain(opts), { tablesLoaded: 5, rowsReplayed: 6 });
+      assert.deepEqual(await replayChain(opts), { tablesLoaded: 7, rowsReplayed: 10 });
       for (const table of opts.targetCatalog.tables) {
         const query = `SELECT * FROM ONLY ${relation(table)}`;
-        const sorted = (copy) => copy.split("\n").sort();
-        assert.deepEqual(sorted(await copyQuery(target, query)), sorted(await copyQuery(src, query)), relation(table));
+        // 源库默认 escape、目标库默认 hex:两边用同一种 bytea 文本格式比较
+        const sorted = async (url) => (await sql(url, `SET bytea_output = hex; COPY (${query}) TO STDOUT`)).split("\n").sort();
+        assert.deepEqual(await sorted(target), await sorted(src), relation(table));
       }
       for (const name of sequenceNames) {
         const query = `SELECT last_value, is_called FROM ${name}`;
@@ -423,4 +455,17 @@ test("SET transaction_timeout from a newer pg_restore is dropped so older target
   const { withoutUnknownSettings } = await import("../dist/incr/replay.js");
   const sql = "SET statement_timeout = 0;\nSET transaction_timeout = 0;\nSET lock_timeout = 0;\n";
   assert.equal(withoutUnknownSettings(sql), "SET statement_timeout = 0;\nSET lock_timeout = 0;\n");
+  // 只动开头那段会话设置:对象定义里一模一样的一行原样保留
+  const body = "--\n\\restrict k\n\nSET statement_timeout = 0;\nSELECT pg_catalog.set_config('search_path', '', false);\n\n" +
+    "CREATE FUNCTION public.f() RETURNS text LANGUAGE sql AS $$\nSET transaction_timeout = 0;\n$$;\n";
+  assert.equal(withoutUnknownSettings(body), body);
+});
+
+test("回放按源库记下的 bytea_output 计算删除桶,设置缺失就拒绝", async () => {
+  const { sourceByteaOutput } = await import("../dist/incr/replay.js");
+  assert.equal(sourceByteaOutput(JSON.stringify({ timezone: "UTC", byteaOutput: "escape" })), "escape");
+  assert.equal(sourceByteaOutput(JSON.stringify({ byteaOutput: "hex" })), "hex");
+  for (const bad of ["ISO, MDY,postgres,UTF8", "{}", JSON.stringify({ byteaOutput: "hex'; drop" })]) {
+    assert.throws(() => sourceByteaOutput(bad), /bytea_output/);
+  }
 });

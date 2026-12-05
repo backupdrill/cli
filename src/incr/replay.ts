@@ -34,8 +34,32 @@ interface TocEntry {
  * pg_restore 17 起在脚本开头写 `SET transaction_timeout = 0;`,PG15/16 不认识这个参数;回放的 psql 遇错即停,
  * 往旧版本目标回放就会在第一步失败(2026-12-05 PG15 补测发现)。设成 0 就是关闭,等于默认值,去掉不改变任何行为。
  */
+/** 导出端记下的会话设置(worker readSettings:固定键序的 JSON)里的 bytea_output */
+export function sourceByteaOutput(sessionSettings: string): "hex" | "escape" {
+  let value: unknown;
+  try {
+    value = (JSON.parse(sessionSettings) as { byteaOutput?: unknown }).byteaOutput;
+  } catch {
+    value = undefined;
+  }
+  if (value !== "hex" && value !== "escape") throw new Error("the catalog does not record the source bytea_output");
+  return value;
+}
+
 export function withoutUnknownSettings(sql: string): string {
-  return sql.replace(/^SET transaction_timeout = 0;\n/gm, "");
+  // 只动 pg_restore 生成的开头那段会话设置(注释、空行、SET、set_config);对象定义、函数体和注释里同样的文本原样保留
+  const lines = sql.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line === "SET transaction_timeout = 0;") {
+      lines.splice(i, 1);
+      break;
+    }
+    const prologue = line === "" || line.startsWith("--") || /^SET [a-z_]+ = [^;]*;$/.test(line) ||
+      /^SELECT pg_catalog\.set_config\('[a-z_]+', '[^']*', false\);$/.test(line) || /^\\(?:un)?restrict \S+$/.test(line);
+    if (!prologue) break;
+  }
+  return lines.join("\n");
 }
 
 // 写端(worker point-data.ts)的格式:名字不含反斜杠和换行时写成 '…',否则写成 E'…' 并只转义 \\、\r、\n;单引号一律双写
@@ -413,8 +437,10 @@ export async function replayChain(opts: {
         const existing = new Set(entries.filter((_, i) => present.has(names[i])).map(({ id }) => id));
         const pre = schema.entries.filter(({ id }) => !removed.has(id) && !existing.has(id));
         await send(await ddl(schema.path, pre, ["--section=pre-data"]));
+        // 删除桶号是对主键文本取哈希,文本格式要和导出端一致:bytea 的文本还取决于源库的 bytea_output
         await send(`\nSET DateStyle = 'ISO';\nSET IntervalStyle = 'postgres';\nSET extra_float_digits = 3;\n` +
-          `SET TIME ZONE ${literal(opts.targetCatalog.timezone)};\nSET lc_monetary = ${literal(opts.targetCatalog.lcMonetary)};\n`);
+          `SET TIME ZONE ${literal(opts.targetCatalog.timezone)};\nSET lc_monetary = ${literal(opts.targetCatalog.lcMonetary)};\n` +
+          `SET bytea_output = ${literal(sourceByteaOutput(opts.targetCatalog.sessionSettings))};\n`);
       });
       // CHECK 在回放期间去掉、最后装回。定义不从目录(工件)的文本里取:直接读目标库里刚由结构快照(受 \restrict 保护)
       // 建出来的约束,存进临时表,删和装都用服务端的动态 SQL,工件文本不进 psql。只有 pre-data 里内联的(已验证的)CHECK;
@@ -508,10 +534,27 @@ END $bd$;
           await step(`replaying rows at ${point} for ${relation}`, async () => {
             const { pkColumns, bucketing } = table;
             if (!pkColumns?.length || !bucketing || table.pkHasGenerated) throw new Error("rows replay requires a non-generated primary key and bucketing");
-            if (big) await opts.inputs.localPath(big);
+            // 大字段按列哈希拆出去的点(.big)还没有回放实现,不能装作读过
+            if (big) throw new Error("points with column-hash (.big) files are not supported by this replay");
             const keys = columnList(pkColumns);
             const cols = columnList(rows.columns);
-            const key = (alias: string) => `(${pkColumns.map((column) => `${alias}.${quoteIdent(column)}`).join(", ")})`;
+            // 会话的 search_path 只有 pg_catalog,扩展类型(ltree、citext 等)的 = 不在里面。按主键索引的 btree 等号逐列比较,
+            // 运算符带上 schema,语义也和主键唯一性一致
+            const equality = JSON.parse(await query(`select coalesce(json_agg(json_build_array(a.attname, n.nspname, o.oprname) order by k.ord), '[]')
+              from pg_catalog.pg_index i
+              cross join lateral unnest(i.indkey::pg_catalog.int2[], i.indclass::pg_catalog.oid[]) with ordinality k(attnum, opclass, ord)
+              join pg_catalog.pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum
+              join pg_catalog.pg_opclass c on c.oid = k.opclass
+              join pg_catalog.pg_amop m on m.amopfamily = c.opcfamily and m.amoplefttype = c.opcintype and m.amoprighttype = c.opcintype
+                and m.amopstrategy = 3 and m.amopmethod = (select oid from pg_catalog.pg_am where amname = 'btree')
+              join pg_catalog.pg_operator o on o.oid = m.amopopr
+              join pg_catalog.pg_namespace n on n.oid = o.oprnamespace
+             where i.indrelid = ${literal(relation)}::pg_catalog.regclass and i.indisprimary`)) as Array<[string, string, string]>;
+            if (equality.length !== pkColumns.length || equality.some(([name, , op], i) => name !== pkColumns[i] || !/^[+\-*/<>=~!@#%^&|`?]+$/.test(op))) {
+              throw new Error("the restored primary key does not match the catalog");
+            }
+            const same = (a: string, b: string) => equality.map(([name, schema, op]) =>
+              `${a}.${quoteIdent(name)} OPERATOR(${quoteIdent(schema)}.${op}) ${b}.${quoteIdent(name)}`).join(" AND ");
             const bucket = deleteBucketSql(pkColumns.map((column) => `t.${quoteIdent(column)}`), bucketing);
             const buckets = pk.buckets.map((value) => parseDecimal(value, "deletion bucket").toString()).join(",");
             let bucketColumn = "_bd_bucket";
@@ -519,12 +562,12 @@ END $bd$;
             // 按目标列的类型建临时表,但不带 identity、生成列、约束或默认值。
             await send(`CREATE TEMP TABLE pg_temp._bd_rows AS SELECT ${cols} FROM ONLY ${relation} WITH NO DATA;\n`);
             await gzipCopy(rows, "pg_temp._bd_rows", rows.columns);
-            await send(`DELETE FROM ONLY ${relation} t USING pg_temp._bd_rows d WHERE ${key("t")} = ${key("d")};\n` +
+            await send(`DELETE FROM ONLY ${relation} t USING pg_temp._bd_rows d WHERE ${same("t", "d")};\n` +
               `CREATE TEMP TABLE pg_temp._bd_keep AS SELECT 0::bigint AS ${quoteIdent(bucketColumn)}, ${keys} FROM ONLY ${relation} WITH NO DATA;\n`);
             await gzipCopy(pk, "pg_temp._bd_keep", [bucketColumn, ...pkColumns]);
             // 不等桶来自 manifest,因为整桶删空时 pk 文件里没有一行能提供这个桶号。
             await send(`DELETE FROM ONLY ${relation} t WHERE ${bucket} = ANY ('{${buckets}}'::bigint[])\n` +
-              `  AND NOT EXISTS (SELECT 1 FROM pg_temp._bd_keep k WHERE ${key("k")} = ${key("t")});\n` +
+              `  AND NOT EXISTS (SELECT 1 FROM pg_temp._bd_keep k WHERE ${same("k", "t")});\n` +
               `INSERT INTO ${relation} (${cols}) OVERRIDING SYSTEM VALUE SELECT ${cols} FROM pg_temp._bd_rows;\n` +
               "DROP TABLE pg_temp._bd_rows, pg_temp._bd_keep;\n");
           });
@@ -567,8 +610,17 @@ END $bd$;
       await step("restoring sequences", async () => {
         const path = await opts.inputs.localPath(opts.sequencesRef);
         // 序列文件来自客户的桶:不把原文送进 psql,解析成 (序列名, bigint, bool) 后自己生成语句,格式不符就中止
-        const text = await readFile(path, "utf8");
-        for (const record of parseSequenceFile(text)) {
+        const records = parseSequenceFile(await readFile(path, "utf8"));
+        // setval 不随回滚撤销:只许设置这次回放自己建出来的序列(pg_class 行由本事务写入),目标库原有的序列一个都不碰
+        if (records.length) {
+          const names = records.map(({ qualified }) => `${literal(qualified)}::pg_catalog.regclass`).join(", ");
+          const outside = await query(`select count(*) from unnest(ARRAY[${names}]) r(oid)
+            left join pg_catalog.pg_class c on c.oid = r.oid and c.relkind = 'S'
+              and c.xmin = pg_catalog.xid(pg_catalog.pg_current_xact_id())
+            where c.oid is null`);
+          if (outside !== "0") throw new Error("sequences.sql names a sequence that this replay did not create");
+        }
+        for (const record of records) {
           await send(`SELECT pg_catalog.setval(${literal(record.qualified)}::pg_catalog.regclass, ${record.value}, ${record.isCalled});\n`);
         }
       });
