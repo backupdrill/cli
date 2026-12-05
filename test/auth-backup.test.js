@@ -428,7 +428,7 @@ test(
               "-c",
               restoreBlock
                 .replace("read -rs PGPASSWORD && export PGPASSWORD   # hidden prompt", "true")
-                .replace("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt", targetUrl),
+                .replace("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt&gssencmode=disable", targetUrl),
             ],
             { cwd: dir }
           );

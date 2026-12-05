@@ -86,7 +86,7 @@ function restoreBlocks(manifest, targetUrl) {
   const bash = blocks.filter((b) => b.lang === "bash").map((b) =>
     b.body
       // 本地 Docker 没有 Supabase 的证书:只换连接串(手册里的 verify-full 在 Supabase 上由引擎同一张根证书保证)
-      .replaceAll("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt", targetUrl)
+      .replaceAll("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt&gssencmode=disable", targetUrl)
       .replace("read -rs PGPASSWORD && export PGPASSWORD   # hidden prompt", "true")
   );
   return {
@@ -131,6 +131,10 @@ test(
         create schema "app archive"; create extension hstore schema "app archive";
         create schema app authorization "archive owner";
         create table app.notes(id int primary key); insert into app.notes values (1);
+        create schema "ext	tab"; create extension pg_trgm schema "ext	tab";
+        create schema "ext
+line"; create extension ltree schema "ext
+line";
         create schema "App"; create extension citext schema "App";
         create table "App".emails(e "App".citext primary key); insert into "App".emails values ('A@x');
         create table public.customers(id int primary key);
@@ -142,19 +146,29 @@ test(
       const dump = join(work, "dump.pgcustom");
       // "app archive" 第 2 步装扩展时建好;属主叫 "archive owner" 的 app 在目录里写成 "SCHEMA - app archive owner",
       // 按行拆会被认成 "app archive"。public 的属主也带空格
+      // 名字里带制表符、换行的扩展 schema:第 2 步照样建好,第 4 步要认出它们的 CREATE SCHEMA(换行让语句跨行)
       const SCHEMAS = {
-        schemas: ["public", "App", "app archive", "app"],
+        schemas: ["public", "App", "app archive", "app", "ext\ttab", "ext\nline"],
         extensions: [
           { name: "citext", version: "1", schema: "App" },
           { name: "hstore", version: "1", schema: "app archive" },
+          { name: "pg_trgm", version: "1", schema: "ext\ttab" },
+          { name: "ltree", version: "1", schema: "ext\nline" },
         ],
       };
-      await x(pgDump, ["-Fc", "-n", "public", "-n", '"App"', "-n", '"app archive"', "-n", "app", "-f", dump, src]);
+      const DUMP_ARGS = ["-Fc", ...SCHEMAS.schemas.flatMap((name) => ["-n", `"${name}"`]), "-f", dump, src];
+      await x(pgDump, DUMP_ARGS);
       const manifest = manifestFor(dump, SCHEMAS);
       const { doc } = restoreBlocks(manifest, "x");
-      assert.ok(doc.includes(`'CREATE SCHEMA "App";'`), "扩展所在的 App 第 2 步建过,拿掉它的 CREATE SCHEMA");
-      assert.ok(doc.includes(`'CREATE SCHEMA "app archive";'`));
-      assert.ok(!doc.includes("'CREATE SCHEMA app;'"), "app 不在第 2 步建,要留着");
+      assert.ok(doc.includes(`$'CREATE SCHEMA "App";\\n'*`), "扩展所在的 App 第 2 步建过,拿掉它的 CREATE SCHEMA");
+      assert.ok(doc.includes(`$'CREATE SCHEMA "app archive";\\n'*`));
+      assert.ok(doc.includes(`$'CREATE SCHEMA "ext\\ttab";\\n'*`), "控制字符写成转义");
+      assert.ok(!doc.includes("CREATE SCHEMA app;"), "app 不在第 2 步建,要留着");
+
+      // 手册里查指向 auth.users 的外键的命令:原样跑,带出表名和约束名
+      const search = /`(pg_restore --section=post-data -f - dump\.pgcustom \| grep [^`]+)`/.exec(doc)[1];
+      const found = await x("bash", ["-c", search], { cwd: work, env: { ...process.env, PATH } });
+      assert.match(found.stdout, /ALTER TABLE ONLY public\.profiles\n\s+ADD CONSTRAINT profiles_id_fkey FOREIGN KEY \(id\) REFERENCES auth\.users\(id\)/);
 
       let n = 0;
       const freshTarget = async (withUsers) => {
@@ -201,7 +215,7 @@ test(
 
       // 4. 源库自带孤儿行(外键有效、行指向不存在的父行):照做失败,目标不留东西
       await sql(src, "set session_replication_role = replica; insert into public.orders values (99, 777);");
-      await x(pgDump, ["-Fc", "-n", "public", "-n", '"App"', "-n", '"app archive"', "-n", "app", "-f", dump, src]);
+      await x(pgDump, DUMP_ARGS);
       const orphanManifest = manifestFor(dump, SCHEMAS);
       const orphan = await freshTarget(true);
       const r4 = await followRunbook(work, orphanManifest, orphan);
