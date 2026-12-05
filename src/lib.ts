@@ -35,10 +35,10 @@ export type {
   StorageObjectSource,
 } from "./snapshot-store.js";
 // 2.12.0:下载到本地的快照(托管存储下载脚本的产出)与 restore --from-dir
-export { dirSnapshotStore, verifyDownloadedSnapshot, parseDownloadIndex, DOWNLOAD_INDEX_FILE } from "./dir-store.js";
-export type { DownloadIndex } from "./dir-store.js";
+export { prepareDownloadedSnapshot, parseDownloadIndex, DOWNLOAD_INDEX_FILE } from "./dir-store.js";
+export type { DownloadIndex, PreparedDownload } from "./dir-store.js";
 // 2.12.0:Storage 复制的时间预算、停滞中止、写请求计数(runBackup 的 opts.storage)
-export { StorageSyncError, STORAGE_KEY_MAX_BYTES, STORAGE_STALL_MS } from "./storage.js";
+export { StorageSyncError, STORAGE_KEY_MAX_BYTES, STORAGE_STALL_MS, describeStorageError } from "./storage.js";
 export type { StorageSyncOptions, StorageNotCopiedReason, StoragePartial } from "./storage.js";
 export { STORAGE_NOT_COPIED_REASONS } from "./manifest.js";
 

@@ -402,15 +402,18 @@ function assertManifestShape(m: Manifest): void {
     if (m.storage.partial !== undefined) {
       const p = m.storage.partial;
       if (typeof p !== "object" || p === null) malformed("storage.partial");
-      // copied 必须就是 files 的条数:不然"备了 N 个"的说法和清单对不上
-      if (p.copied !== m.storage.files.length || typeof p.total !== "number" || p.total < p.copied) {
+      // copied 必须就是 files 的条数,total = copied + 各原因没复制的个数:不然"备了 N 个"的说法和清单对不上
+      if (!Number.isSafeInteger(p.copied) || p.copied !== m.storage.files.length || !Number.isSafeInteger(p.total)) {
         malformed("storage.partial.copied/total");
       }
       if (!Array.isArray(p.notCopied) || p.notCopied.length === 0) malformed("storage.partial.notCopied");
       for (const n of p.notCopied) {
-        if (!STORAGE_NOT_COPIED_REASONS.includes(n?.reason) || typeof n.count !== "number" || n.count <= 0) {
+        if (!STORAGE_NOT_COPIED_REASONS.includes(n?.reason) || !Number.isSafeInteger(n.count) || n.count <= 0) {
           malformed("storage.partial.notCopied[]");
         }
+      }
+      if (p.total !== p.copied + p.notCopied.reduce((sum, n) => sum + n.count, 0)) {
+        malformed("storage.partial.total does not match copied + notCopied");
       }
     }
   }

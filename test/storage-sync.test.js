@@ -86,12 +86,24 @@ test("a read that stalls is abandoned after the stall limit; the rest still copi
 
 test("past the deadline nothing more starts; every remaining file is recorded as out of time", async () => {
   await withBuckets(async ({ source, target, cfg, dest }) => {
+    // a.txt 卡住直到截止被中止;b.txt 在截止之后才轮到,不再开始
     source.objects.set("a.txt", Buffer.from("a"));
     source.objects.set("b.txt", Buffer.from("b"));
-    const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() - 1) });
+    source.fail((req) => (req.method === "GET" && req.key === "a.txt" ? "hang" : null));
+    const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() + 300), stallMs: 60_000 });
     assert.equal(r.fileCount, 0);
     assert.deepEqual(r.partial, { copied: 0, total: 2, notCopied: [{ reason: "time_budget", count: 2 }] });
-    assert.equal([...target.objects.keys()].length, 0);
+    assert.equal(target.objects.size, 0);
+  });
+});
+
+test("a deadline that has already passed means Storage could not even be listed: the step fails", async () => {
+  await withBuckets(async ({ source, cfg, dest }) => {
+    source.objects.set("a.txt", Buffer.from("a"));
+    await assert.rejects(
+      () => syncStorage(cfg, dest, { deadline: new Date(Date.now() - 1) }),
+      (e) => e instanceof StorageSyncError && /before the time ran out/.test(e.message)
+    );
   });
 });
 
@@ -125,7 +137,10 @@ test("listing fails (credentials rejected): the whole Storage step fails with St
   await withBuckets(async ({ source, cfg, dest }) => {
     source.objects.set("a.txt", Buffer.from("a"));
     source.fail((req) => (req.query["list-type"] === "2" ? { status: 403, code: "AccessDenied" } : null));
-    await assert.rejects(() => syncStorage(cfg, dest), (e) => e instanceof StorageSyncError && /list/.test(e.message));
+    await assert.rejects(
+      () => syncStorage(cfg, dest),
+      (e) => e instanceof StorageSyncError && e.message === "could not list Storage files: access denied"
+    );
   });
 });
 
@@ -133,6 +148,42 @@ test("the target refuses a write: the Storage step fails with StorageSyncError",
   await withBuckets(async ({ source, target, cfg, dest }) => {
     source.objects.set("a.txt", Buffer.from("a"));
     target.fail((req) => (req.method === "PUT" ? { status: 403, code: "AccessDenied" } : null));
-    await assert.rejects(() => syncStorage(cfg, dest), (e) => e instanceof StorageSyncError && /copy/.test(e.message));
+    await assert.rejects(
+      () => syncStorage(cfg, dest),
+      (e) => e instanceof StorageSyncError && e.message === "could not copy a Storage file: access denied"
+    );
+  });
+});
+
+test("once the source is fully read, a slow target is waited for: the file is copied, not cut off at the deadline", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    source.objects.set("done.txt", Buffer.from("all bytes read"));
+    target.fail((req) => (req.method === "PUT" ? { delayMs: 500 } : null));
+    const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() + 150), stallMs: 100 });
+    assert.equal(r.partial, null);
+    assert.deepEqual(r.files.map((f) => f.key), ["done.txt"]);
+    assert.deepEqual(target.objects.get(`${dest.base}/storage/avatars/done.txt`), Buffer.from("all bytes read"));
+  });
+});
+
+test("listing that cannot finish before the deadline fails the Storage step", async () => {
+  await withBuckets(async ({ source, cfg, dest }) => {
+    source.objects.set("a.txt", Buffer.from("a"));
+    source.fail((req) => (req.query["list-type"] === "2" ? "hang" : null));
+    await assert.rejects(
+      () => syncStorage(cfg, dest, { deadline: new Date(Date.now() + 200) }),
+      (e) => e instanceof StorageSyncError && /before the time ran out/.test(e.message)
+    );
+  });
+});
+
+test("a bucket that disappears mid-copy is a failure, not a 'deleted file'; reasons carry no provider text", async () => {
+  await withBuckets(async ({ source, cfg, dest }) => {
+    source.objects.set("a.txt", Buffer.from("a"));
+    source.fail((req) => (req.method === "GET" && req.key === "a.txt" ? { status: 404, code: "NoSuchBucket" } : null));
+    await assert.rejects(
+      () => syncStorage(cfg, dest),
+      (e) => e instanceof StorageSyncError && e.message === "could not read a Storage file: bucket not found"
+    );
   });
 });

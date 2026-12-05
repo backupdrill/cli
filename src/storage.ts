@@ -33,21 +33,24 @@ function sourceClient(cfg: SupabaseStorageConfig): S3Client {
 
 async function resolveBuckets(
   client: S3Client,
-  override?: string[]
+  override?: string[],
+  signal?: AbortSignal
 ): Promise<string[]> {
   if (override && override.length) return override;
-  const res = await client.send(new ListBucketsCommand({}));
+  const res = await client.send(new ListBucketsCommand({}), { abortSignal: signal });
   return (res.Buckets ?? []).map((b) => b.Name!).filter(Boolean);
 }
 
 async function* listObjects(
   client: S3Client,
-  bucket: string
+  bucket: string,
+  signal?: AbortSignal
 ): AsyncGenerator<{ key: string; size: number }> {
   let token: string | undefined;
   do {
     const res = await client.send(
-      new ListObjectsV2Command({ Bucket: bucket, ContinuationToken: token })
+      new ListObjectsV2Command({ Bucket: bucket, ContinuationToken: token }),
+      { abortSignal: signal }
     );
     for (const obj of res.Contents ?? []) {
       if (obj.Key) yield { key: obj.Key, size: obj.Size ?? 0 };
@@ -101,6 +104,15 @@ export async function measureStorage(
   }
   return { fileCount, totalBytes, buckets };
 }
+
+/** 计入写请求的命令(单次上传与分片上传的每一步) */
+const WRITE_COMMANDS = new Set([
+  "PutObjectCommand",
+  "CreateMultipartUploadCommand",
+  "UploadPartCommand",
+  "CompleteMultipartUploadCommand",
+  "AbortMultipartUploadCommand",
+]);
 
 /** 目标键上限(S3 与 R2 都是 1,024 字节,UTF-8) */
 export const STORAGE_KEY_MAX_BYTES = 1024;
@@ -158,9 +170,35 @@ export class StorageSyncError extends Error {
   }
 }
 
+type SdkError = { name?: string; Code?: string; code?: string; message?: string; $metadata?: { httpStatusCode?: number } };
+
+/** 只有"这个对象不在了"才算被删;桶不在、没权限都不是 */
 function isMissingObject(error: unknown): boolean {
-  const e = error as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
-  return e?.name === "NoSuchKey" || e?.Code === "NoSuchKey" || e?.$metadata?.httpStatusCode === 404;
+  const e = error as SdkError;
+  const code = e?.Code ?? e?.name;
+  if (code === "NoSuchBucket") return false;
+  return code === "NoSuchKey" || code === "NotFound" || e?.$metadata?.httpStatusCode === 404;
+}
+
+/**
+ * 写进 manifest、RECOVERY.md 和日志的失败原因:只用归一化的说法和 S3 错误码,
+ * 不带服务端返回的原文(可能含密钥 ID、请求 ID 之类的诊断信息)。
+ */
+export function describeStorageError(error: unknown): string {
+  const e = error as SdkError;
+  const code = e?.Code ?? e?.name;
+  const status = e?.$metadata?.httpStatusCode;
+  if (code === "AccessDenied" || code === "InvalidAccessKeyId" || code === "SignatureDoesNotMatch" || status === 401 || status === 403) {
+    return "access denied";
+  }
+  if (code === "NoSuchBucket") return "bucket not found";
+  if (code === "SlowDown" || status === 429 || status === 503) return "rate limited";
+  if (code === "AbortError" || code === "TimeoutError") return "timed out";
+  if (typeof e?.code === "string" && /^(ECONNRESET|ECONNREFUSED|ENOTFOUND|EPIPE|ETIMEDOUT|EAI_AGAIN)$/.test(e.code)) {
+    return "network error";
+  }
+  if (status === 404) return "not found";
+  return typeof code === "string" && /^[A-Za-z]{2,64}$/.test(code) && code !== "Error" ? `error (${code})` : "unexpected error";
 }
 
 /**
@@ -181,16 +219,25 @@ export async function syncStorage(
   const stallMs = opts.stallMs ?? STORAGE_STALL_MS;
   const src = sourceClient(cfg);
 
-  // 1. 基准集合:开始复制之前先列完
+  // 1. 基准集合:开始复制之前先列完。设了 deadline 时列举也在预算之内:列不完就算这次 Storage 失败
   const listed: { bucket: string; key: string; size: number }[] = [];
   let buckets: string[];
+  const listing = new AbortController();
+  const listTimer = opts.deadline
+    ? setTimeout(() => listing.abort(), Math.max(0, opts.deadline.getTime() - Date.now()))
+    : null;
   try {
-    buckets = await resolveBuckets(src, cfg.buckets);
+    buckets = await resolveBuckets(src, cfg.buckets, listing.signal);
     for (const bucket of buckets) {
-      for await (const obj of listObjects(src, bucket)) listed.push({ bucket, ...obj });
+      for await (const obj of listObjects(src, bucket, listing.signal)) listed.push({ bucket, ...obj });
     }
   } catch (error) {
-    throw new StorageSyncError(`could not list Storage files: ${(error as Error).message}`, error);
+    if (listing.signal.aborted) {
+      throw new StorageSyncError("could not list all Storage files before the time ran out", error);
+    }
+    throw new StorageSyncError(`could not list Storage files: ${describeStorageError(error)}`, error);
+  } finally {
+    if (listTimer) clearTimeout(listTimer);
   }
 
   // 2. 写请求计数:只在这一段挂在目标客户端上,结束即摘掉
@@ -205,10 +252,15 @@ export async function syncStorage(
     }
   };
   const counterName = `backupdrill-storage-write-counter-${randomUUID()}`;
+  // 只数这次复制往 <base>/storage/ 下写的请求:同一个客户端上别的读写(或并发的另一次复制)不算进来
+  const storagePrefix = `${target.base}/storage/`;
   target.client.middlewareStack.add(
-    (next) => async (args) => {
-      writeRequests += 1;
-      report(false);
+    (next, context) => async (args) => {
+      const key = (args.input as { Key?: unknown })?.Key;
+      if (WRITE_COMMANDS.has(String(context.commandName)) && typeof key === "string" && key.startsWith(storagePrefix)) {
+        writeRequests += 1;
+        report(false);
+      }
       return next(args);
     },
     // finalizeRequest 在 SDK 重试之内:每一次实际发出的请求都数到
@@ -290,8 +342,11 @@ async function copyOne(
 ): Promise<CopyOutcome> {
   const controller = new AbortController();
   let abortReason: "time_budget" | "read_stalled" | null = null;
+  // 源读完之后不再中止:上传请求的正文已经完整发出时再中止,对象可能在我们记"没复制"之后照样落进桶里。
+  // 只在正文还没读完时中止,S3 / R2 不会存下不完整的上传(分片上传由 SDK 取消、未完成的分片由生命周期清理)
+  let sourceDone = false;
   const stop = (reason: "time_budget" | "read_stalled") => {
-    if (abortReason) return;
+    if (abortReason || sourceDone) return;
     abortReason = reason;
     controller.abort();
   };
@@ -315,7 +370,7 @@ async function copyOne(
     } catch (error) {
       if (abortReason) return { kind: "skipped", reason: abortReason };
       if (isMissingObject(error)) return { kind: "vanished" };
-      throw new StorageSyncError(`could not read ${obj.bucket}/${obj.key}: ${(error as Error).message}`, error);
+      throw new StorageSyncError(`could not read a Storage file: ${describeStorageError(error)}`, error);
     }
     const body = got.Body as Readable;
     const hash = createHash("sha256");
@@ -326,6 +381,12 @@ async function copyOne(
         hash.update(chunk);
         bytes += chunk.length;
         cb(null, chunk);
+      },
+      flush(cb) {
+        // 源读完:停掉停滞检测和到点中止,剩下的只是等目标确认(慢的目标不算"读取停滞")
+        sourceDone = true;
+        for (const t of timers) clearTimeout(t);
+        cb();
       },
     });
     // pipeline(而非裸 pipe)才会传播源流错误;否则 Supabase 侧读取中断时
@@ -345,7 +406,7 @@ async function copyOne(
       body.destroy();
       await upload.abort().catch(() => {});
       if (abortReason) return { kind: "skipped", reason: abortReason };
-      throw new StorageSyncError(`could not copy ${obj.bucket}/${obj.key}: ${(error as Error).message}`, error);
+      throw new StorageSyncError(`could not copy a Storage file: ${describeStorageError(error)}`, error);
     }
     return {
       kind: "copied",

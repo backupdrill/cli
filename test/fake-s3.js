@@ -13,7 +13,7 @@ const xmlEscape = (s) =>
  * 返回 { s3, endpoint, objects, requests, fail, close }:
  *  - objects:Map<key, Buffer>,测试直接往里放对象
  *  - requests:每个请求的 { method, key, query, ifNoneMatch }
- *  - fail(fn):fn(req) 返回 { status, code } 时按它回错误;返回 "hang" 时不回应
+ *  - fail(fn):fn(req) 返回 { status, code } 时按它回错误;返回 "hang" 时不回应;返回 { delayMs } 时照常处理、晚一点回应
  */
 export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) {
   const objects = new Map();
@@ -38,6 +38,14 @@ export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) 
     req.on("end", () => {
       const injected = failWith?.(record);
       if (injected === "hang") return; // 不回应,等客户端自己放弃
+      // { delayMs }:照常处理,只是晚一点回应(测"正文已发完、等目标确认"的那段时间)
+      if (injected?.delayMs) {
+        setTimeout(() => respond(null), injected.delayMs);
+        return;
+      }
+      respond(injected);
+    });
+    const respond = (injected) => {
       if (injected) {
         res.writeHead(injected.status, { "content-type": "application/xml", ...(injected.headers ?? {}) });
         res.end(`<Error><Code>${injected.code}</Code><Message>${injected.code}</Message></Error>`);
@@ -114,7 +122,7 @@ export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) 
 
       res.writeHead(400, { "content-type": "application/xml" });
       res.end("<Error><Code>BadRequest</Code><Message>not implemented in fake</Message></Error>");
-    });
+    };
   });
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));

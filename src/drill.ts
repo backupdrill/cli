@@ -1319,6 +1319,21 @@ export async function runDrill(
       };
     }
 
+    // 这份快照里 Storage 没备上(整体失败),或一个文件也没复制进来:报告里写明,不影响演练结论
+    // (演练验的是快照里有的东西能不能恢复)
+    if (manifest.storageFailure) {
+      preChecks.push({
+        name: "storage files",
+        pass: true,
+        detail: `not in this snapshot — copying them failed (${manifest.storageFailure.reason})`,
+      });
+    } else if (manifest.storage?.partial && manifest.storage.files.length === 0) {
+      preChecks.push({
+        name: "storage files",
+        pass: true,
+        detail: `none were copied into this snapshot (partial: 0 of ${manifest.storage.partial.total} files)`,
+      });
+    }
     // Storage 文件完整性(备份含 Storage 时才校验)
     if (manifest.storage && manifest.storage.files.length) {
       await opts.supervision?.observe({ phase: "storage" });

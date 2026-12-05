@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { copyFile, lstat, readFile } from "node:fs/promises";
+import { chmod, copyFile, link, lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import type { Readable } from "node:stream";
 import { parseManifest, type Manifest } from "./manifest.js";
@@ -74,37 +74,16 @@ export function parseDownloadIndex(json: string): DownloadIndex {
   return raw;
 }
 
-interface LocalDir {
-  index: DownloadIndex;
-  /** 原始键 → 本地文件的绝对路径;只接受普通文件,不跟随符号链接 */
-  pathOf(key: string): Promise<string>;
-}
-
-async function openDir(dir: string): Promise<LocalDir> {
-  const indexPath = join(dir, DOWNLOAD_INDEX_FILE);
-  let text: string;
-  try {
-    text = await readFile(indexPath, "utf8");
-  } catch (error) {
-    throw new Error(
-      `${dir} has no ${DOWNLOAD_INDEX_FILE} — point --from-dir at the folder the download script created ` +
-        `(${(error as Error).message})`
-    );
-  }
-  const index = parseDownloadIndex(text);
-  const byKey = new Map(index.files.map((f) => [f.key, f]));
-  return {
-    index,
-    async pathOf(key) {
-      const entry = byKey.get(key);
-      if (!entry) throw new Error(`the download is missing ${key} — run the download script again to finish it`);
-      const local = join(dir, entry.path);
-      const st = await lstat(local).catch(() => null);
-      if (!st) throw new Error(`the download is missing ${key} (${entry.path}) — run the download script again to finish it`);
-      if (!st.isFile()) throw new Error(`${entry.path} is not a regular file — download the backup again`);
-      return local;
-    },
-  };
+/** 一份已核对、已固定下来的本地快照 */
+export interface PreparedDownload {
+  snapshot: string;
+  manifest: Manifest;
+  /** 核对过的文件数(数据库归档、Auth 归档、每个 Storage 文件) */
+  files: number;
+  /** 只读这份固定下来的文件;restore 用它,不再回头读下载目录 */
+  store: SnapshotStore;
+  /** 删掉暂存目录;恢复结束后一定要调 */
+  cleanup(): Promise<void>;
 }
 
 async function hashFile(path: string): Promise<{ bytes: number; sha256: string }> {
@@ -122,87 +101,127 @@ function snapshotKey(snapshot: string, file: string): string {
   return posix.join(snapshot, file);
 }
 
-/**
- * 只读的本地快照。createSnapshot 不支持;openSnapshot 只认索引里的那个快照。
- */
-export function dirSnapshotStore(dir: string): SnapshotStore {
-  let opened: Promise<LocalDir> | null = null;
-  const local = () => (opened ??= openDir(dir));
-
-  return {
-    async createSnapshot() {
-      throw new Error("a downloaded backup folder is read-only");
-    },
-    async openSnapshot(name) {
-      const d = await local();
-      const snapshot = d.index.snapshot;
-      if (name && name !== snapshot) {
-        throw new Error(`this download holds snapshot ${snapshot}, not ${name}`);
-      }
-      const copyOut = async (key: string, dest: string) => {
-        const src = await d.pathOf(key);
-        await copyFile(src, dest);
-        return hashFile(dest);
-      };
-      const storage: StorageObjectSource = {
-        async open(bucket, key, range) {
-          const src = await d.pathOf(snapshotKey(snapshot, `storage/${bucket}/${key}`));
-          return createReadStream(src, range ? { start: range.start, end: range.end } : {}) as Readable;
-        },
-      };
-      const reader: SnapshotReader = {
-        name: snapshot,
-        readManifest: async () => readFile(await d.pathOf(snapshotKey(snapshot, "manifest.json")), "utf8"),
-        downloadDump: (manifest, dest) => copyOut(snapshotKey(snapshot, basename(manifest.dump.key)), dest),
-        downloadAuthDump: async (manifest, dest) => {
-          if (manifest.auth?.status !== "included" || !manifest.auth.dump) {
-            throw new Error("this snapshot has no Auth archive");
-          }
-          return copyOut(snapshotKey(snapshot, basename(manifest.auth.dump.key)), dest);
-        },
-        storageFiles: () => null,
-        storageSource: (manifest) => (manifest.storage ? storage : null),
-      };
-      return reader;
-    },
-  };
+async function assertRealDirectory(path: string, what: string): Promise<void> {
+  const st = await lstat(path).catch(() => null);
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`${what} is not a real folder — download the backup again`);
+  }
 }
 
 /**
- * 恢复写任何东西之前,把这份下载逐个核对:manifest 里登记的数据库归档、Auth 归档、每个 Storage 文件
- * 都必须在、大小和 sha256 都对。任何一个不对就不开始(托管 PRD §5.7)。
+ * 把下载目录里要用的文件固定下来再核对:每个文件硬链接(跨文件系统时复制)到下载目录里一个只有本进程
+ * 知道的暂存目录,核对的是暂存的那一份,恢复也只读暂存的那一份。核对和恢复之间再跑一次下载脚本
+ * (它先写临时文件再改名)换掉了原文件,也碰不到已经固定下来的这一份。
+ *
+ * 核对:manifest 里登记的数据库归档、Auth 归档、每个 Storage 文件都必须在、大小和 sha256 都对。
+ * 任何一个不对就不开始(托管 PRD §5.7)。下载目录本身、files/ 和每个文件都不许是符号链接。
  */
-export async function verifyDownloadedSnapshot(dir: string): Promise<{ snapshot: string; manifest: Manifest; files: number }> {
-  const d = await openDir(dir);
-  const snapshot = d.index.snapshot;
-  const manifest = parseManifest(await readFile(await d.pathOf(snapshotKey(snapshot, "manifest.json")), "utf8"));
-  const expected: { key: string; bytes: number; sha256: string }[] = [
-    { key: snapshotKey(snapshot, basename(manifest.dump.key)), bytes: manifest.dump.bytes, sha256: manifest.dump.sha256 },
-  ];
-  if (manifest.auth?.status === "included" && manifest.auth.dump) {
-    const a = manifest.auth.dump;
-    expected.push({ key: snapshotKey(snapshot, basename(a.key)), bytes: a.bytes, sha256: a.sha256 });
+export async function prepareDownloadedSnapshot(dir: string): Promise<PreparedDownload> {
+  const root = await realpath(dir).catch(() => {
+    throw new Error(`${dir} does not exist — point --from-dir at the folder the download script created`);
+  });
+  const indexPath = join(root, DOWNLOAD_INDEX_FILE);
+  const indexStat = await lstat(indexPath).catch(() => null);
+  if (!indexStat || indexStat.isSymbolicLink() || !indexStat.isFile()) {
+    throw new Error(`${dir} has no ${DOWNLOAD_INDEX_FILE} — point --from-dir at the folder the download script created`);
   }
-  for (const f of manifest.storage?.files ?? []) {
-    expected.push({ key: snapshotKey(snapshot, `storage/${f.bucket}/${f.key}`), bytes: f.bytes, sha256: f.sha256 });
-  }
-  const problems: string[] = [];
-  for (const e of expected) {
-    try {
-      const got = await hashFile(await d.pathOf(e.key));
-      if (got.bytes !== e.bytes || got.sha256 !== e.sha256) problems.push(`${e.key} does not match the backup's checksum`);
-    } catch (error) {
-      problems.push((error as Error).message);
+  await assertRealDirectory(join(root, "files"), `${dir}/files`);
+  const index = parseDownloadIndex(await readFile(indexPath, "utf8"));
+  const byKey = new Map(index.files.map((f) => [f.key, f]));
+  const snapshot = index.snapshot;
+
+  const staging = await mkdtemp(join(root, ".restore-"));
+  await chmod(staging, 0o700);
+  const cleanup = () => rm(staging, { recursive: true, force: true });
+  try {
+    const staged = new Map<string, string>();
+    const stage = async (key: string): Promise<string> => {
+      const already = staged.get(key);
+      if (already) return already;
+      const entry = byKey.get(key);
+      if (!entry) throw new Error(`the download is missing ${key} — run the download script again to finish it`);
+      const src = join(root, entry.path);
+      const st = await lstat(src).catch(() => null);
+      if (!st) throw new Error(`the download is missing ${key} (${entry.path}) — run the download script again to finish it`);
+      if (st.isSymbolicLink() || !st.isFile()) throw new Error(`${entry.path} is not a regular file — download the backup again`);
+      const dest = join(staging, String(staged.size + 1));
+      await link(src, dest).catch(async (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EXDEV" && error.code !== "EPERM" && error.code !== "EMLINK") throw error;
+        await copyFile(src, dest);
+      });
+      staged.set(key, dest);
+      return dest;
+    };
+
+    const manifest = parseManifest(await readFile(await stage(snapshotKey(snapshot, "manifest.json")), "utf8"));
+    const expected: { key: string; bytes: number; sha256: string }[] = [
+      { key: snapshotKey(snapshot, basename(manifest.dump.key)), bytes: manifest.dump.bytes, sha256: manifest.dump.sha256 },
+    ];
+    if (manifest.auth?.status === "included" && manifest.auth.dump) {
+      const a = manifest.auth.dump;
+      expected.push({ key: snapshotKey(snapshot, basename(a.key)), bytes: a.bytes, sha256: a.sha256 });
     }
-    if (problems.length >= 20) break;
+    for (const f of manifest.storage?.files ?? []) {
+      expected.push({ key: snapshotKey(snapshot, `storage/${f.bucket}/${f.key}`), bytes: f.bytes, sha256: f.sha256 });
+    }
+    const problems: string[] = [];
+    for (const e of expected) {
+      try {
+        const got = await hashFile(await stage(e.key));
+        if (got.bytes !== e.bytes || got.sha256 !== e.sha256) problems.push(`${e.key} does not match the backup's checksum`);
+      } catch (error) {
+        problems.push((error as Error).message);
+      }
+      if (problems.length >= 20) break;
+    }
+    if (problems.length) {
+      throw new Error(
+        `the downloaded backup is incomplete or changed, so nothing was restored:\n  ` +
+          problems.slice(0, 5).join("\n  ") +
+          (problems.length > 5 ? `\n  …and more` : "") +
+          `\nRun the download script again; it re-fetches anything missing or damaged.`
+      );
+    }
+
+    const pathOf = (key: string): string => {
+      const p = staged.get(key);
+      if (!p) throw new Error(`${key} is not part of this verified download`);
+      return p;
+    };
+    const storageSource: StorageObjectSource = {
+      async open(bucket, key, range) {
+        const src = pathOf(snapshotKey(snapshot, `storage/${bucket}/${key}`));
+        return createReadStream(src, range ? { start: range.start, end: range.end } : {}) as Readable;
+      },
+    };
+    const copyOut = async (key: string, dest: string) => {
+      await copyFile(pathOf(key), dest);
+      return hashFile(dest);
+    };
+    const reader: SnapshotReader = {
+      name: snapshot,
+      // 返回核对时解析的同一份 manifest 原文
+      readManifest: async () => readFile(pathOf(snapshotKey(snapshot, "manifest.json")), "utf8"),
+      downloadDump: (m, dest) => copyOut(snapshotKey(snapshot, basename(m.dump.key)), dest),
+      downloadAuthDump: async (m, dest) => {
+        if (m.auth?.status !== "included" || !m.auth.dump) throw new Error("this snapshot has no Auth archive");
+        return copyOut(snapshotKey(snapshot, basename(m.auth.dump.key)), dest);
+      },
+      storageFiles: () => null,
+      storageSource: (m) => (m.storage ? storageSource : null),
+    };
+    const store: SnapshotStore = {
+      async createSnapshot() {
+        throw new Error("a downloaded backup folder is read-only");
+      },
+      async openSnapshot(name) {
+        if (name && name !== snapshot) throw new Error(`this download holds snapshot ${snapshot}, not ${name}`);
+        return reader;
+      },
+    };
+    return { snapshot, manifest, files: expected.length, store, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
   }
-  if (problems.length) {
-    throw new Error(
-      `the downloaded backup is incomplete or changed, so nothing was restored:\n  ` +
-        problems.slice(0, 5).join("\n  ") +
-        (problems.length > 5 ? `\n  …and more` : "") +
-        `\nRun the download script again; it re-fetches anything missing or damaged.`
-    );
-  }
-  return { snapshot, manifest, files: expected.length };
 }

@@ -9,7 +9,7 @@ import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { runRestore, NO_SOURCE_DATABASE, restoreStatus, finishRestore } from "./restore.js";
 import { fileRestoreRecords } from "./restore-record.js";
-import { dirSnapshotStore, verifyDownloadedSnapshot } from "./dir-store.js";
+import { prepareDownloadedSnapshot, type PreparedDownload } from "./dir-store.js";
 import { recordDrillOutcome } from "./drill-record.js";
 import { DEFAULT_EXPORTER_PORT, startExporter } from "./exporter.js";
 import { exitCleanlyOnSignals, interrupted } from "./interrupt.js";
@@ -319,6 +319,7 @@ program
   .option("--prefix <prefix>", "key prefix inside the bucket (default: backupdrill)")
   .option("--project-name <name>", "project name used in the object key")
   .action(async (opts) => {
+    let prepared: PreparedDownload | null = null;
     try {
       // restore --status / --finish:只针对带 Auth 的恢复,按这台机器上的恢复记录查结果、接着做。
       // --status 只读、只要目标连接串,放在读配置之前:不需要桶的凭据
@@ -349,17 +350,19 @@ program
       if (opts.fromDir && (opts.bucket || opts.endpoint || opts.region || opts.prefix)) {
         throw new Error("--from-dir restores from a downloaded folder; drop --bucket/--endpoint/--region/--prefix");
       }
-      const store = opts.fromDir ? dirSnapshotStore(opts.fromDir) : undefined;
       // 源库连接串不再无条件屏蔽:配置/环境里有真实源时,runRestore 的同源阻断门
       // 要拿它比对;纯 flag 驱动(无任何源配置)才退回占位符
       const overrides = {
         projectName: opts.projectName,
-        storage: {
-          bucket: opts.bucket,
-          endpoint: opts.endpoint,
-          region: opts.region,
-          prefix: opts.prefix,
-        },
+        // --from-dir 不读桶:给 loadConfig 填上不会被用到的桶字段,一台什么都没配的机器也能恢复
+        storage: opts.fromDir
+          ? { bucket: "from-dir", accessKeyId: "from-dir", secretAccessKey: "from-dir" }
+          : {
+              bucket: opts.bucket,
+              endpoint: opts.endpoint,
+              region: opts.region,
+              prefix: opts.prefix,
+            },
       };
       let config;
       try {
@@ -371,6 +374,12 @@ program
           overrides: { ...overrides, databaseUrl: NO_SOURCE_DATABASE },
         });
       }
+      // --from-dir:写任何东西之前把下载的文件固定下来、逐个核对(dry-run 也核对:预检要回答"这份下载能不能用")
+      prepared = opts.fromDir ? await prepareDownloadedSnapshot(opts.fromDir) : null;
+      if (prepared) {
+        log.ok(`Downloaded snapshot ${prepared.snapshot}: ${prepared.files} file(s) match the backup's checksums`);
+      }
+      const store = prepared?.store;
       if (opts.finish) {
         const finished = await finishRestore(config, {
           targetDatabaseUrl: statusTarget!,
@@ -399,11 +408,6 @@ program
         targetServiceRoleKey =
           process.env.BACKUPDRILL_TARGET_SERVICE_ROLE_KEY?.trim() ||
           (await promptSecret("Target service-role key (BACKUPDRILL_TARGET_SERVICE_ROLE_KEY)"));
-      }
-      if (opts.fromDir) {
-        // 写任何东西之前逐个核对下载的文件(dry-run 也核对:预检要回答"这份下载能不能用")
-        const checked = await verifyDownloadedSnapshot(opts.fromDir);
-        log.ok(`Downloaded snapshot ${checked.snapshot}: ${checked.files} file(s) match the backup's checksums`);
       }
       const result = await runRestore(config, {
         store,
@@ -447,6 +451,9 @@ program
     } catch (error) {
       log.error((error as Error).message);
       process.exitCode = 1;
+    } finally {
+      // 暂存的硬链接在下载目录里,恢复结束就删
+      await prepared?.cleanup();
     }
   });
 
