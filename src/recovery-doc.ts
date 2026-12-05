@@ -46,7 +46,7 @@ const AUTH_NOT_INCLUDED_TEXT: Record<string, string> = {
   unsupported_destination: "this destination couldn't hold the Auth archive",
   schemas_include_auth: "the auth schema is part of the database dump",
   schemas_not_plain:
-    "the schema list used a pattern or a quoted name; the Auth users are in the database dump only if one of those patterns matched auth",
+    "a backed-up schema has a name with characters other than lowercase letters, digits and underscores, so the Auth users weren't archived separately, and auth wasn't in the schema list",
   too_large: "the Auth archive was larger than 2 GiB",
   snapshot_unavailable: "a consistent snapshot for the Auth export couldn't be set up",
 };
@@ -92,7 +92,7 @@ export function authRecoveryText(manifest: Manifest, place: RecoveryDocPlace): A
 `
       : "";
   // 空目标检查用的 schema 列表(SQL 字符串字面量,单引号按 SQL 规则加倍)
-  // 含 Auth 的快照里 schemas 全是普通名字(见 authInSchemas),按 pg_dump 的规则规范化后逐个比较
+  // 含 Auth 的快照里 schemas 全是普通名字(备份端 planAuth 保证),按 pg_dump 的规则规范化后逐个比较
   // plainSchemaName 只放行 [a-z0-9_],拼进 SQL 字面量是安全的;万一出现别的(不该发生),整项不放进去
   const schemaListSql = db.schemas
     .map((name) => plainSchemaName(name))

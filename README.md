@@ -21,6 +21,7 @@ This CLI gets your database into a bucket **you** control, with a manifest you c
 ## Requirements
 
 - Node.js ≥ 20
+- A source database on PostgreSQL 12 or newer. Supabase runs PG 15–17. The CLI checks the version before it starts and stops on anything older.
 - `pg_dump` whose **major version ≥ your Supabase Postgres version** (Supabase runs PG 15–17). On macOS: `brew install libpq` then add it to `PATH`, or point `BACKUPDRILL_PG_DUMP` at the binary. The CLI checks this and refuses to run a mismatched dump.
 
 ## Install
@@ -76,8 +77,8 @@ All recognized variables:
 |---|---|---|
 | `BACKUPDRILL_DATABASE_URL` | Source connection string (falls back to `DATABASE_URL`) | — (required) |
 | `BACKUPDRILL_PROJECT_NAME` | Readable name used in object keys and the manifest | `supabase` |
-| `BACKUPDRILL_SCHEMAS` | Comma-separated schemas to dump. If the list includes `auth`, `dump.pgcustom` copies the Auth tables as-is, including any pending password-reset and confirmation tokens, and BackupDrill skips the separate `auth.dump`. When BackupDrill writes a separate `auth.dump`, it clears those tokens before upload | `public` |
-| `BACKUPDRILL_AUTH` | Supabase Auth users (`auth.users` + `auth.identities`) go into `auth.dump` next to the database dump whenever the role can read them. `off` leaves them out. `on` makes a backup that can't include them exit with code 3; the database backup still completes either way. Also `--auth` / `--no-auth`, or `"auth": true/false` in the config file | on when possible |
+| `BACKUPDRILL_SCHEMAS` | Comma-separated schemas to dump. Each entry is read the way `pg_dump --schema` reads it: unquoted names are lowercased, `*` and `?` are wildcards, and a name in double quotes is matched exactly, capitals included (`"Sales"`). `manifest.json` records the schema names the entries matched, with their tables and grants. If nothing matches, the backup stops before it writes anything. If the list includes `auth`, `dump.pgcustom` copies the Auth tables as-is, including any pending password-reset and confirmation tokens, and BackupDrill skips the separate `auth.dump`. It also skips `auth.dump` when a matched schema has a name with anything other than lowercase letters, digits and underscores. When BackupDrill writes a separate `auth.dump`, it clears those tokens before upload | `public` |
+| `BACKUPDRILL_AUTH` | Supabase Auth users (`auth.users` + `auth.identities`) go into `auth.dump` next to the database dump whenever the role can read them. `off` leaves them out. `on` makes a backup that can't include them exit with code 3, including when `auth` is in `BACKUPDRILL_SCHEMAS` but the database has no `auth.users` and `auth.identities` tables; the database backup still completes either way. Also `--auth` / `--no-auth`, or `"auth": true/false` in the config file | on when possible |
 | `BACKUPDRILL_S3_ENDPOINT` | S3-compatible endpoint (R2/B2/self-hosted; omit for AWS S3) | — |
 | `BACKUPDRILL_S3_REGION` | Destination bucket region | `auto` |
 | `BACKUPDRILL_S3_BUCKET` | Destination bucket | — (required) |

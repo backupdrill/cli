@@ -85,7 +85,9 @@ export interface Manifest {
   database: {
     serverVersion: string;
     pgDumpVersion: string;
-    schemas: string[]; // 实际被 dump 的 schema(默认仅 public)
+    // 实际被 dump 的 schema 名字(默认仅 public)。2.12.1 起是备份范围在源库上解析出来的真实名字(见 schema-patterns.ts);
+    // 更早的快照记的是用户写的 --schema 模式,写了 "Public"、通配或加引号的名字时和真实名字对不上
+    schemas: string[];
     tableCount: number;
     estimatedRowTotal: number;
     tables: TableStat[];
@@ -127,7 +129,7 @@ export interface Manifest {
 /**
  * Auth 用户备份的结果。只有 included 的快照带 dump 和统计;其余状态说明为什么没备上。
  *  - included:auth.dump 在快照里,行数可以合法为 0
- *  - skipped:默认开启但做不了(无权读取、没有 auth schema、存储不支持、schemas 可能已含 auth、太大),不算失败
+ *  - skipped:默认开启但做不了(无权读取、没有 auth 表、存储不支持、主 dump 已含 auth、schema 名字不是普通名字、太大),不算失败
  *  - failed:权限够、却在导出或上传时出错;只有显式要求时备份才因此失败
  */
 export const AUTH_STATUSES = ["included", "skipped", "failed"] as const;
