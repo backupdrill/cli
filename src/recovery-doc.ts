@@ -24,6 +24,14 @@ export function markdownCode(text: string): string {
   return `${fence} ${visible} ${fence}`;
 }
 
+/**
+ * 手册里列出的 schema 名字。2.12.1 起它们取自源库本身,可能带反引号、换行、Markdown 符号:
+ * 小写普通名字原样写(和以前的手册一样),其余放进行内代码,控制字符转义、反引号用更长的围栏挡住
+ */
+function markdownSchemaName(name: string): string {
+  return /^[a-z_][a-z0-9_]*$/.test(name) ? name : markdownCode(name);
+}
+
 /** 生成手册所需的非秘密快照坐标。刻意不收连接串/密钥类型——签名即防线。 */
 export interface RecoveryDocContext {
   snapshot: string; // 快照时间戳目录名
@@ -45,8 +53,11 @@ const AUTH_NOT_INCLUDED_TEXT: Record<string, string> = {
   no_auth_schema: "the source database has no Supabase auth schema",
   unsupported_destination: "this destination couldn't hold the Auth archive",
   schemas_include_auth: "the auth schema is part of the database dump",
+  // 2.12.1 之前的快照:用了模式写法,算不清选中了哪些 schema
   schemas_not_plain:
-    "a backed-up schema has a name with characters other than lowercase letters, digits and underscores, so the Auth users weren't archived separately, and auth wasn't in the schema list",
+    "the schema list used a pattern or a quoted name; the Auth users are in the database dump only if one of those patterns matched auth",
+  schema_names_not_plain:
+    "a backed-up schema name wasn't a plain lowercase identifier, so BackupDrill didn't write a separate Auth archive, and auth wasn't among the backed-up schemas",
   too_large: "the Auth archive was larger than 2 GiB",
   snapshot_unavailable: "a consistent snapshot for the Auth export couldn't be set up",
 };
@@ -214,6 +225,9 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
   const db = manifest.database;
   const extensions = db.extensions ?? [];
   const storage = manifest.storage;
+  // 授权 SQL 里有取自源库的 schema 和对象名,可能带反引号:围栏比 SQL 里最长的一串反引号还长,名字关不掉它
+  const grantsSql = recoveryGrantsSql(db);
+  const sqlFence = "`".repeat(Math.max(3, ...[...grantsSql.matchAll(/`+/g)].map((m) => m[0].length + 1)));
   const mb = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
   // 归档格式跟随 dump 工具版本(允许比服务端新):pg_restore 必须 ≥ 两者较大值,
   // 只按服务端版本指引会让 PG17 的 pg_restore 读不了 PG18 pg_dump 写的归档。
@@ -352,7 +366,7 @@ works with standard PostgreSQL tools against this bucket alone.
 
 - **Database dump**: \`${manifest.dump.key}\`
   (pg_dump custom format, ${mb(manifest.dump.bytes)} MB, sha256 \`${manifest.dump.sha256}\`)
-  - schemas: ${db.schemas.join(", ")} — ${db.tableCount} tables, ~${db.estimatedRowTotal.toLocaleString("en-US")} rows at backup time
+  - schemas: ${db.schemas.map(markdownSchemaName).join(", ")} — ${db.tableCount} tables, ~${db.estimatedRowTotal.toLocaleString("en-US")} rows at backup time
   - source PostgreSQL ${db.serverVersion}, archive written by ${db.pgDumpVersion} — restore with pg_restore ${requiredRestoreMajor} or newer (the archive format follows the dump tool, not the server)
 ${
   extensions.length
@@ -398,9 +412,9 @@ ${restoreSteps}
    afterwards, revoke it on any table you had kept private:`
    }
 
-\`\`\`sql
-${recoveryGrantsSql(db)}
-\`\`\`
+${sqlFence}sql
+${grantsSql}
+${sqlFence}
 
 ## Restore Storage files
 

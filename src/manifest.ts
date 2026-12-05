@@ -129,7 +129,8 @@ export interface Manifest {
 /**
  * Auth 用户备份的结果。只有 included 的快照带 dump 和统计;其余状态说明为什么没备上。
  *  - included:auth.dump 在快照里,行数可以合法为 0
- *  - skipped:默认开启但做不了(无权读取、没有 auth 表、存储不支持、主 dump 已含 auth、schema 名字不是普通名字、太大),不算失败
+ *  - skipped:默认开启但做不了(无权读取、没有 auth 表、存储不支持、主 dump 已含 auth、schema 名字不是普通名字、太大),不算失败。
+ *    schemas_not_plain 是 2.12.1 之前的"用了模式写法";2.12.1 起按解析出的名字判断,记 schema_names_not_plain
  *  - failed:权限够、却在导出或上传时出错;只有显式要求时备份才因此失败
  */
 export const AUTH_STATUSES = ["included", "skipped", "failed"] as const;
@@ -139,6 +140,7 @@ export const AUTH_SKIP_REASONS = [
   "unsupported_destination",
   "schemas_include_auth",
   "schemas_not_plain",
+  "schema_names_not_plain",
   "too_large",
   "snapshot_unavailable",
 ] as const;

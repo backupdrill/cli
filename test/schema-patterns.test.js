@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runBackup } from "../dist/backup.js";
@@ -28,9 +28,26 @@ async function available(cmd, args) {
 }
 const canRun =
   (await available("docker", ["version"])) && (await available(realPgDump, ["--version"])) && (await available(pgRestore, ["--version"]));
+const canRunPsql = canRun && (await available("psql", ["--version"]));
+
+async function withEnv(vars, fn) {
+  const previous = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  for (const [k, v] of Object.entries(vars)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(previous)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
 
 test("schemaPatternRegex follows pg_dump's patternToSQLRegex", async () => {
-  const { schemaPatternRegex, schemaDumpArg } = await import("../dist/schema-patterns.js");
+  const { schemaPatternRegex } = await import("../dist/schema-patterns.js");
   const cases = [
     ["public", "^(public)$"],
     ["Public", "^(public)$"], // 不加引号折小写
@@ -50,12 +67,55 @@ test("schemaPatternRegex follows pg_dump's patternToSQLRegex", async () => {
   for (const [pattern, regex] of cases) assert.equal(schemaPatternRegex(pattern), regex, pattern);
   // 引号外的点是 pg_dump 的"数据库名.schema",不支持,说清楚
   assert.throws(() => schemaPatternRegex("postgres.public"), /database\.schema/);
-  // 解析出来的名字原样只选中自己
-  assert.equal(schemaDumpArg("public"), "public");
-  assert.equal(schemaDumpArg("Sales"), '"Sales"');
-  assert.equal(schemaDumpArg("a$b"), '"a$b"');
-  assert.equal(schemaDumpArg('we"ird'), '"we""ird"');
-  assert.equal(schemaDumpArg("x.y"), '"x.y"');
+});
+
+test("schema names from the database are shown safely in RECOVERY.md and on the terminal", async () => {
+  const { schemaNamesText } = await import("../dist/schema-patterns.js");
+  const { renderRecoveryDoc } = await import("../dist/recovery-doc.js");
+  // 2.12.1 起 manifest 里的名字取自源库:建 schema 的人能在名字里放反引号、换行、控制字符
+  const hostile = "x`y\n## Injected heading\n- [click](https://evil.example)\u001b[2J";
+  const manifest = {
+    schemaVersion: 2,
+    toolVersion: "2.12.1",
+    createdAt: "2026-12-05T00:00:00Z",
+    projectName: "p",
+    database: {
+      serverVersion: "17.2", pgDumpVersion: "pg_dump (PostgreSQL) 17.11",
+      schemas: ["public", hostile, "Sales"], tableCount: 1, estimatedRowTotal: 1, tables: [], extensions: [],
+    },
+    dump: { key: "k/dump.pgcustom", bytes: 1, sha256: "a" },
+    storage: null,
+  };
+  const doc = renderRecoveryDoc(manifest, { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
+  // 授权 SQL 里也有取自源库的名字,包它的代码块不能被名字里的反引号提前关掉
+  const breaker = "x\n```\n# Closed the fence";
+  const fenced = renderRecoveryDoc(
+    {
+      ...manifest,
+      database: { ...manifest.database, schemas: ["public", breaker], grants: [{ kind: "schema", schema: breaker, privileges: { anon: ["USAGE"] } }] },
+    },
+    { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" }
+  );
+  const lines = fenced.split("\n");
+  const open = lines.findIndex((line) => line === "do $grants$") - 1;
+  assert.match(lines[open], /^`{3,}sql$/);
+  const fence = lines[open].slice(0, -"sql".length);
+  const close = lines.findIndex((line, i) => i > open && line === fence);
+  assert.ok(open >= 0 && close > open);
+  assert.ok(fence.length > 3, "the fence is longer than the name's backtick run");
+  const nameLines = lines.flatMap((line, i) => (line.startsWith("# Closed the fence") ? [i] : []));
+  assert.ok(nameLines.length > 0);
+  assert.ok(nameLines.every((i) => i > open && i < close), "the name's lines stay inside the SQL block");
+  const schemaLines = doc.split("\n").filter((line) => line.includes("- schemas:"));
+  assert.equal(schemaLines.length, 1);
+  assert.equal(schemaLines[0], "  - schemas: public, `` x`y\\u000a## Injected heading\\u000a- [click](https://evil.example)\\u001b[2J ``, ` Sales ` — 1 tables, ~1 rows at backup time");
+  assert.doesNotMatch(doc, /^## Injected/m);
+  assert.doesNotMatch(doc, /^- \[click\]/m);
+  assert.doesNotMatch(doc, /\u001b/);
+  // 普通名字原样,其余加引号、转义,一行里说完
+  const text = schemaNamesText(["public", hostile, "Sales"]);
+  assert.equal(text, 'public, "x`y\\n## Injected heading\\n- [click](https://evil.example)\\u001b[2J", "Sales"');
+  assert.doesNotMatch(text, /[\u0000-\u001f]/);
 });
 
 /** pg_restore --list 里的表(不含 TABLE DATA 行),"schema.table" 的集合 */
@@ -168,7 +228,7 @@ test(
         const { created, store } = countingStore();
         await assert.rejects(
           runBackup({ projectName: "none", databaseUrl: url, schemas: ["SALEZ", "nope_*"] }, { store }),
-          /No schema in this database matches "SALEZ", "nope_\*"/
+          /No schema matches "SALEZ", "nope_\*"\. Check the patterns/
         );
         assert.equal(created(), 0);
       });
@@ -180,6 +240,59 @@ test(
           /The schema entry "\(app" isn't a valid pattern/
         );
         assert.equal(created(), 0);
+      });
+
+      await t.test("a wildcard that reaches PostgreSQL's own schemas: refused before anything is written", async () => {
+        const { created, store } = countingStore();
+        await assert.rejects(
+          runBackup({ projectName: "system", databaseUrl: url, schemas: ["public", "information_*"] }, { store }),
+          /select PostgreSQL's own schemas \(information_schema\)/
+        );
+        assert.equal(created(), 0);
+      });
+
+      await t.test("a schema renamed while pg_dump runs: the backup fails instead of writing a manifest that doesn't match", {
+        skip: canRunPsql ? false : "requires psql",
+      }, async () => {
+        // pg_dump 启动前一刻把 app_two 改名:解析在它之前,pg_dump 看到的是改名之后的
+        const wrapper = join(work, "pg_dump_rename");
+        writeFileSync(
+          wrapper,
+          `#!/bin/sh\ncase "$*" in *--schema=*) psql "${url}" -q -c "alter schema app_two rename to app_three" >/dev/null ;; esac\nexec "${realPgDump}" "$@"\n`
+        );
+        chmodSync(wrapper, 0o755);
+        const { mem, store } = countingStore();
+        try {
+          await assert.rejects(
+            withEnv({ BACKUPDRILL_PG_DUMP: wrapper }, () =>
+              runBackup({ projectName: "renamed", databaseUrl: url, schemas: ["APP_*"] }, { store })
+            ),
+            /The schemas matching your patterns changed while the backup ran \(before: app_one, app_two; after: app_one, app_three\)/
+          );
+          assert.equal(mem.manifest(), undefined, "no manifest written");
+        } finally {
+          await sql(
+            url,
+            "do $$ begin if exists (select 1 from pg_namespace where nspname = 'app_three') then alter schema app_three rename to app_two; end if; end $$"
+          );
+        }
+      });
+
+      await t.test("a non-ASCII pattern with a non-UTF-8 PGCLIENTENCODING: refused before anything is written", async () => {
+        const { created, store } = countingStore();
+        await assert.rejects(
+          withEnv({ PGCLIENTENCODING: "LATIN1" }, () =>
+            runBackup({ projectName: "latin1", databaseUrl: url, schemas: ["public", "café_*"] }, { store })
+          ),
+          /PGCLIENTENCODING is "LATIN1", so pg_dump would read the schema pattern\(s\) "café_\*" differently/
+        );
+        assert.equal(created(), 0);
+        // ASCII 模式不受客户端编码影响,照常备份
+        const ok = countingStore();
+        const manifest = await withEnv({ PGCLIENTENCODING: "LATIN1" }, () =>
+          runBackup({ projectName: "latin1-ascii", databaseUrl: url, schemas: ["public"] }, { store: ok.store })
+        );
+        assert.deepEqual(manifest.database.schemas, ["public"]);
       });
 
       await t.test("database.schema form: refused up front instead of guessing", async () => {

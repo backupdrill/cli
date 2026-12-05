@@ -238,3 +238,30 @@ test(
     });
   }
 );
+
+test(
+  "backup with --auth on and auth in the schema list, on a database without Auth tables: exit 3, database saved, /fail ping",
+  { skip: canRun ? false : "requires Docker + pg_dump" },
+  async () => {
+    await withPostgres(async (databaseUrl) => {
+      objects.clear();
+      pings = [];
+      const result = await runCli(["backup"], {
+        BACKUPDRILL_DATABASE_URL: databaseUrl,
+        BACKUPDRILL_PING_URL: `${hcBase}/${UUID}`,
+        BACKUPDRILL_AUTH: "on",
+        BACKUPDRILL_SCHEMAS: "public,auth",
+      });
+      assert.equal(result.code, 3, result.stderr);
+      const out = JSON.parse(result.stdout.trim());
+      assert.equal(out.ok, false);
+      assert.deepEqual(out.database, { ok: true });
+      assert.deepEqual(out.auth, { status: "failed", reason: "no_auth_schema" });
+      assert.deepEqual(out.manifest.database.schemas, ["public"]);
+      assert.match(result.stderr, /Auth users backup failed: this database has no Supabase auth schema/);
+      assert.ok([...objects.keys()].some((key) => key.endsWith("/dump.pgcustom")), "the database dump is in the bucket");
+      assert.ok([...objects.keys()].some((key) => key.endsWith("/manifest.json")));
+      assert.deepEqual(pings.map((p) => p.path), [`/${UUID}/start`, `/${UUID}/fail`]);
+    });
+  }
+);

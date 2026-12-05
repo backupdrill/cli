@@ -1,11 +1,14 @@
 import type { Client } from "pg";
+import { quotedName } from "./auth-backup.js";
 
 /**
  * 备份范围(BACKUPDRILL_SCHEMAS / --schema)的每一项都是 pg_dump 的 --schema 模式,不是 schema 名字:
  * 不加引号的字母折成小写,* 和 ? 是通配,双引号里按字面,双引号外别的正则字符原样交给 PostgreSQL。
  * manifest 的表清单、授权记录、体积估算以前直接拿这些字符串去比 pg_namespace.nspname,
  * 写了 "Public"、"app_*" 或 "\"Sales\"" 时就和 pg_dump 实际导出的对不上,漏表、漏授权。
- * 现在先在源库上把模式解析成 schema 名字,之后所有地方(含 pg_dump 自己)都只用这份名字。
+ * 现在先在源库上把模式解析成 schema 名字,manifest、授权、Auth 判断都用这份名字。
+ * pg_dump 自己仍拿用户写的模式:换成解析出的名字的话,解析和转储之间改了名的 schema 会整个漏掉,
+ * 客户端编码不是 UTF-8 时名字也可能对不上;转储前后各解析一次、不一致就让备份失败(见 runBackup)。
  */
 
 /** 数据库名.schema 这种写法:pg_dump 有自己的一套规则,我们不跟着猜,直接拒绝 */
@@ -56,10 +59,17 @@ export function schemaPatternRegex(pattern: string): string {
   return `${re})$`;
 }
 
+/** PostgreSQL 自己的 schema:pg_dump 遇到能匹配它们的模式会照样导出,但这样的归档恢复不到任何库里 */
+function isSystemSchema(name: string): boolean {
+  return name.startsWith("pg_") || name === "information_schema";
+}
+
 /**
  * 在源库上解析备份范围,返回 pg_dump 会导出的 schema 名字(按模式的顺序,每个模式内按名字排序,去重)。
- * 和 pg_dump 一样逐个模式查 pg_namespace、用库的默认排序规则做正则匹配,不排除任何 schema:
- * 写 "*" 的话 pg_dump 也会把 pg_catalog 这些带上。一个都没匹配到就报错,pg_dump 这时也会拒绝导出。
+ * 和 pg_dump 一样逐个模式查 pg_namespace、用库的默认排序规则做正则匹配。
+ * 一个都没匹配到就报错,pg_dump 这时也会拒绝导出。
+ * 匹配到 pg_catalog、information_schema 这些系统 schema 也报错:pg_dump 会把它们导出来,
+ * 可任何目标库里它们都已经有内容,恢复的空库检查一定不过,等于备了一份恢复不了的快照
  */
 export async function resolveSchemaPatterns(client: Client, patterns: string[]): Promise<string[]> {
   const names: string[] = [];
@@ -81,19 +91,28 @@ export async function resolveSchemaPatterns(client: Client, patterns: string[]):
     }
     for (const { name } of rows) if (!names.includes(name)) names.push(name);
   }
+  const system = names.filter(isSystemSchema);
+  if (system.length) {
+    throw new Error(
+      `The schema patterns select PostgreSQL's own schemas (${schemaNamesText(system)}), ` +
+        `and a backup that holds them can't be restored. List your schemas by name, or narrow the wildcard.`
+    );
+  }
   if (names.length === 0) {
     throw new Error(
-      `No schema in this database matches ${patterns.map((p) => JSON.stringify(p)).join(", ")}, ` +
-        `so there is nothing to back up. Check BACKUPDRILL_SCHEMAS / --schema.`
+      `No schema matches ${patterns.map((p) => JSON.stringify(p)).join(", ")}. ` +
+        `Check the patterns in BACKUPDRILL_SCHEMAS or --schema.`
     );
   }
   return names;
 }
 
+
 /**
- * 解析出来的 schema 名字 → 只选中它自己的 --schema 参数。小写的普通名字原样写(默认的 public 和以前逐字一致),
- * 其余加双引号、引号加倍:引号里的字母不折小写、正则字符和 $ 都按字面,点也不再是分隔符
+ * 把 schema 名字列给人看(终端、报错)。2.12.1 起 manifest 里的名字取自源库本身,建 schema 的人
+ * 可以在名字里放换行、引号、控制字符;小写普通名字原样显示,其余一律加引号并把控制字符转义,
+ * 不让一个名字改写终端里的其他内容或伪造出另一行输出
  */
-export function schemaDumpArg(name: string): string {
-  return /^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${name.replace(/"/g, '""')}"`;
+export function schemaNamesText(names: string[]): string {
+  return names.map((name) => (/^[a-z_][a-z0-9_]*$/.test(name) ? name : quotedName(name))).join(", ");
 }

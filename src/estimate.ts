@@ -3,7 +3,7 @@ import type { BackupConfig } from "./config.js";
 import { measureStorage } from "./storage.js";
 import { log } from "./log.js";
 import { connectPg } from "./supabase-ca.js";
-import { resolveSchemaPatterns } from "./schema-patterns.js";
+import { resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
 
 /**
  * Supabase egress 定价(2026-07-10 经核实,来源见 README「Egress & cost」)。
@@ -122,7 +122,7 @@ export async function runEstimate(
 ): Promise<EgressProjection> {
   log.step("Measuring database size…");
   const { bytes: dbBytes, schemas } = await measureDbBytes(config.databaseUrl, config.schemas);
-  log.ok(`Database (schema ${schemas.join(", ")}): ${(dbBytes / GB).toFixed(2)} GB (upper bound)`);
+  log.ok(`Database (schema ${schemaNamesText(schemas)}): ${(dbBytes / GB).toFixed(2)} GB (upper bound)`);
 
   let storageBytes = 0;
   if (config.supabaseStorage) {

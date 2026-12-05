@@ -49,6 +49,7 @@ import { primaryAuthRestoreError,
 } from "./auth-restore.js";
 import { parsePgDumpMajor } from "./backup.js";
 import { log } from "./log.js";
+import { schemaNamesText } from "./schema-patterns.js";
 
 /** 归档可读性要求:pg_restore 必须 ≥ max(写入工具版本, 源服务端版本)——格式跟随写入工具。 */
 export function requiredRestoreToolMajor(manifest: Manifest): number {
@@ -291,7 +292,7 @@ export function nonEmptyTargetMessage(
   alsoRestoringStorage: boolean
 ): string {
   const message =
-    `target schema(s) ${schemas.join(", ")} contain ${objectCount} existing object(s) — ` +
+    `target schema(s) ${schemaNamesText(schemas)} contain ${objectCount} existing object(s) — ` +
     `restore only writes into an empty target. Create a fresh Supabase project ` +
     `(or empty these schemas) and retry.`;
   if (!alsoRestoringStorage) return message;
@@ -359,7 +360,7 @@ async function targetStateAfterFailure(targetUrl: string, schemas: string[]): Pr
     );
   }
   return (
-    ` The restore runs in one transaction, yet schema(s) ${schemas.join(", ")} now hold ${objectCount} ` +
+    ` The restore runs in one transaction, yet schema(s) ${schemaNamesText(schemas)} now hold ${objectCount} ` +
     `object(s), so it may have committed before pg_restore lost its connection. Check the target before ` +
     `doing anything else; restore won't write into it again while those objects are there.`
   );
@@ -370,7 +371,7 @@ const AUTH_USERS_GUIDE = "https://github.com/backupdrill/cli#tables-that-referen
 
 function referencesHint(schemas: string[]): string {
   return (
-    `This backup only holds schema(s) ${schemas.join(", ")}, so those rows have to be on the target before ` +
+    `This backup only holds schema(s) ${schemaNamesText(schemas)}, so those rows have to be on the target before ` +
     `the restore. Copy them over first (Supabase Auth users: ${AUTH_USERS_GUIDE}), then run restore again.`
   );
 }
@@ -398,7 +399,7 @@ function logExternalReferences(check: ExternalReferenceCheck, schemas: string[],
       );
     }
   } else if (!check.unchecked.length) {
-    log.ok(`references outside the backup: no foreign key points outside ${schemas.join(", ")}`);
+    log.ok(`references outside the backup: no foreign key points outside ${schemaNamesText(schemas)}`);
   }
   return [];
 }
@@ -422,7 +423,7 @@ async function dryRunPreflight(
   const db = manifest.database;
   const mb = (n: number) => (n / 1024 / 1024).toFixed(1);
   log.ok(
-    `coverage: schemas ${db.schemas.join(", ")} — ${db.tableCount} tables, ` +
+    `coverage: schemas ${schemaNamesText(db.schemas)} — ${db.tableCount} tables, ` +
       `~${db.estimatedRowTotal.toLocaleString()} rows, dump ${mb(manifest.dump.bytes)} MB`
   );
   log.ok(
@@ -466,7 +467,7 @@ async function dryRunPreflight(
     }
     try {
       await assertEmptyTarget(targetUrl, db.schemas, alsoRestoringStorage);
-      log.ok(`target schemas (${db.schemas.join(", ")}) are empty`);
+      log.ok(`target schemas (${schemaNamesText(db.schemas)}) are empty`);
     } catch (error) {
       blockers.push((error as Error).message);
       log.error(`empty-target check: ${(error as Error).message}`);

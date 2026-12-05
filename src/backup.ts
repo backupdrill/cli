@@ -27,7 +27,7 @@ import { TOOL_VERSION } from "./version.js";
 import { parsePgDumpMajor } from "./pgbin.js";
 import { relationBytes } from "./estimate.js";
 import { captureIdentifiedGrants, grantsHeldThroughout, type IdentifiedGrants } from "./grants.js";
-import { resolveSchemaPatterns, schemaDumpArg } from "./schema-patterns.js";
+import { resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
 
 // 解析函数搬到了 pgbin(演练与恢复都要读 pg_restore 版本,放这里会成环);保留旧出口
 export { parsePgDumpMajor };
@@ -73,8 +73,8 @@ interface DbFacts {
   serverVersionNum: number;
   /** 备份范围(pg_dump 的 --schema 模式)在源库上解析出来的 schema 名字,见 schema-patterns.ts */
   schemas: string[];
-  /** auth.users 和 auth.identities 两张表都在(和 inspectAuth 同一口径);不在 schemas 里时不查,记 false */
-  authTablesPresent: boolean;
+  /** 主 dump 会带上的 Auth 表(auth.users / auth.identities 里的哪几张);auth 不在 schemas 里时为空 */
+  authTablesDumped: string[];
   tables: TableStat[];
   extensions: ExtensionInfo[];
   /** 要转储的表的磁盘占用;量不出来时为 null(只影响分片大小,不影响备份本身) */
@@ -121,21 +121,21 @@ async function inspectDatabase(
         order by 1, 2`,
       [schemas]
     );
-    // 备份范围带上 auth 时,两张 Auth 表在不在决定这次算不算备了 Auth 用户(见 planAuth)。
-    // 和 inspectAuth 同一口径:按名字查普通表或分区表,物化视图不算
-    const authTablesPresent =
-      schemas.includes("auth") &&
-      Number(
-        (
-          await client.query<{ n: string }>(
-            `select count(*) as n
+    // 备份范围带上 auth 时,两张 Auth 表会不会进主 dump 决定这次算不算备了 Auth 用户(见 planAuth)。
+    // 和 inspectAuth 同一口径:按名字查普通表或分区表,物化视图不算;扩展自己的表 pg_dump 不导出,也不算
+    const authTablesDumped = schemas.includes("auth")
+      ? (
+          await client.query<{ name: string }>(
+            `select c.relname as name
                from pg_class c
                join pg_namespace n on n.oid = c.relnamespace
-              where n.nspname = 'auth' and c.relname = any($1::text[]) and c.relkind in ('r', 'p')`,
+              where n.nspname = 'auth' and c.relname = any($1::text[]) and c.relkind in ('r', 'p')
+                and not exists (select 1 from pg_depend d
+                                 where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')`,
             [[...AUTH_TABLES]]
           )
-        ).rows[0].n
-      ) === AUTH_TABLES.length;
+        ).rows.map((r) => r.name)
+      : [];
     // 非内置扩展清单(排除必装的 plpgsql):--schema 转储不含 CREATE EXTENSION,
     // 演练沙箱要靠它在恢复前把扩展类型(如 vector)装回来
     const extensions = await client.query<ExtensionInfo>(
@@ -159,7 +159,7 @@ async function inspectDatabase(
       serverVersion: version.rows[0].server_version,
       serverVersionNum: Number(versionNum.rows[0].server_version_num),
       schemas,
-      authTablesPresent,
+      authTablesDumped,
       tables: tables.rows.map((r) => ({
         schema: r.schema,
         name: r.name,
@@ -173,6 +173,32 @@ async function inspectDatabase(
   }
 }
 
+async function readSchemaNames(databaseUrl: string, patterns: string[]): Promise<string[]> {
+  const client = await connectPg(databaseUrl);
+  try {
+    return await resolveSchemaPatterns(client, patterns);
+  } finally {
+    await client.end();
+  }
+}
+
+/**
+ * pg_dump 按客户端编码读命令行里的模式,BackupDrill 的连接用 UTF-8。PGCLIENTENCODING 设成别的编码、
+ * 模式里又有非 ASCII 字符时,两边匹配到的 schema 可能不一样,manifest 就对不上转储:动手之前拦下
+ */
+function assertPatternsReadAlike(patterns: string[]): void {
+  const encoding = process.env.PGCLIENTENCODING?.trim();
+  if (!encoding || /^(utf-?8|unicode)$/i.test(encoding)) return;
+  const nonAscii = patterns.filter((p) => /[^\x00-\x7f]/.test(p));
+  if (nonAscii.length) {
+    throw new Error(
+      `PGCLIENTENCODING is ${JSON.stringify(encoding)}, so pg_dump would read the schema pattern(s) ` +
+        `${nonAscii.map((p) => JSON.stringify(p)).join(", ")} differently from BackupDrill. ` +
+        `Unset PGCLIENTENCODING or set it to UTF8.`
+    );
+  }
+}
+
 async function readGrants(databaseUrl: string, schemas: string[]): Promise<IdentifiedGrants[]> {
   const client = await connectPg(databaseUrl);
   try {
@@ -183,17 +209,16 @@ async function readGrants(databaseUrl: string, schemas: string[]): Promise<Ident
 }
 
 /**
- * 主 dump 的 pg_dump 参数。schemas 是已经解析好的 schema 名字(见 schema-patterns.ts),每个只选中它自己,
- * pg_dump 导出的范围和 manifest、授权记录用的是同一份。备份默认的 public 这类小写普通名字原样写,
- * snapshotId 省略时与 2.10.0 之前逐字一致(Auth 关闭时就是这样)
+ * 主 dump 的 pg_dump 参数。patterns 是用户写的 --schema 模式,原样交给 pg_dump(为什么不换成解析出的名字见
+ * schema-patterns.ts)。snapshotId 省略时与 2.10.0 之前逐字一致(Auth 关闭时就是这样)
  */
-export function mainDumpArgs(schemas: string[], snapshotId?: string): string[] {
+export function mainDumpArgs(patterns: string[], snapshotId?: string): string[] {
   return [
     "--format=custom",
     "--no-owner",
     "--no-privileges",
     ...(snapshotId ? [`--snapshot=${snapshotId}`] : []),
-    ...schemas.map((s) => `--schema=${schemaDumpArg(s)}`),
+    ...patterns.map((s) => `--schema=${s}`),
   ];
 }
 
@@ -385,9 +410,13 @@ const AUTH_SKIP_TEXT: Record<string, string> = {
   no_auth_schema: "this database has no Supabase auth schema",
   unsupported_destination: "this backup destination can't hold the Auth archive yet",
   schemas_include_auth: "your schema list includes auth, so the Auth users are in the database dump",
+  // 2.12.1 之前:模式写法算不清选中哪些 schema。新快照不再记这个原因,旧快照的说法照旧
   schemas_not_plain:
-    "a schema in this backup has a name with characters other than lowercase letters, digits and underscores, " +
-    "so the Auth users aren't backed up separately (and auth isn't in your schema list, so they aren't in the database dump either)",
+    "your schema list uses a pattern or a quoted name, so the Auth users aren't backed up separately " +
+    "(they are in the database dump only if one of those patterns matches auth)",
+  schema_names_not_plain:
+    "a selected schema name isn't a plain lowercase identifier (a lowercase ASCII letter or underscore, then letters, digits or underscores), " +
+    "so the Auth users aren't backed up separately; auth isn't among the selected schemas, so they aren't in the database dump either",
   too_large: "the Auth archive is larger than 2 GiB",
   snapshot_unavailable: "a consistent snapshot for the Auth export couldn't be set up",
 };
@@ -409,23 +438,24 @@ type AuthPlan =
 async function planAuth(
   writer: SnapshotWriter,
   mode: AuthMode,
-  db: Pick<DbFacts, "schemas" | "authTablesPresent">,
+  db: Pick<DbFacts, "schemas" | "authTablesDumped">,
   databaseUrl: string
 ): Promise<AuthPlan> {
   // db.schemas 是备份范围在源库上解析出来的 schema 名字,和主 dump 导出的一致(见 schema-patterns.ts)
   const authDumped = db.schemas.includes("auth");
-  const authTablesDumped = authDumped && db.authTablesPresent;
-  // 2.11.1 起只有 auth.dump 抹掉待处理 token;主 dump 带着 Auth 表时,里面的还是原样(含 token),
-  // 每次备份提醒一句。不管 Auth 备份开没开都提醒:主 dump 的内容和它无关
-  if (authTablesDumped) {
+  const authTablesDumped = AUTH_TABLES.every((name) => db.authTablesDumped.includes(name));
+  // 2.11.1 起只有 auth.dump 抹掉待处理 token;主 dump 带着 auth.users 时,里面的 token 还是原样,
+  // 每次备份提醒一句(只看 auth.users,token 都在这张表里)。不管 Auth 备份开没开都提醒:主 dump 的内容和它无关
+  if (db.authTablesDumped.includes("users")) {
     log.warn(
       "Your schema list includes auth, so dump.pgcustom holds the Auth tables as they are, " +
         "including pending password-reset and confirmation tokens. Only auth.dump has them cleared."
     );
   }
   if (mode === "off") return { kind: "none" };
-  // 主 dump 已经带上 auth:今天怎样以后还怎样,不另备一份。两张 Auth 表真在里面才算备上了(skipped,数据在主 dump 里);
-  // auth 这个 schema 在、表不在(不是 Supabase 的库),显式要求时记 failed——不能在 Auth 用户哪份归档都不在时报成功
+  // 主 dump 已经带上 auth:今天怎样以后还怎样,不另备一份。两张 Auth 表都会进主 dump 才算备上了(skipped,数据在主 dump 里);
+  // auth 这个 schema 在、表缺了一张(不是 Supabase 的库,或表归扩展所有、pg_dump 不导出),
+  // 显式要求时记 failed——不能在 Auth 用户哪份归档都不在时报成功
   if (authDumped) {
     return {
       kind: "settled",
@@ -435,7 +465,7 @@ async function planAuth(
   // 单独的 auth.dump 只在每个 schema 名字都是小写普通名字时才做:名字会进 RECOVERY.md 里给人复制的 SQL 和 shell,
   // 恢复端也按这个规则读(plainSchemaName)。带大写、$ 这类字符的名字(加引号建的 schema)不给拼接出错的机会
   if (!db.schemas.every((name) => plainSchemaName(name) === name)) {
-    return { kind: "settled", section: authNotDone(mode, "schemas_not_plain") };
+    return { kind: "settled", section: authNotDone(mode, "schema_names_not_plain") };
   }
   if (!writer.uploadAuthDump || !writer.authDumpKey) {
     return { kind: "settled", section: authNotDone(mode, "unsupported_destination") };
@@ -722,12 +752,12 @@ export async function runBackup(
   const pgDumpBin = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
 
   log.step("Inspecting database…");
+  assertPatternsReadAlike(config.schemas);
   const db = await inspectDatabase(config.databaseUrl, config.schemas);
-  // 往下一律用解析出来的 schema 名字:pg_dump 的参数、授权、Auth 判断、manifest 都是同一份
-  const scoped: BackupConfig = { ...config, schemas: db.schemas };
+  // 授权、Auth 判断、manifest 用解析出来的 schema 名字;pg_dump 拿原样的模式(见 schema-patterns.ts)
   const serverMajor = majorOf(db.serverVersionNum);
   log.ok(
-    `Postgres ${db.serverVersion} — schema(s) ${db.schemas.join(", ")}: ` +
+    `Postgres ${db.serverVersion} — schema(s) ${schemaNamesText(db.schemas)}: ` +
       `${db.tables.length} tables, ` +
       `~${db.tables.reduce((n, t) => n + t.estimatedRows, 0).toLocaleString()} rows`
   );
@@ -759,8 +789,8 @@ export async function runBackup(
   // 按 Supabase 以前的默认授权开放 public,会把源库关着的表打开
   const grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
 
-  // Auth 用户另备一份(2.10.0 起,见 auth-backup.ts)。库调用方没传 = 关闭,下面走的就是之前的那条路,
-  // 参数、文件、manifest 都和之前一样。共享快照在转储前一刻才导出,尽量少占连接
+  // Auth 用户另备一份(2.10.0 起,见 auth-backup.ts)。库调用方没传 = 关闭:不另导 auth.dump、pg_dump 不带 --snapshot,
+  // manifest 里没有 auth 段。共享快照在转储前一刻才导出,尽量少占连接
   const authMode: AuthMode = config.auth ?? "off";
   const authPlan = await planAuth(writer, authMode, db, config.databaseUrl);
   let auth: AuthSection | undefined = authPlan.kind === "settled" ? authPlan.section : undefined;
@@ -769,20 +799,30 @@ export async function runBackup(
   let bytes: number;
   let sha256: string;
   if (authPlan.kind === "dump") {
-    const result = await dumpWithAuth(scoped, writer, pgDumpBin, db.relationBytes, authMode, authPlan);
+    const result = await dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, authPlan);
     ({ bytes, sha256 } = result.main);
     auth = result.auth;
   } else {
     ({ bytes, sha256 } = await streamPgDump({
       databaseUrl: config.databaseUrl,
       pgDumpBin,
-      args: mainDumpArgs(db.schemas),
+      args: mainDumpArgs(config.schemas),
       upload: (body) => writer.uploadDump(body, db.relationBytes),
     }));
   }
   log.ok(`Database dumped (${(bytes / 1024 / 1024).toFixed(1)} MB, sha256 ${sha256.slice(0, 12)}…)`);
   if (auth) logAuthOutcome(auth, db.schemas);
 
+  // 转储前解析的 schema 名字要在转储后还是同一份:中间有人建、删、改名了 schema,pg_dump 按它那一刻的样子导出,
+  // manifest 却记着之前的名字,两边对不上。pg_dump 的快照落在这两次解析之间,两次一样就说明它看到的也一样
+  const schemasAfterDump = await readSchemaNames(config.databaseUrl, config.schemas);
+  if (schemasAfterDump.join("\u0000") !== db.schemas.join("\u0000")) {
+    throw new Error(
+      `The schemas matching your patterns changed while the backup ran ` +
+        `(before: ${schemaNamesText(db.schemas)}; after: ${schemaNamesText(schemasAfterDump)}), ` +
+        `so this snapshot's manifest might not match its dump. Run the backup again.`
+    );
+  }
   const grants = grantsHeldThroughout(grantsBeforeDump, await readGrants(config.databaseUrl, db.schemas));
 
   // Storage 文件同步(源配置存在才做;否则只备数据库)。2.12.0 起 Storage 失败不拖累数据库:

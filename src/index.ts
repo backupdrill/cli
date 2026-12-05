@@ -71,8 +71,8 @@ program
   .option("--project-name <name>", "readable name for this project (used in the object key)")
   .option(
     "--schema <name...>",
-    "schema(s) to back up, read like pg_dump --schema: unquoted names are lowercased, * and ? are wildcards, " +
-      "\"Name\" matches exactly (default: public; platform schemas like auth/storage are excluded)"
+    "schema patterns to back up (default: public only). Unquoted ASCII letters fold to lowercase; " +
+      "use * and ? as wildcards, or '\"Sales\"' for an exact match. Leave out the database name"
   )
   .option("--bucket <name>", "target S3/R2/B2 bucket")
   .option("--endpoint <url>", "S3-compatible endpoint (required for R2/B2; omit for AWS S3)")
@@ -460,7 +460,7 @@ program
   .description("Measure your DB + Storage size and project monthly Supabase egress cost")
   .option("-c, --config <path>", "path to a JSON config file", "backupdrill.config.json")
   .option("--database-url <url>", "Supabase Session Pooler connection string")
-  .option("--schema <name...>", "schema(s) to measure, read like backup --schema (default: public)")
+  .option("--schema <name...>", "schema patterns to measure, same rules as backup --schema (default: public only)")
   .option("--plan <plan>", "your Supabase plan for the cost estimate: free | pro | team", "pro")
   .action(async (opts) => {
     try {

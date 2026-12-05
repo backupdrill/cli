@@ -36,9 +36,9 @@ test("mainDumpArgs: without a snapshot the arguments are exactly the pre-2.10 on
   assert.deepEqual(mainDumpArgs(["public", "audit"], "00000003-1"), [
     "--format=custom", "--no-owner", "--no-privileges", "--snapshot=00000003-1", "--schema=public", "--schema=audit",
   ]);
-  // 拿到的是解析好的 schema 名字:不是小写普通名字的加引号,每个只选中它自己
-  assert.deepEqual(mainDumpArgs(["Sales", "a$b"]), [
-    "--format=custom", "--no-owner", "--no-privileges", '--schema="Sales"', '--schema="a$b"',
+  // 用户写的模式原样交给 pg_dump(解析出的名字只给 manifest、授权和 Auth 判断用)
+  assert.deepEqual(mainDumpArgs(['"Sales"', "a$b", "app_*"]), [
+    "--format=custom", "--no-owner", "--no-privileges", '--schema="Sales"', "--schema=a$b", "--schema=app_*",
   ]);
 });
 
@@ -136,7 +136,10 @@ const includedAuth = () => ({
 test("RECOVERY.md: an Auth backup skipped for a non-plain schema name doesn't claim the users are in the dump; unrecognized hashes are called out", () => {
   const ctx = { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" };
   const notPlain = renderRecoveryDoc({ ...baseManifest(), auth: { status: "skipped", reason: "schemas_not_plain" } }, ctx);
-  assert.match(notPlain, /weren't archived separately, and auth wasn't in the schema list/);
+  // 2.12.1 之前的快照:用了模式写法,主 dump 里可能有 auth,说法照旧
+  assert.match(notPlain, /only if one of those patterns matched auth/);
+  const notPlainName = renderRecoveryDoc({ ...baseManifest(), auth: { status: "skipped", reason: "schema_names_not_plain" } }, ctx);
+  assert.match(notPlainName, /schema name wasn't a plain lowercase identifier, so BackupDrill didn't write a separate Auth archive, and auth wasn't among the backed-up schemas/);
   assert.doesNotMatch(notPlain, /the auth schema is part of the database dump/);
   const included = renderRecoveryDoc(
     { ...baseManifest(), auth: { ...includedAuth(), passwordHashes: { none: 1, portable: 1, encrypted: 0, unrecognized: 2 } } },
@@ -280,6 +283,9 @@ test(
       await sql(admin, "create database authless");
       const authlessUrl = `postgresql://postgres:pw@127.0.0.1:${port}/authless`;
       await sql(authlessUrl, "create schema auth");
+      await sql(admin, "create database extowned");
+      const extOwnedUrl = `postgresql://postgres:pw@127.0.0.1:${port}/extowned`;
+      await sql(extOwnedUrl, `${AUTH_DDL}; create extension citext; alter extension citext add table auth.identities;`);
       const okUrl = `postgresql://reader_ok:r@127.0.0.1:${port}/postgres`;
       const noRlsUrl = `postgresql://reader_norls:r@127.0.0.1:${port}/postgres`;
       const plainUrl = `postgresql://postgres:pw@127.0.0.1:${port}/plain`;
@@ -456,17 +462,26 @@ test(
       });
 
       await t.test("default + schemas that include auth: skipped, main dump untouched", async () => {
-        for (const schemas of [["public", "auth"], ["*"], ["AUTH", "public"]]) {
+        for (const schemas of [["public", "auth"], ["AUTH", "public"], ["a*", "public"]]) {
           const r = await run("in-schemas", { databaseUrl: okUrl, auth: "default", schemas });
           assert.deepEqual(r.manifest.auth, { status: "skipped", reason: "schemas_include_auth" });
           assert.ok(r.manifest.database.schemas.includes("auth"), JSON.stringify(r.manifest.database.schemas));
           assert.ok(r.manifest.database.tables.some((tbl) => tbl.schema === "auth" && tbl.name === "users"));
-          // pg_dump 拿到的是解析出来的名字("*" 选中的 pg_catalog 这些也照 pg_dump 自己的做法在内)
-          assert.deepEqual(r.argv, [
-            " --format=custom --no-owner --no-privileges" + r.manifest.database.schemas.map((s) => ` --schema=${s}`).join(""),
-          ]);
+          assert.deepEqual(r.argv, [" --format=custom --no-owner --no-privileges" + schemas.map((s) => ` --schema=${s}`).join("")]);
           assert.deepEqual([...r.files.keys()], ["dump.pgcustom"]);
         }
+      });
+
+      await t.test("a wildcard that selects PostgreSQL's own schemas: refused before anything is written", async () => {
+        writeFileSync(log, "");
+        const mem = memoryStore();
+        await assert.rejects(
+          withEnv({ BACKUPDRILL_PG_DUMP: wrapper }, () =>
+            runBackup({ projectName: "star", schemas: ["*"], databaseUrl: okUrl, auth: "default" }, { store: mem.store })
+          ),
+          /select PostgreSQL's own schemas \(.*pg_catalog.*\), and a backup that holds them can't be restored/
+        );
+        assert.deepEqual([...mem.files.keys()], []);
       });
 
       await t.test("on + auth in the schema list but no Auth tables to dump: failed (exit 3), never a silent success", async () => {
@@ -481,6 +496,9 @@ test(
         assert.deepEqual(empty.manifest.database.schemas, ["public", "auth"]);
         const quiet = await run("empty-auth-default", { databaseUrl: authlessUrl, auth: "default", schemas: ["public", "auth"] });
         assert.deepEqual(quiet.manifest.auth, { status: "skipped", reason: "no_auth_schema" });
+        // auth.identities 归扩展所有:pg_dump 不导出它,主 dump 里的 Auth 用户不全
+        const owned = await run("ext-owned-on", { databaseUrl: extOwnedUrl, auth: "on", schemas: ["public", "auth"] });
+        assert.deepEqual(owned.manifest.auth, { status: "failed", reason: "no_auth_schema" });
         // 两张表都在主 dump 里:Auth 用户备上了,不算失败
         const sure = await run("auth-on", { databaseUrl: okUrl, auth: "on", schemas: ["public", "auth"] });
         assert.deepEqual(sure.manifest.auth, { status: "skipped", reason: "schemas_include_auth" }, "auth is in the main dump");
@@ -491,9 +509,9 @@ test(
         try {
           const r = await run("not-plain-on", { databaseUrl: okUrl, auth: "on", schemas: ["public", '"Billing"'] });
           assert.deepEqual(r.manifest.database.schemas, ["public", "Billing"]);
-          assert.deepEqual(r.manifest.auth, { status: "failed", reason: "schemas_not_plain" });
+          assert.deepEqual(r.manifest.auth, { status: "failed", reason: "schema_names_not_plain" });
           const d = await run("not-plain-default", { databaseUrl: okUrl, auth: "default", schemas: ["public", '"Billing"'] });
-          assert.deepEqual(d.manifest.auth, { status: "skipped", reason: "schemas_not_plain" });
+          assert.deepEqual(d.manifest.auth, { status: "skipped", reason: "schema_names_not_plain" });
           assert.deepEqual(d.argv, [' --format=custom --no-owner --no-privileges --schema=public --schema="Billing"']);
         } finally {
           await sql(admin, `drop schema "Billing" cascade`);
@@ -712,7 +730,7 @@ test(
           assert.deepEqual(r.manifest.database.schemas, ["public"]);
           assert.equal(r.manifest.auth.status, "included", JSON.stringify(r.manifest.auth));
           const mainLine = r.argv.find((l) => !l.includes("--table=auth."));
-          assert.match(mainLine, / --schema=public$/);
+          assert.ok(mainLine.endsWith(schemas.map((s) => ` --schema=${s}`).join("")), mainLine);
         }
       });
 
