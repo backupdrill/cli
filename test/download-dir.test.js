@@ -108,7 +108,7 @@ test("prepare: a complete download passes; a changed or missing file stops the r
 
     const storageFile = entries.find((e) => e.key.startsWith("snap/storage/"));
     await writeFile(join(dir, storageFile.path), "PNH");
-    await assert.rejects(() => prepareDownloadedSnapshot(dir), /does not match the backup's checksum.*Run the download script again/s);
+    await assert.rejects(() => prepareDownloadedSnapshot(dir), /does not match the backup's checksum.*run the download script again/s);
 
     await rm(join(dir, storageFile.path));
     await assert.rejects(() => prepareDownloadedSnapshot(dir), /missing snap\/storage\/avatars\/x\/y\.png/);

@@ -189,10 +189,10 @@ export async function prepareDownloadedSnapshot(
     }
     if (problems.length) {
       throw new Error(
-        `the downloaded backup is incomplete or changed, so nothing was restored:\n  ` +
+        `restore stopped while checking the downloaded backup; nothing was written to the target:\n  ` +
           problems.slice(0, 5).join("\n  ") +
           (problems.length > 5 ? `\n  …and more` : "") +
-          `\nRun the download script again; it re-fetches anything missing or damaged.`
+          `\nIf a file is missing or doesn't match, run the download script again, then retry.`
       );
     }
 

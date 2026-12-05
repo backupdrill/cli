@@ -133,7 +133,7 @@ export BACKUPDRILL_SUPABASE_STORAGE_SECRET_ACCESS_KEY="…"
 
 With those set, `backupdrill backup` also copies every Storage file into your bucket and records each file's checksum in the manifest. Omit them to back up the database only.
 
-Since 2.12.0 a Storage problem no longer throws away the database backup. If a file is deleted in your project while it's being copied, it's skipped and listed under `storage.vanished`; that doesn't count as missing. If a file can't be copied (it stops sending data for two minutes, or its name is too long for the backup location), the snapshot keeps every file that did copy and `storage.partial` says how many were left out and why. If Storage can't be read at all (keys rejected, bucket gone), the snapshot holds the database only and `storageFailure` says why. In the last two cases `backup` exits with code 3, so a scheduled job still turns red.
+Since 2.12.0, a problem with Storage files no longer costs you the database backup. A file deleted from your project between listing and copying is recorded under `storage.vanished` and doesn't count as missing. A file is left out if reading it stalls for two minutes, its name is too long for the backup location, or the destination doesn't confirm its upload in time; the snapshot keeps the files that did copy, and `storage.partial` gives the counts by reason. If listing, reading or writing fails outright, the snapshot holds no Storage files and `storageFailure` says why. Either way the database dump, and the Auth archive if there is one, is saved, and `backup` exits with code 3 so a scheduled job still turns red.
 
 ## Egress & cost — read this before scheduling daily backups
 
@@ -221,7 +221,9 @@ backupdrill restore --database --target-supabase-url https://<ref>.supabase.co -
 
 Prefer files on disk instead? Skip the Storage target and pass `--storage-dir ./recovered`.
 
-Restoring a backup you downloaded with BackupDrill's download script rather than from a bucket? Point `--from-dir` at the folder the script created; everything else is the same (`--database`, `--target-supabase-url`, `--dry-run`, `--confirm-target`). Before writing anything, `restore` makes a private copy of the database dump, the Auth archive and every Storage file the backup's manifest lists (a copy-on-write clone where the file system supports it), checks each one's size and checksum against the manifest, and stops if one is missing or different; running the download script again fetches it. The restore then reads only those checked copies, kept in your system temp folder (`TMPDIR`) and removed when it finishes; without clone support that folder needs room for the dump and the Storage files.
+Restoring a backup you downloaded with BackupDrill's download script rather than from a bucket? Point `--from-dir` at the folder the script created; everything else is the same (`--database`, `--target-supabase-url`, `--dry-run`, `--confirm-target`). Before writing to the restore target, `restore` checks the size and SHA-256 of the database dump and of any Auth archive and Storage files the manifest lists, and stops if one is missing or doesn't match. With `--finish`, it checks only the database dump. If a file is missing or doesn't match, run the download script again before retrying.
+
+The restore works from private copies of those files, kept in your system temp folder (`TMPDIR` if set) and removed when it finishes. Without copy-on-write support, allow room there for the database dump, any Auth archive and the Storage files; a database restore also writes its own working copy of the dump and Auth archive.
 
 ```bash
 backupdrill restore --from-dir ./backupdrill-download --database --target-supabase-url https://<ref>.supabase.co --dry-run

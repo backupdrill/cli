@@ -146,11 +146,12 @@ program
         );
       } else if (storageIncomplete) {
         process.exitCode = 3;
+        // 通知开头先说要处理的事,再说数据库已经保存
+        const storageNews = manifest.storageFailure
+          ? `Storage backup failed (${manifest.storageFailure.reason})`
+          : `copied ${manifest.storage?.partial?.copied} of ${manifest.storage?.partial?.total} Storage files`;
         await ping.fail(
-          `${backupSummary(manifest)}. Storage files ` +
-            (manifest.storageFailure
-              ? `were not backed up: ${manifest.storageFailure.reason}`
-              : `were only partly copied (${manifest.storage?.partial?.copied} of ${manifest.storage?.partial?.total})`),
+          `backupdrill ${TOOL_VERSION}: ${storageNews}. Database saved: ${backupSummary(manifest).replace(/^backupdrill \S+: backup complete, /, "")}`,
           sensitiveValuesOf(config, opts.databaseUrl)
         );
       } else {
@@ -310,7 +311,7 @@ program
   .option(
     "--from-dir <path>",
     "restore from a backup downloaded with the BackupDrill download script instead of from a bucket " +
-      "(every file is checked against the backup's checksums before anything is written)"
+      "(the dump, Auth archive and Storage files are checked against the manifest before the target is touched)"
   )
   .option("--snapshot <timestamp>", "which snapshot to restore (default: latest)")
   .option("--bucket <name>", "bucket the backups live in")

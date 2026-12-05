@@ -1325,13 +1325,13 @@ export async function runDrill(
       preChecks.push({
         name: "storage files",
         pass: true,
-        detail: `not in this snapshot — copying them failed (${manifest.storageFailure.reason})`,
+        detail: `verification skipped: no Storage files were copied into this backup (${manifest.storageFailure.reason})`,
       });
     } else if (manifest.storage?.partial && manifest.storage.files.length === 0) {
       preChecks.push({
         name: "storage files",
         pass: true,
-        detail: `none were copied into this snapshot (partial: 0 of ${manifest.storage.partial.total} files)`,
+        detail: `verification skipped: 0 of ${manifest.storage.partial.total} Storage files were copied into this backup`,
       });
     }
     // Storage 文件完整性(备份含 Storage 时才校验)
