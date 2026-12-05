@@ -313,7 +313,6 @@ program
   .option("--project-name <name>", "project name used in the object key")
   .action(async (opts) => {
     let prepared: PreparedDownload | null = null;
-    let stopHandlingSignals: (() => void) | undefined;
     try {
       // restore --status / --finish:只针对带 Auth 的恢复,按这台机器上的恢复记录查结果、接着做。
       // --status 只读、只要目标连接串,放在读配置之前:不需要桶的凭据
@@ -369,8 +368,8 @@ program
         });
       }
       // --from-dir:写任何东西之前把下载的文件固定下来、逐个核对(dry-run 也核对:预检要回答"这份下载能不能用")。
-      // 暂存副本在系统临时目录:Ctrl+C / SIGTERM 时也要删掉,所以这时接管信号(删完以 130/143 退出)
-      if (opts.fromDir) stopHandlingSignals = exitCleanlyOnSignals("restore");
+      // 不为删暂存目录接管 Ctrl+C / SIGTERM:清理期间恢复流程还活着,会接着往目标写(第 5 轮审查);
+      // 收到信号就照 Node 默认立即退出,暂存副本留在系统临时目录(0700)
       prepared = opts.fromDir
         ? await prepareDownloadedSnapshot(opts.fromDir, { scope: opts.finish ? "database" : "all" })
         : null;
@@ -452,7 +451,6 @@ program
     } finally {
       // 核对过的暂存副本在系统临时目录里,恢复结束就删
       await prepared?.cleanup();
-      stopHandlingSignals?.();
     }
   });
 

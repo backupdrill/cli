@@ -5,7 +5,6 @@ import { chmod, copyFile, lstat, mkdtemp, readFile, realpath, rm } from "node:fs
 import { tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
 import type { Readable } from "node:stream";
-import { onInterrupt } from "./interrupt.js";
 import { parseManifest, type Manifest } from "./manifest.js";
 import type { SnapshotReader, SnapshotStore, StorageObjectSource } from "./snapshot-store.js";
 
@@ -145,12 +144,7 @@ export async function prepareDownloadedSnapshot(
   const snapshot = index.snapshot;
 
   const staging = await mkdtemp(join(tmpdir(), "backupdrill-restore-"));
-  // Ctrl+C / SIGTERM 时也删(CLI 装了信号处理才会跑;正常结束走 cleanup)
-  const forgetOnInterrupt = onInterrupt(() => rm(staging, { recursive: true, force: true }));
-  const cleanup = async () => {
-    forgetOnInterrupt();
-    await rm(staging, { recursive: true, force: true });
-  };
+  const cleanup = () => rm(staging, { recursive: true, force: true });
   // 核对没过时的报错:逐个列问题,补救办法只在末尾说一次
   const stopped = (problems: string[]) =>
     new Error(
