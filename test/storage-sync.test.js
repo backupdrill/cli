@@ -1,0 +1,138 @@
+// Storage 复制(2.12.0):基准集合、源文件被删跳过、键过长、读取停滞、时间预算、写请求计数、整体失败。
+// 两个内存假桶:一个当 Supabase Storage 源,一个当备份目标。
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { startFakeS3 } from "./fake-s3.js";
+import { syncStorage, StorageSyncError, STORAGE_KEY_MAX_BYTES } from "../dist/storage.js";
+
+const sha = (b) => createHash("sha256").update(b).digest("hex");
+
+async function withBuckets(fn) {
+  const source = await startFakeS3({ bucket: "avatars" });
+  const target = await startFakeS3({ bucket: "backups" });
+  try {
+    await fn({
+      source,
+      target,
+      cfg: {
+        endpoint: source.endpoint,
+        region: "us-east-1",
+        accessKeyId: "test",
+        secretAccessKey: "test",
+        buckets: ["avatars"],
+      },
+      dest: { client: target.s3, bucket: "backups", base: "proj/2026-12-05T00-00-00-000Z" },
+    });
+  } finally {
+    await source.close();
+    await target.close();
+  }
+}
+
+test("all files copied: manifest entries carry size and sha256, nothing partial", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    source.objects.set("a.txt", Buffer.from("alpha"));
+    source.objects.set("dir/b.txt", Buffer.from("bravo!"));
+    const r = await syncStorage(cfg, dest);
+    assert.equal(r.fileCount, 2);
+    assert.equal(r.totalBytes, 11);
+    assert.equal(r.partial, null);
+    assert.deepEqual(r.vanished, []);
+    assert.equal(r.files.find((f) => f.key === "a.txt").sha256, sha(Buffer.from("alpha")));
+    assert.deepEqual(target.objects.get(`${dest.base}/storage/avatars/dir/b.txt`), Buffer.from("bravo!"));
+  });
+});
+
+test("a file deleted in the project while we copy is skipped and recorded, not counted as missing", async () => {
+  await withBuckets(async ({ source, cfg, dest }) => {
+    source.objects.set("keep.txt", Buffer.from("k"));
+    source.objects.set("gone.txt", Buffer.from("g"));
+    source.fail((req) =>
+      req.method === "GET" && req.key === "gone.txt" ? { status: 404, code: "NoSuchKey" } : null
+    );
+    const r = await syncStorage(cfg, dest);
+    assert.deepEqual(r.vanished, [{ bucket: "avatars", key: "gone.txt" }]);
+    assert.deepEqual(r.files.map((f) => f.key), ["keep.txt"]);
+    assert.equal(r.partial, null, "a vanished file does not make the copy partial");
+  });
+});
+
+test("a key that would exceed the target's 1,024-byte limit is not copied and marks the copy partial", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    const long = "x".repeat(STORAGE_KEY_MAX_BYTES);
+    source.objects.set("short.txt", Buffer.from("s"));
+    source.objects.set(long, Buffer.from("l"));
+    const r = await syncStorage(cfg, dest);
+    assert.deepEqual(r.files.map((f) => f.key), ["short.txt"]);
+    assert.deepEqual(r.partial, { copied: 1, total: 2, notCopied: [{ reason: "key_too_long", count: 1 }] });
+    assert.ok(![...target.objects.keys()].some((k) => k.endsWith(long)));
+  });
+});
+
+test("a read that stalls is abandoned after the stall limit; the rest still copies", async () => {
+  await withBuckets(async ({ source, cfg, dest }) => {
+    source.objects.set("a.txt", Buffer.from("a"));
+    source.objects.set("stuck.bin", Buffer.from("never arrives"));
+    source.objects.set("z.txt", Buffer.from("z"));
+    source.fail((req) => (req.method === "GET" && req.key === "stuck.bin" ? "hang" : null));
+    const started = Date.now();
+    const r = await syncStorage(cfg, dest, { stallMs: 300 });
+    assert.ok(Date.now() - started < 10_000, "must not wait for the stuck read");
+    assert.deepEqual(r.files.map((f) => f.key).sort(), ["a.txt", "z.txt"]);
+    assert.deepEqual(r.partial, { copied: 2, total: 3, notCopied: [{ reason: "read_stalled", count: 1 }] });
+  });
+});
+
+test("past the deadline nothing more starts; every remaining file is recorded as out of time", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    source.objects.set("a.txt", Buffer.from("a"));
+    source.objects.set("b.txt", Buffer.from("b"));
+    const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() - 1) });
+    assert.equal(r.fileCount, 0);
+    assert.deepEqual(r.partial, { copied: 0, total: 2, notCopied: [{ reason: "time_budget", count: 2 }] });
+    assert.equal([...target.objects.keys()].length, 0);
+  });
+});
+
+test("an in-flight copy is stopped at the deadline and leaves no object behind", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    source.objects.set("slow.bin", Buffer.from("x"));
+    source.fail((req) => (req.method === "GET" && req.key === "slow.bin" ? "hang" : null));
+    const r = await syncStorage(cfg, dest, { deadline: new Date(Date.now() + 300), stallMs: 60_000 });
+    assert.deepEqual(r.partial, { copied: 0, total: 1, notCopied: [{ reason: "time_budget", count: 1 }] });
+    assert.equal(target.objects.size, 0);
+  });
+});
+
+test("write requests to the target are counted and reported", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    for (let i = 0; i < 5; i++) source.objects.set(`f${i}.txt`, Buffer.from(String(i)));
+    const deltas = [];
+    const r = await syncStorage(cfg, dest, { onWriteRequests: (d) => deltas.push(d) });
+    const puts = target.requests.filter((q) => q.method === "PUT").length;
+    assert.equal(r.writeRequests, puts);
+    assert.equal(deltas.reduce((a, b) => a + b, 0), puts);
+    // 计数器只在复制期间挂在客户端上
+    const before = target.requests.length;
+    await target.s3.send(new (await import("@aws-sdk/client-s3")).PutObjectCommand({ Bucket: "backups", Key: "x", Body: "y" }));
+    assert.equal(target.requests.length, before + 1);
+    assert.equal(deltas.reduce((a, b) => a + b, 0), puts, "requests after the copy are not counted");
+  });
+});
+
+test("listing fails (credentials rejected): the whole Storage step fails with StorageSyncError", async () => {
+  await withBuckets(async ({ source, cfg, dest }) => {
+    source.objects.set("a.txt", Buffer.from("a"));
+    source.fail((req) => (req.query["list-type"] === "2" ? { status: 403, code: "AccessDenied" } : null));
+    await assert.rejects(() => syncStorage(cfg, dest), (e) => e instanceof StorageSyncError && /list/.test(e.message));
+  });
+});
+
+test("the target refuses a write: the Storage step fails with StorageSyncError", async () => {
+  await withBuckets(async ({ source, target, cfg, dest }) => {
+    source.objects.set("a.txt", Buffer.from("a"));
+    target.fail((req) => (req.method === "PUT" ? { status: 403, code: "AccessDenied" } : null));
+    await assert.rejects(() => syncStorage(cfg, dest), (e) => e instanceof StorageSyncError && /copy/.test(e.message));
+  });
+});

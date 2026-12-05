@@ -361,8 +361,13 @@ ${
 }
 - **Storage files**: ${
     storage
-      ? `${storage.fileCount} files, ${mb(storage.totalBytes)} MB under \`${base}/storage/<bucket>/<key>\` — per-file sha256 in manifest.json`
-      : "none (database-only snapshot)"
+      ? `${storage.fileCount} files, ${mb(storage.totalBytes)} MB under \`${base}/storage/<bucket>/<key>\` — per-file sha256 in manifest.json` +
+        (storage.partial
+          ? ` (partial: ${storage.partial.copied} of ${storage.partial.total} files were copied into this snapshot; the rest are listed by reason under \`storage.partial\`)`
+          : "")
+      : manifest.storageFailure
+        ? `not in this snapshot — copying them failed (${manifest.storageFailure.reason}); the database part is complete`
+        : "none (database-only snapshot)"
   }
 ${authText.contentsLine}- **Machine-readable inventory**: \`${base}/manifest.json\`
 

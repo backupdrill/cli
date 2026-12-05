@@ -1,3 +1,4 @@
+import type { StorageNotCopiedReason } from "./storage.js";
 import { GRANT_PRIVILEGES, GRANT_ROLES, GRANTED_OBJECT_KINDS, type GrantedObject } from "./grants.js";
 
 /**
@@ -66,6 +67,8 @@ export interface ExtensionInfo {
  *  - (仍是 2)2.9.0 加 database.grants:可加字段,旧读取端忽略它、照旧恢复,不升版本,
  *    免得还没升级的 CLI 和 worker 拒读新快照。
  *  - (仍是 2)2.10.0 加 auth:同样是可加字段。旧读取端忽略它和 auth.dump,演练和恢复与之前完全一样。
+ *  - (仍是 2)2.12.0 加 storage.vanished / storage.partial / storageFailure:可加字段。旧读取端把部分
+ *    复制的快照当成"文件清单就是这些",恢复与演练照旧只处理清单里的文件。
  */
 export const MANIFEST_SCHEMA_VERSION = 2;
 
@@ -108,7 +111,17 @@ export interface Manifest {
     fileCount: number;
     totalBytes: number;
     files: StorageFile[];
+    /** 2.12.0 起:列出时在、复制时已被删的文件(不算缺,不在 files 里) */
+    vanished?: { bucket: string; key: string }[];
+    /** 2.12.0 起:有文件没复制时在场;缺席 = 列出的文件(除了被删的)都在 files 里 */
+    partial?: {
+      copied: number;
+      total: number;
+      notCopied: { reason: StorageNotCopiedReason; count: number }[];
+    };
   };
+  /** 2.12.0 起:这次 Storage 整体失败(列不出、读不了、写不进),数据库照常完成;此时 storage 为 null */
+  storageFailure?: { reason: string };
 }
 
 /**
@@ -380,8 +393,38 @@ function assertManifestShape(m: Manifest): void {
         }
       }
     }
+    if (m.storage.vanished !== undefined) {
+      if (!Array.isArray(m.storage.vanished)) malformed("storage.vanished");
+      for (const v of m.storage.vanished) {
+        if (typeof v?.bucket !== "string" || typeof v?.key !== "string") malformed("storage.vanished[]");
+      }
+    }
+    if (m.storage.partial !== undefined) {
+      const p = m.storage.partial;
+      if (typeof p !== "object" || p === null) malformed("storage.partial");
+      // copied 必须就是 files 的条数:不然"备了 N 个"的说法和清单对不上
+      if (p.copied !== m.storage.files.length || typeof p.total !== "number" || p.total < p.copied) {
+        malformed("storage.partial.copied/total");
+      }
+      if (!Array.isArray(p.notCopied) || p.notCopied.length === 0) malformed("storage.partial.notCopied");
+      for (const n of p.notCopied) {
+        if (!STORAGE_NOT_COPIED_REASONS.includes(n?.reason) || typeof n.count !== "number" || n.count <= 0) {
+          malformed("storage.partial.notCopied[]");
+        }
+      }
+    }
+  }
+  if (m.storageFailure !== undefined) {
+    if (typeof m.storageFailure !== "object" || m.storageFailure === null || typeof m.storageFailure.reason !== "string") {
+      malformed("storageFailure");
+    }
+    // 失败的那次 Storage 一个文件也不算进快照:两者同时出现说明 manifest 被拼错了
+    if (m.storage !== null) malformed("storageFailure with a storage section");
   }
 }
+
+/** manifest.storage.partial.notCopied[].reason 的取值 */
+export const STORAGE_NOT_COPIED_REASONS: readonly StorageNotCopiedReason[] = ["time_budget", "read_stalled", "key_too_long"];
 
 /**
  * 解析桶里的 manifest.json,并做**向前兼容**校验:比本程序更新的格式一律拒绝,

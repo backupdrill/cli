@@ -25,14 +25,22 @@ export {
   hashObject,
 } from "./snapshots.js";
 // 快照位置接口:备份、演练、恢复都可以传入自己的实现(托管 worker 的 Google Drive 目标)
-export { s3SnapshotStore } from "./snapshot-store.js";
+export { s3SnapshotStore, s3StorageSource } from "./snapshot-store.js";
 export type {
   SnapshotStore,
   SnapshotWriter,
   SnapshotReader,
   DumpUpload,
   StorageFilesLocation,
+  StorageObjectSource,
 } from "./snapshot-store.js";
+// 2.12.0:下载到本地的快照(托管存储下载脚本的产出)与 restore --from-dir
+export { dirSnapshotStore, verifyDownloadedSnapshot, parseDownloadIndex, DOWNLOAD_INDEX_FILE } from "./dir-store.js";
+export type { DownloadIndex } from "./dir-store.js";
+// 2.12.0:Storage 复制的时间预算、停滞中止、写请求计数(runBackup 的 opts.storage)
+export { StorageSyncError, STORAGE_KEY_MAX_BYTES, STORAGE_STALL_MS } from "./storage.js";
+export type { StorageSyncOptions, StorageNotCopiedReason, StoragePartial } from "./storage.js";
+export { STORAGE_NOT_COPIED_REASONS } from "./manifest.js";
 
 export type {
   BackupConfig,

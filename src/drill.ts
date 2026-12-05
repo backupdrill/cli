@@ -960,13 +960,16 @@ async function verifyStorage(
     sample.length === files.length
       ? `all ${files.length} files`
       : `random sample of ${sample.length} of ${files.length} files`;
+  // 部分复制的快照(2.12.0):抽样只在已复制的文件里做,结论照旧;报告写明这份快照里 Storage 是部分的
+  const partial = manifest.storage?.partial;
+  const partialNote = partial ? ` (Storage partial: ${partial.copied} of ${partial.total} files in this snapshot)` : "";
   return {
     name: "storage file integrity",
     pass: mismatches.length === 0,
     detail:
-      mismatches.length === 0
+      (mismatches.length === 0
         ? `${scope} match their manifest checksums`
-        : `${mismatches.length} failed in ${scope}: ${mismatches.slice(0, 5).join(", ")}`,
+        : `${mismatches.length} failed in ${scope}: ${mismatches.slice(0, 5).join(", ")}`) + partialNote,
   };
 }
 

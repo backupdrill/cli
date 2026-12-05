@@ -1,0 +1,208 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { copyFile, lstat, readFile } from "node:fs/promises";
+import { basename, join, posix } from "node:path";
+import type { Readable } from "node:stream";
+import { parseManifest, type Manifest } from "./manifest.js";
+import type { SnapshotReader, SnapshotStore, StorageObjectSource } from "./snapshot-store.js";
+
+/**
+ * 下载到本地的快照(托管存储的下载脚本产出,2.12.0 起)。restore --from-dir 读它,其余恢复流程与从桶恢复一样。
+ *
+ * 目录布局:索引文件 + 一律用编号命名的文件(files/000001 …)。本地文件名从不取自原始对象键:
+ * 没有路径穿越、大小写冲突、a 与 a/b 冲突、shell 引号问题。原始键只在索引里。
+ */
+export const DOWNLOAD_INDEX_FILE = "backupdrill-download.json";
+
+export interface DownloadIndex {
+  format: "backupdrill-download";
+  version: 1;
+  /** 要恢复的快照名(快照目录名,UTC 时间戳) */
+  snapshot: string;
+  /**
+   * key 相对于项目根目录:"<快照名>/manifest.json"、"<快照名>/dump.pgcustom"、
+   * "<快照名>/storage/<bucket>/<key>";增量链的工件按它们在桶里的相对路径。
+   * sha256 由下载脚本续传时用;恢复只认 manifest 里的校验和。
+   */
+  files: { path: string; key: string; bytes: number; sha256?: string }[];
+}
+
+const LOCAL_FILE = /^files\/[0-9]{1,9}$/;
+
+function unsafeKey(key: string): boolean {
+  return (
+    !key ||
+    key.startsWith("/") ||
+    key.includes("\\") ||
+    key.includes("\0") ||
+    key.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
+  );
+}
+
+function badIndex(what: string): never {
+  throw new Error(`${DOWNLOAD_INDEX_FILE} is malformed (${what}) — download the backup again.`);
+}
+
+export function parseDownloadIndex(json: string): DownloadIndex {
+  let raw: DownloadIndex;
+  try {
+    raw = JSON.parse(json) as DownloadIndex;
+  } catch (error) {
+    throw new Error(`${DOWNLOAD_INDEX_FILE} is not valid JSON: ${(error as Error).message}`);
+  }
+  if (typeof raw !== "object" || raw === null || raw.format !== "backupdrill-download") badIndex("format");
+  if (raw.version !== 1) {
+    throw new Error(
+      `${DOWNLOAD_INDEX_FILE} has version ${String(raw.version)}; this CLI reads version 1. Upgrade the CLI (npm i -g backupdrill).`
+    );
+  }
+  if (typeof raw.snapshot !== "string" || unsafeKey(raw.snapshot) || raw.snapshot.includes("/")) badIndex("snapshot");
+  if (!Array.isArray(raw.files)) badIndex("files");
+  const keys = new Set<string>();
+  const paths = new Set<string>();
+  for (const f of raw.files) {
+    if (typeof f?.path !== "string" || !LOCAL_FILE.test(f.path)) badIndex("files[].path");
+    if (typeof f.key !== "string" || unsafeKey(f.key)) badIndex("files[].key");
+    if (typeof f.bytes !== "number" || !Number.isSafeInteger(f.bytes) || f.bytes < 0) badIndex("files[].bytes");
+    if (f.sha256 !== undefined && (typeof f.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(f.sha256))) {
+      badIndex("files[].sha256");
+    }
+    if (keys.has(f.key) || paths.has(f.path)) badIndex("duplicate entry");
+    keys.add(f.key);
+    paths.add(f.path);
+  }
+  return raw;
+}
+
+interface LocalDir {
+  index: DownloadIndex;
+  /** 原始键 → 本地文件的绝对路径;只接受普通文件,不跟随符号链接 */
+  pathOf(key: string): Promise<string>;
+}
+
+async function openDir(dir: string): Promise<LocalDir> {
+  const indexPath = join(dir, DOWNLOAD_INDEX_FILE);
+  let text: string;
+  try {
+    text = await readFile(indexPath, "utf8");
+  } catch (error) {
+    throw new Error(
+      `${dir} has no ${DOWNLOAD_INDEX_FILE} — point --from-dir at the folder the download script created ` +
+        `(${(error as Error).message})`
+    );
+  }
+  const index = parseDownloadIndex(text);
+  const byKey = new Map(index.files.map((f) => [f.key, f]));
+  return {
+    index,
+    async pathOf(key) {
+      const entry = byKey.get(key);
+      if (!entry) throw new Error(`the download is missing ${key} — run the download script again to finish it`);
+      const local = join(dir, entry.path);
+      const st = await lstat(local).catch(() => null);
+      if (!st) throw new Error(`the download is missing ${key} (${entry.path}) — run the download script again to finish it`);
+      if (!st.isFile()) throw new Error(`${entry.path} is not a regular file — download the backup again`);
+      return local;
+    },
+  };
+}
+
+async function hashFile(path: string): Promise<{ bytes: number; sha256: string }> {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of createReadStream(path)) {
+    hash.update(chunk as Buffer);
+    bytes += (chunk as Buffer).length;
+  }
+  return { bytes, sha256: hash.digest("hex") };
+}
+
+/** 快照目录里一个文件的键(相对项目根):dump、auth.dump 按 manifest 里的文件名 */
+function snapshotKey(snapshot: string, file: string): string {
+  return posix.join(snapshot, file);
+}
+
+/**
+ * 只读的本地快照。createSnapshot 不支持;openSnapshot 只认索引里的那个快照。
+ */
+export function dirSnapshotStore(dir: string): SnapshotStore {
+  let opened: Promise<LocalDir> | null = null;
+  const local = () => (opened ??= openDir(dir));
+
+  return {
+    async createSnapshot() {
+      throw new Error("a downloaded backup folder is read-only");
+    },
+    async openSnapshot(name) {
+      const d = await local();
+      const snapshot = d.index.snapshot;
+      if (name && name !== snapshot) {
+        throw new Error(`this download holds snapshot ${snapshot}, not ${name}`);
+      }
+      const copyOut = async (key: string, dest: string) => {
+        const src = await d.pathOf(key);
+        await copyFile(src, dest);
+        return hashFile(dest);
+      };
+      const storage: StorageObjectSource = {
+        async open(bucket, key, range) {
+          const src = await d.pathOf(snapshotKey(snapshot, `storage/${bucket}/${key}`));
+          return createReadStream(src, range ? { start: range.start, end: range.end } : {}) as Readable;
+        },
+      };
+      const reader: SnapshotReader = {
+        name: snapshot,
+        readManifest: async () => readFile(await d.pathOf(snapshotKey(snapshot, "manifest.json")), "utf8"),
+        downloadDump: (manifest, dest) => copyOut(snapshotKey(snapshot, basename(manifest.dump.key)), dest),
+        downloadAuthDump: async (manifest, dest) => {
+          if (manifest.auth?.status !== "included" || !manifest.auth.dump) {
+            throw new Error("this snapshot has no Auth archive");
+          }
+          return copyOut(snapshotKey(snapshot, basename(manifest.auth.dump.key)), dest);
+        },
+        storageFiles: () => null,
+        storageSource: (manifest) => (manifest.storage ? storage : null),
+      };
+      return reader;
+    },
+  };
+}
+
+/**
+ * 恢复写任何东西之前,把这份下载逐个核对:manifest 里登记的数据库归档、Auth 归档、每个 Storage 文件
+ * 都必须在、大小和 sha256 都对。任何一个不对就不开始(托管 PRD §5.7)。
+ */
+export async function verifyDownloadedSnapshot(dir: string): Promise<{ snapshot: string; manifest: Manifest; files: number }> {
+  const d = await openDir(dir);
+  const snapshot = d.index.snapshot;
+  const manifest = parseManifest(await readFile(await d.pathOf(snapshotKey(snapshot, "manifest.json")), "utf8"));
+  const expected: { key: string; bytes: number; sha256: string }[] = [
+    { key: snapshotKey(snapshot, basename(manifest.dump.key)), bytes: manifest.dump.bytes, sha256: manifest.dump.sha256 },
+  ];
+  if (manifest.auth?.status === "included" && manifest.auth.dump) {
+    const a = manifest.auth.dump;
+    expected.push({ key: snapshotKey(snapshot, basename(a.key)), bytes: a.bytes, sha256: a.sha256 });
+  }
+  for (const f of manifest.storage?.files ?? []) {
+    expected.push({ key: snapshotKey(snapshot, `storage/${f.bucket}/${f.key}`), bytes: f.bytes, sha256: f.sha256 });
+  }
+  const problems: string[] = [];
+  for (const e of expected) {
+    try {
+      const got = await hashFile(await d.pathOf(e.key));
+      if (got.bytes !== e.bytes || got.sha256 !== e.sha256) problems.push(`${e.key} does not match the backup's checksum`);
+    } catch (error) {
+      problems.push((error as Error).message);
+    }
+    if (problems.length >= 20) break;
+  }
+  if (problems.length) {
+    throw new Error(
+      `the downloaded backup is incomplete or changed, so nothing was restored:\n  ` +
+        problems.slice(0, 5).join("\n  ") +
+        (problems.length > 5 ? `\n  …and more` : "") +
+        `\nRun the download script again; it re-fetches anything missing or damaged.`
+    );
+  }
+  return { snapshot, manifest, files: expected.length };
+}

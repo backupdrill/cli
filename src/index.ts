@@ -9,6 +9,7 @@ import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { runRestore, NO_SOURCE_DATABASE, restoreStatus, finishRestore } from "./restore.js";
 import { fileRestoreRecords } from "./restore-record.js";
+import { dirSnapshotStore, verifyDownloadedSnapshot } from "./dir-store.js";
 import { recordDrillOutcome } from "./drill-record.js";
 import { DEFAULT_EXPORTER_PORT, startExporter } from "./exporter.js";
 import { exitCleanlyOnSignals, interrupted } from "./interrupt.js";
@@ -118,11 +119,21 @@ program
       // 升级到这个版本的定时任务不会因此变红
       // (显式要求时 planAuth 把所有"做不了"都记成 failed;只有 schemas 已含 auth 记 skipped——那时数据就在主 dump 里)
       const authRequiredButMissing = config.auth === "on" && manifest.auth?.status === "failed";
+      // 2.12.0 起 Storage 失败或只复制了一部分时数据库照样备完;同样用退出码 3 区分,定时任务能看见
+      const storageIncomplete = Boolean(manifest.storageFailure || manifest.storage?.partial);
       // stdout 输出机器可读结果,便于在 CI / GitHub Action 里消费
       process.stdout.write(
         JSON.stringify(
-          authRequiredButMissing
-            ? { ok: false, database: { ok: true }, auth: manifest.auth, manifest }
+          authRequiredButMissing || storageIncomplete
+            ? {
+                ok: false,
+                database: { ok: true },
+                ...(authRequiredButMissing ? { auth: manifest.auth } : {}),
+                ...(storageIncomplete
+                  ? { storage: manifest.storageFailure ? { failed: manifest.storageFailure } : { partial: manifest.storage?.partial } }
+                  : {}),
+                manifest,
+              }
             : { ok: true, manifest }
         ) + "\n"
       );
@@ -131,6 +142,15 @@ program
         await ping.fail(
           `${backupSummary(manifest)}. Auth users were required but not backed up: ` +
             `${manifest.auth?.reason ?? "unknown reason"}`,
+          sensitiveValuesOf(config, opts.databaseUrl)
+        );
+      } else if (storageIncomplete) {
+        process.exitCode = 3;
+        await ping.fail(
+          `${backupSummary(manifest)}. Storage files ` +
+            (manifest.storageFailure
+              ? `were not backed up: ${manifest.storageFailure.reason}`
+              : `were only partly copied (${manifest.storage?.partial?.copied} of ${manifest.storage?.partial?.total})`),
           sensitiveValuesOf(config, opts.databaseUrl)
         );
       } else {
@@ -287,6 +307,11 @@ program
       "copied the users into the target yourself)"
   )
   .option("--storage-dir <path>", "local directory to write Storage files to (when not uploading)")
+  .option(
+    "--from-dir <path>",
+    "restore from a backup downloaded with the BackupDrill download script instead of from a bucket " +
+      "(every file is checked against the backup's checksums before anything is written)"
+  )
   .option("--snapshot <timestamp>", "which snapshot to restore (default: latest)")
   .option("--bucket <name>", "bucket the backups live in")
   .option("--endpoint <url>", "S3-compatible endpoint (for R2/B2)")
@@ -320,6 +345,11 @@ program
         );
         return;
       }
+      // --from-dir:快照在本地目录里,不连任何桶。桶参数一并给出说明用法混了,直接拒绝
+      if (opts.fromDir && (opts.bucket || opts.endpoint || opts.region || opts.prefix)) {
+        throw new Error("--from-dir restores from a downloaded folder; drop --bucket/--endpoint/--region/--prefix");
+      }
+      const store = opts.fromDir ? dirSnapshotStore(opts.fromDir) : undefined;
       // 源库连接串不再无条件屏蔽:配置/环境里有真实源时,runRestore 的同源阻断门
       // 要拿它比对;纯 flag 驱动(无任何源配置)才退回占位符
       const overrides = {
@@ -347,6 +377,7 @@ program
           confirmTarget: opts.confirmTarget,
           restoreRecords: fileRestoreRecords(),
           snapshot: opts.snapshot,
+          store,
         });
         console.log(JSON.stringify(finished));
         if ((finished.databaseChecks ?? []).some((c) => !c.pass)) process.exitCode = 1;
@@ -369,7 +400,13 @@ program
           process.env.BACKUPDRILL_TARGET_SERVICE_ROLE_KEY?.trim() ||
           (await promptSecret("Target service-role key (BACKUPDRILL_TARGET_SERVICE_ROLE_KEY)"));
       }
+      if (opts.fromDir) {
+        // 写任何东西之前逐个核对下载的文件(dry-run 也核对:预检要回答"这份下载能不能用")
+        const checked = await verifyDownloadedSnapshot(opts.fromDir);
+        log.ok(`Downloaded snapshot ${checked.snapshot}: ${checked.files} file(s) match the backup's checksums`);
+      }
       const result = await runRestore(config, {
+        store,
         targetDatabaseUrl,
         targetSupabaseUrl: opts.targetSupabaseUrl,
         targetServiceRoleKey,
