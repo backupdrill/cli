@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import { loadConfig, resolvePingUrl, type LoadedBackupConfig } from "./config.js";
-import { backupSummary, createPinger, drillOutcome, pingMessageOf, sensitiveValuesOf } from "./ping.js";
+import { backupSummary, createPinger, drillOutcome, incompleteBackupSummary, pingMessageOf, sensitiveValuesOf } from "./ping.js";
 import { runBackup } from "./backup.js";
 import { runEstimate, type EgressPricing } from "./estimate.js";
 import { runDrill } from "./drill.js";
@@ -9,6 +9,7 @@ import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { runRestore, NO_SOURCE_DATABASE, restoreStatus, finishRestore } from "./restore.js";
 import { fileRestoreRecords } from "./restore-record.js";
+import { prepareDownloadedSnapshot, type PreparedDownload } from "./dir-store.js";
 import { recordDrillOutcome } from "./drill-record.js";
 import { DEFAULT_EXPORTER_PORT, startExporter } from "./exporter.js";
 import { exitCleanlyOnSignals, interrupted } from "./interrupt.js";
@@ -106,31 +107,43 @@ program
         },
       });
       const manifest = await runBackup(config);
-      const storageNote = manifest.storage
-        ? ` + ${manifest.storage.fileCount} Storage files`
-        : " (database only)";
-      log.ok(
-        `Backup complete — ${manifest.database.tableCount} tables` +
-          `${storageNote}.`
-      );
+      const tables = `${manifest.database.tableCount} tables`;
+      const partial = manifest.storage?.partial;
+      // Storage 没备全时不说 "Backup complete":先说 Storage 的问题,再说数据库存好了
+      if (manifest.storageFailure) {
+        log.warn(`Storage backup failed. Database saved (${tables}).`);
+      } else if (partial) {
+        log.warn(`Storage backup incomplete. Copied ${partial.copied} of ${partial.total} Storage files. Database saved (${tables}).`);
+      } else {
+        log.ok(`Backup complete — ${tables}${manifest.storage ? ` + ${manifest.storage.fileCount} Storage files` : " (database only)"}.`);
+      }
       // 只有显式要求 Auth(--auth / BACKUPDRILL_AUTH=on)而它没备上,才让这次运行报失败:
       // 数据库备份照样完成;退出码 3 与"整个备份失败"的 1 区分开。默认情况下做不了只打警告,
       // 升级到这个版本的定时任务不会因此变红
       // (显式要求时 planAuth 把所有"做不了"都记成 failed;只有 schemas 已含 auth 记 skipped——那时数据就在主 dump 里)
       const authRequiredButMissing = config.auth === "on" && manifest.auth?.status === "failed";
+      // 2.12.0 起 Storage 失败或只复制了一部分时数据库照样备完;同样用退出码 3 区分,定时任务能看见
+      const storageIncomplete = Boolean(manifest.storageFailure || manifest.storage?.partial);
       // stdout 输出机器可读结果,便于在 CI / GitHub Action 里消费
       process.stdout.write(
         JSON.stringify(
-          authRequiredButMissing
-            ? { ok: false, database: { ok: true }, auth: manifest.auth, manifest }
+          authRequiredButMissing || storageIncomplete
+            ? {
+                ok: false,
+                database: { ok: true },
+                ...(authRequiredButMissing ? { auth: manifest.auth } : {}),
+                ...(storageIncomplete
+                  ? { storage: manifest.storageFailure ? { failed: manifest.storageFailure } : { partial: manifest.storage?.partial } }
+                  : {}),
+                manifest,
+              }
             : { ok: true, manifest }
         ) + "\n"
       );
-      if (authRequiredButMissing) {
+      if (authRequiredButMissing || storageIncomplete) {
         process.exitCode = 3;
         await ping.fail(
-          `${backupSummary(manifest)}. Auth users were required but not backed up: ` +
-            `${manifest.auth?.reason ?? "unknown reason"}`,
+          incompleteBackupSummary(manifest, authRequiredButMissing),
           sensitiveValuesOf(config, opts.databaseUrl)
         );
       } else {
@@ -287,6 +300,11 @@ program
       "copied the users into the target yourself)"
   )
   .option("--storage-dir <path>", "local directory to write Storage files to (when not uploading)")
+  .option(
+    "--from-dir <path>",
+    "restore from a BackupDrill download folder instead of from a bucket. Files are checked against the manifest " +
+      "before anything is written to the target; with --finish, only the manifest and the database dump"
+  )
   .option("--snapshot <timestamp>", "which snapshot to restore (default: latest)")
   .option("--bucket <name>", "bucket the backups live in")
   .option("--endpoint <url>", "S3-compatible endpoint (for R2/B2)")
@@ -294,6 +312,7 @@ program
   .option("--prefix <prefix>", "key prefix inside the bucket (default: backupdrill)")
   .option("--project-name <name>", "project name used in the object key")
   .action(async (opts) => {
+    let prepared: PreparedDownload | null = null;
     try {
       // restore --status / --finish:只针对带 Auth 的恢复,按这台机器上的恢复记录查结果、接着做。
       // --status 只读、只要目标连接串,放在读配置之前:不需要桶的凭据
@@ -320,16 +339,23 @@ program
         );
         return;
       }
+      // --from-dir:快照在本地目录里,不连任何桶。桶参数一并给出说明用法混了,直接拒绝
+      if (opts.fromDir && (opts.bucket || opts.endpoint || opts.region || opts.prefix)) {
+        throw new Error("--from-dir restores from a downloaded folder; drop --bucket/--endpoint/--region/--prefix");
+      }
       // 源库连接串不再无条件屏蔽:配置/环境里有真实源时,runRestore 的同源阻断门
       // 要拿它比对;纯 flag 驱动(无任何源配置)才退回占位符
       const overrides = {
         projectName: opts.projectName,
-        storage: {
-          bucket: opts.bucket,
-          endpoint: opts.endpoint,
-          region: opts.region,
-          prefix: opts.prefix,
-        },
+        // --from-dir 不读桶:给 loadConfig 填上不会被用到的桶字段,一台什么都没配的机器也能恢复
+        storage: opts.fromDir
+          ? { bucket: "from-dir", accessKeyId: "from-dir", secretAccessKey: "from-dir" }
+          : {
+              bucket: opts.bucket,
+              endpoint: opts.endpoint,
+              region: opts.region,
+              prefix: opts.prefix,
+            },
       };
       let config;
       try {
@@ -341,12 +367,23 @@ program
           overrides: { ...overrides, databaseUrl: NO_SOURCE_DATABASE },
         });
       }
+      // --from-dir:写任何东西之前把下载的文件固定下来、逐个核对(dry-run 也核对:预检要回答"这份下载能不能用")。
+      // 不为删暂存目录接管 Ctrl+C / SIGTERM:清理期间恢复流程还活着,会接着往目标写(第 5 轮审查);
+      // 收到信号就照 Node 默认立即退出,暂存副本留在系统临时目录(0700)
+      prepared = opts.fromDir
+        ? await prepareDownloadedSnapshot(opts.fromDir, { scope: opts.finish ? "database" : "all" })
+        : null;
+      if (prepared) {
+        log.ok(`Downloaded snapshot ${prepared.snapshot}: ${prepared.files} file(s) match the backup's checksums`);
+      }
+      const store = prepared?.store;
       if (opts.finish) {
         const finished = await finishRestore(config, {
           targetDatabaseUrl: statusTarget!,
           confirmTarget: opts.confirmTarget,
           restoreRecords: fileRestoreRecords(),
           snapshot: opts.snapshot,
+          store,
         });
         console.log(JSON.stringify(finished));
         if ((finished.databaseChecks ?? []).some((c) => !c.pass)) process.exitCode = 1;
@@ -370,6 +407,7 @@ program
           (await promptSecret("Target service-role key (BACKUPDRILL_TARGET_SERVICE_ROLE_KEY)"));
       }
       const result = await runRestore(config, {
+        store,
         targetDatabaseUrl,
         targetSupabaseUrl: opts.targetSupabaseUrl,
         targetServiceRoleKey,
@@ -410,6 +448,9 @@ program
     } catch (error) {
       log.error((error as Error).message);
       process.exitCode = 1;
+    } finally {
+      // 核对过的暂存副本在系统临时目录里,恢复结束就删
+      await prepared?.cleanup();
     }
   });
 

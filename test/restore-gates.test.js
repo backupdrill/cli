@@ -280,6 +280,16 @@ test("no-op 恢复拒绝:请求与快照内容必须相交", async () => {
   assert.throws(() => assertRequestApplies(dbOnly, false, false), /nothing to do/);
   assert.doesNotThrow(() => assertRequestApplies(dbOnly, true, false));
   assert.doesNotThrow(() => assertRequestApplies(withStorage, false, false)); // 本地下载模式
+  // 部分复制、0 个文件进了快照:本地下载无事可做;上传时只有记下了 bucket 设置才有事可做
+  const partial = { copied: 0, total: 4, notCopied: [{ reason: "read_stalled", count: 4 }] };
+  const emptyPartial = { storage: { fileCount: 0, totalBytes: 0, files: [], partial } };
+  const emptyPartialWithBuckets = {
+    storage: { fileCount: 0, totalBytes: 0, files: [], partial, buckets: [{ id: "avatars", public: false }] },
+  };
+  assert.throws(() => assertRequestApplies(emptyPartial, false, false), /nothing to do/);
+  assert.throws(() => assertRequestApplies(emptyPartial, false, true), /no Storage files or bucket settings to restore/);
+  assert.doesNotThrow(() => assertRequestApplies(emptyPartialWithBuckets, false, true));
+  assert.doesNotThrow(() => assertRequestApplies(emptyPartial, true, true));
 });
 
 test("空目标门文案:只重试 Storage 的提示只给同时恢复 Storage 的运行;纯数据库恢复只说换空项目", async () => {

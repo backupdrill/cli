@@ -18,7 +18,7 @@ import {
   type SharedSnapshot,
 } from "./auth-backup.js";
 import { scrubPendingAuthTokens } from "./auth-archive.js";
-import { syncStorage } from "./storage.js";
+import { syncStorage, StorageSyncError, type StorageNotCopiedReason, type StorageSyncOptions } from "./storage.js";
 import { inspectBucketAttrs } from "./storage-catalog.js";
 import { projectRefOf, refFromStorageEndpoint, assertNoHostOverride } from "./restore-engine.js";
 import { log } from "./log.js";
@@ -637,11 +637,19 @@ function logAuthOutcome(auth: AuthSection, schemas: string[]): void {
   }
 }
 
+const STORAGE_REASON_TEXT: Record<StorageNotCopiedReason, string> = {
+  time_budget: "ran out of time",
+  read_stalled: "stopped sending data",
+  key_too_long: "name too long for the backup location",
+};
+
 export async function runBackup(
   config: BackupConfig,
   opts: {
     /** 快照写到哪;省略 = config.storage 指的 S3 兼容桶 */
     store?: SnapshotStore;
+    /** Storage 文件复制的时间预算、停滞阈值、写请求计数回报(见 StorageSyncOptions);省略 = 不设预算 */
+    storage?: StorageSyncOptions;
   } = {}
 ): Promise<Manifest> {
   // 源身份先于一切传输(评审第 12 轮):①连接串不许带 ?host=/user= 覆盖——否则
@@ -724,38 +732,65 @@ export async function runBackup(
 
   const grants = grantsHeldThroughout(grantsBeforeDump, await readGrants(config.databaseUrl, config.schemas));
 
-  // Storage 文件同步(源配置存在才做;否则只备数据库)
+  // Storage 文件同步(源配置存在才做;否则只备数据库)。2.12.0 起 Storage 失败不拖累数据库:
+  // 列不出来、读不了、写不进目标时这份快照照常完成,manifest 记 storageFailure,storage 为 null
   let storageResult: Manifest["storage"] = null;
+  let storageFailure: Manifest["storageFailure"];
   if (config.supabaseStorage && storageFiles) {
     log.step("Syncing Storage files…");
-    const synced = await syncStorage(config.supabaseStorage, {
-      client: storageFiles.s3,
-      bucket: storageFiles.bucket,
-      base: storageFiles.base, // syncStorage 内部会加 /storage/<bucket>/<key>
-    });
-    // v2 bucket 属性采集,通道 = 已有的只读库连接(per-file 元数据已随 GetObject
-    // 响应在 syncStorage 内原子捕获)。失败只降级不报错:storage schema 读不到
-    // (如收紧的 backup_reader 角色)时,manifest 缺 buckets 字段,恢复端把缺失
-    // 如实标 not captured(PRD §5.1.3)。
-    let bucketAttrs: BucketAttrs[] | undefined;
+    let synced: Awaited<ReturnType<typeof syncStorage>> | null = null;
     try {
-      bucketAttrs = await inspectBucketAttrs(config.databaseUrl, synced.buckets);
-    } catch (error) {
-      log.warn(
-        `Bucket attributes not captured (${(error as Error).message}); ` +
-          `this manifest will record them as absent — restore will say so instead of guessing.`
+      synced = await syncStorage(
+        config.supabaseStorage,
+        {
+          client: storageFiles.s3,
+          bucket: storageFiles.bucket,
+          base: storageFiles.base, // syncStorage 内部会加 /storage/<bucket>/<key>
+        },
+        opts.storage
       );
+    } catch (error) {
+      if (!(error instanceof StorageSyncError)) throw error;
+      storageFailure = { reason: error.message };
+      log.warn(`Storage files were not backed up this time: ${error.message}. The database backup itself is complete.`);
     }
-    storageResult = {
-      ...(bucketAttrs ? { buckets: bucketAttrs } : {}),
-      fileCount: synced.fileCount,
-      totalBytes: synced.totalBytes,
-      files: synced.files,
-    };
-    log.ok(
-      `Storage synced (${synced.fileCount} files, ` +
-        `${(synced.totalBytes / 1024 / 1024).toFixed(1)} MB)`
-    );
+    if (synced) {
+      // v2 bucket 属性采集,通道 = 已有的只读库连接(per-file 元数据已随 GetObject
+      // 响应在 syncStorage 内原子捕获)。失败只降级不报错:storage schema 读不到
+      // (如收紧的 backup_reader 角色)时,manifest 缺 buckets 字段,恢复端把缺失
+      // 如实标 not captured(PRD §5.1.3)。
+      let bucketAttrs: BucketAttrs[] | undefined;
+      try {
+        bucketAttrs = await inspectBucketAttrs(config.databaseUrl, synced.buckets);
+      } catch (error) {
+        log.warn(
+          `Bucket attributes not captured (${(error as Error).message}); ` +
+            `this manifest will record them as absent — restore will say so instead of guessing.`
+        );
+      }
+      storageResult = {
+        ...(bucketAttrs ? { buckets: bucketAttrs } : {}),
+        fileCount: synced.fileCount,
+        totalBytes: synced.totalBytes,
+        files: synced.files,
+        ...(synced.vanished.length ? { vanished: synced.vanished } : {}),
+        ...(synced.partial ? { partial: synced.partial } : {}),
+      };
+      log.ok(
+        `Storage synced (${synced.fileCount} files, ` +
+          `${(synced.totalBytes / 1024 / 1024).toFixed(1)} MB)`
+      );
+      if (synced.vanished.length) {
+        log.step(`  ${synced.vanished.length} file(s) were deleted in the project while we copied; nothing to back up for those.`);
+      }
+      if (synced.partial) {
+        const why = synced.partial.notCopied.map((n) => `${n.count} ${STORAGE_REASON_TEXT[n.reason]}`).join(", ");
+        log.warn(
+          `Storage copy is partial: ${synced.partial.copied} of ${synced.partial.total} files (not copied: ${why}). ` +
+            `The database backup itself is complete.`
+        );
+      }
+    }
   }
 
   const manifest: Manifest = {
@@ -779,6 +814,8 @@ export async function runBackup(
     // 关闭时不写这个字段:manifest 与之前逐字节一致
     ...(auth ? { auth } : {}),
     storage: storageResult,
+    // 只在失败时写:没失败的 manifest 与之前逐字节一致
+    ...(storageFailure ? { storageFailure } : {}),
   };
 
   // RECOVERY.md(PRD §5.9.2.1)先于 manifest 落桶:manifest 是快照的"完成标记"

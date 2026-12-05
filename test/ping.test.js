@@ -8,7 +8,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { backupSummary, createPinger, drillOutcome, scrubForPing, sensitiveValuesOf } from "../dist/ping.js";
+import {
+  backupSummary,
+  createPinger,
+  drillOutcome,
+  incompleteBackupSummary,
+  scrubForPing,
+  sensitiveValuesOf,
+} from "../dist/ping.js";
 import { resolvePingUrl } from "../dist/config.js";
 
 const CLI = fileURLToPath(new URL("../dist/index.js", import.meta.url));
@@ -252,6 +259,33 @@ test("drillOutcome:通过发 success,没通过发 fail 并列出没过的检查;
     dump: { key: "backupdrill/my-app/2026-10-19T03-00-00-111Z/dump.pgcustom" },
   });
   assert.match(summary, /backup complete, 42 tables \+ 318 Storage files, snapshot 2026-10-19T03-00-00-111Z$/);
+});
+
+test("incompleteBackupSummary:先说哪部分没备全、为什么,再说数据库存在哪个快照;Storage 和 Auth 都出问题时两样都写", () => {
+  const base = {
+    createdAt: "2026-12-05T03:00:00.123Z",
+    database: { tableCount: 42 },
+    dump: { key: "backupdrill/my-app/2026-12-05T03-00-00-111Z/dump.pgcustom" },
+  };
+  const partial = incompleteBackupSummary(
+    {
+      ...base,
+      storage: { fileCount: 3, partial: { copied: 3, total: 5, notCopied: [{ reason: "read_stalled", count: 2 }] } },
+      auth: { status: "included", rows: { users: 7 } },
+    },
+    false
+  );
+  assert.match(
+    partial,
+    /^backupdrill \S+\. Storage backup incomplete\. Copied 3 of 5 files\. Database saved in snapshot 2026-12-05T03-00-00-111Z \(42 tables, 7 Auth users\)\.$/
+  );
+  const both = incompleteBackupSummary(
+    { ...base, storage: null, storageFailure: { reason: "could not list Storage files: access denied" }, auth: { status: "failed", reason: "permission denied" } },
+    true
+  );
+  assert.match(both, /Storage backup failed \(could not list Storage files: access denied\)\./);
+  assert.match(both, /Auth users were required but not backed up \(permission denied\)\./);
+  assert.match(both, /Database saved in snapshot 2026-12-05T03-00-00-111Z \(42 tables\)\.$/);
 });
 
 test("sensitiveValuesOf 收集连接串的密码、主机、项目 ref 和各处密钥", () => {

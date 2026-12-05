@@ -12,11 +12,13 @@ const xmlEscape = (s) =>
  * opts.pageSize:每页最多多少条(CommonPrefixes + Contents 合计),用来测分页。
  * 返回 { s3, endpoint, objects, requests, fail, close }:
  *  - objects:Map<key, Buffer>,测试直接往里放对象
- *  - requests:每个请求的 { method, key, query, ifNoneMatch }
- *  - fail(fn):fn(req) 返回 { status, code } 时按它回错误;返回 "hang" 时不回应
+ *  - requests:每个请求的 { method, bucket, key, query, ifNoneMatch }
+ *  - fail(fn):fn(req) 返回 { status, code } 时按它回错误;返回 "hang" 时不回应;返回 { delayMs } 时照常处理、晚一点回应;
+ *    { storeThenHang: true }(PUT)存下对象但不回应;{ partialThenHang: n }(GET)发出响应头和前 n 个字节后不再发
  */
 export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) {
   const objects = new Map();
+  const uploads = new Map(); // 进行中的分片上传:uploadId → { key, parts }
   const requests = [];
   let failWith = null;
   const etagOf = (body) => `"${createHash("md5").update(body).digest("hex")}"`;
@@ -27,6 +29,7 @@ export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) 
     const key = decodeURIComponent(rest.join("/"));
     const record = {
       method: req.method,
+      bucket: reqBucket,
       key,
       query: Object.fromEntries(url.searchParams),
       ifNoneMatch: req.headers["if-none-match"] ?? null,
@@ -38,6 +41,24 @@ export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) 
     req.on("end", () => {
       const injected = failWith?.(record);
       if (injected === "hang") return; // 不回应,等客户端自己放弃
+      if (injected?.storeThenHang && req.method === "PUT" && key) {
+        objects.set(key, Buffer.concat(chunks));
+        return;
+      }
+      if (injected?.partialThenHang !== undefined && req.method === "GET" && objects.get(key)) {
+        const body = objects.get(key);
+        res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(body.length) });
+        res.write(body.subarray(0, injected.partialThenHang));
+        return;
+      }
+      // { delayMs }:照常处理,只是晚一点回应(测"正文已发完、等目标确认"的那段时间)
+      if (injected?.delayMs) {
+        setTimeout(() => respond(null), injected.delayMs);
+        return;
+      }
+      respond(injected);
+    });
+    const respond = (injected) => {
       if (injected) {
         res.writeHead(injected.status, { "content-type": "application/xml", ...(injected.headers ?? {}) });
         res.end(`<Error><Code>${injected.code}</Code><Message>${injected.code}</Message></Error>`);
@@ -104,6 +125,59 @@ export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) 
         return;
       }
 
+      // 分片上传(只够测试用):建、传分片、完成、撤销
+      if (req.method === "POST" && key && url.searchParams.has("uploads")) {
+        const uploadId = `u${uploads.size + 1}`;
+        uploads.set(uploadId, { key, parts: new Map() });
+        res.writeHead(200, { "content-type": "application/xml" });
+        res.end(`<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${xmlEscape(key)}</Key><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`);
+        return;
+      }
+      if (req.method === "PUT" && key && url.searchParams.has("uploadId")) {
+        const up = uploads.get(url.searchParams.get("uploadId"));
+        if (!up) { res.writeHead(404); res.end(); return; }
+        const body = Buffer.concat(chunks);
+        up.parts.set(Number(url.searchParams.get("partNumber")), body);
+        res.writeHead(200, { etag: etagOf(body) });
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && key && url.searchParams.has("uploadId")) {
+        const id = url.searchParams.get("uploadId");
+        const up = uploads.get(id);
+        if (!up) { res.writeHead(404); res.end(); return; }
+        const body = Buffer.concat([...up.parts.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b));
+        objects.set(key, body);
+        uploads.delete(id);
+        res.writeHead(200, { "content-type": "application/xml" });
+        res.end(`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Key>${xmlEscape(key)}</Key><ETag>${etagOf(body)}</ETag></CompleteMultipartUploadResult>`);
+        return;
+      }
+      if (req.method === "DELETE" && key && url.searchParams.has("uploadId")) {
+        uploads.delete(url.searchParams.get("uploadId"));
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (req.method === "HEAD" && !key) {
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+
+      if (req.method === "HEAD" && key) {
+        const body = objects.get(key);
+        if (!body) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-length": String(body.length), etag: etagOf(body) });
+        res.end();
+        return;
+      }
+
       if (req.method === "PUT" && key) {
         const body = Buffer.concat(chunks);
         objects.set(key, body);
@@ -114,7 +188,7 @@ export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) 
 
       res.writeHead(400, { "content-type": "application/xml" });
       res.end("<Error><Code>BadRequest</Code><Message>not implemented in fake</Message></Error>");
-    });
+    };
   });
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -131,6 +205,7 @@ export async function startFakeS3({ bucket = "backups", pageSize = 1000 } = {}) 
     endpoint,
     bucket,
     objects,
+    uploads,
     requests,
     fail(fn) {
       failWith = fn;

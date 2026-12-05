@@ -7,7 +7,7 @@
 // >= 比较会被多余对象掩蔽缺失(评审第 8 轮)。
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
-import { GetObjectCommand, type S3Client } from "@aws-sdk/client-s3";
+import { asStorageSource, type StorageFilesLocation, type StorageObjectSource } from "./snapshot-store.js";
 import type { Manifest, StorageFile } from "./manifest.js";
 import { sampleStorageFiles } from "./drill.js";
 import { log } from "./log.js";
@@ -254,7 +254,7 @@ async function collectBody(body: unknown): Promise<Buffer> {
  * 每块独立有界重试,整文件不从零重来——这正是它存在的意义。
  */
 async function uploadViaTus(
-  source: { s3: S3Client; bucket: string; base: string },
+  source: StorageObjectSource,
   target: StorageRestoreTarget,
   file: StorageFile,
   summary: StorageRestoreSummary
@@ -327,14 +327,7 @@ async function uploadViaTus(
     let chunk: Buffer | null = null;
     for (let readAttempt = 1; readAttempt <= MAX_ATTEMPTS; readAttempt++) {
       try {
-        const got = await source.s3.send(
-          new GetObjectCommand({
-            Bucket: source.bucket,
-            Key: `${source.base}/storage/${file.bucket}/${file.key}`,
-            Range: `bytes=${offset}-${end}`,
-          })
-        );
-        chunk = await collectBody(got.Body);
+        chunk = await collectBody(await source.open(file.bucket, file.key, { start: offset, end }));
         break;
       } catch (error) {
         if (readAttempt === MAX_ATTEMPTS) throw error;
@@ -401,7 +394,7 @@ async function uploadViaTus(
 }
 
 async function uploadFile(
-  source: { s3: S3Client; bucket: string; base: string },
+  source: StorageObjectSource,
   target: StorageRestoreTarget,
   file: StorageFile,
   summary: StorageRestoreSummary
@@ -434,18 +427,13 @@ async function uploadFile(
   let lastError: Error | null = null;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     try {
-      const got = await source.s3.send(
-        new GetObjectCommand({
-          Bucket: source.bucket,
-          Key: `${source.base}/storage/${file.bucket}/${file.key}`,
-        })
-      );
+      const body = await source.open(file.bucket, file.key);
       const res = await fetch(
         `${target.supabaseUrl}/storage/v1/object/${encodeURIComponent(file.bucket)}/${encodedKey}`,
         {
           method: "POST",
           headers: { ...storageHeaders(target.serviceRoleKey), ...headers },
-          body: Readable.toWeb(got.Body as Readable) as unknown as BodyInit,
+          body: Readable.toWeb(body) as unknown as BodyInit,
           signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
           // @ts-expect-error half-duplex for streaming body
           duplex: "half",
@@ -607,7 +595,7 @@ async function sampleChecksums(
 
 /** 简单并发池:PRD §5.4.2 小并发;单文件失败收集不中断(§5.4.4)。 */
 async function uploadAll(
-  source: { s3: S3Client; bucket: string; base: string },
+  source: StorageObjectSource,
   target: StorageRestoreTarget,
   files: StorageFile[],
   verifiedResidue: Set<string>,
@@ -743,10 +731,11 @@ export async function planStorageRestore(
 }
 
 export async function restoreStorage(
-  source: { s3: S3Client; bucket: string; base: string },
+  sourceOrLocation: StorageObjectSource | StorageFilesLocation,
   target: StorageRestoreTarget,
   manifest: Manifest
 ): Promise<StorageRestoreSummary> {
+  const source = asStorageSource(sourceOrLocation);
   const summary = emptySummary();
 
   const { plans, verifiedResidue } = await readOnlyStoragePlan(target, manifest, summary);
