@@ -33,8 +33,11 @@ export interface PlannedTable {
   start:
     | { point: string; kind: "base"; baseSchema: string; baseName: string }
     | { point: string; kind: "full"; file: FullEntry["full"] };
-  /** 起点之后要回放的 rows,带列清单和不等桶(回放 SQL 要用) */
-  replay: Array<{ point: string; rows: RowsEntry["rows"]; pk: RowsEntry["pk"]; big?: FileRef }>;
+  /**
+   * 起点之后要回放的 rows,带列清单和不等桶(回放 SQL 要用)。format:按列哈希的表(点声明了 chain.formats.colhash、
+   * 条目带大字段文件 big)回放要按这种格式读;其余是普通的变化行 rows
+   */
+  replay: Array<{ point: string; format: "rows" | "colhash"; rows: RowsEntry["rows"]; pk: RowsEntry["pk"]; big?: FileRef }>;
 }
 
 export interface RestorePlan {
@@ -43,7 +46,6 @@ export interface RestorePlan {
   chain: string[];
   tables: PlannedTable[];
   dependencies: FileRef[];
-  dropped: number[];
 }
 
 export class ChainRefusal extends Error {
@@ -135,8 +137,8 @@ function parseAncestor<T>(parse: (text: string) => T, text: string, key: string,
 }
 
 async function readChain(
-  src: ChainSource, target: Point, targetKey: string, metaRoot: string,
-): Promise<{ points: Point[]; base: Manifest }> {
+  src: ChainSource, target: Point, targetKey: string, metaRoot: string, inside: (key: string) => boolean,
+): Promise<{ points: Point[]; base: Manifest; readKeys: string[]; descriptor: ChainBase }> {
   const binding = target.manifest.chain;
   const points = [target];
   const keys = new Set([targetKey]);
@@ -150,6 +152,8 @@ async function readChain(
       throw new ChainRefusal("parent_mismatch", key);
     }
 
+    // manifest 是从桶里来的数据:父引用指向调用方信任的项目目录之外时不读
+    if (!inside(key)) throw new ChainRefusal("parent_mismatch", `${key}: outside the trusted project`);
     const isBase = key === binding.base.manifestKey;
     if (isBase) checkDepth(child.depth, 1, key);
     else if (child.depth <= 1) throw new ChainRefusal("depth_mismatch", key);
@@ -172,7 +176,7 @@ async function readChain(
       const descriptor = parseAncestor(parseChainBase, baseText, baseKey, Number.MAX_SAFE_INTEGER);
       checkBinding(descriptor, binding, baseKey);
       checkCursor(descriptor.cursor, parent.cursor, baseKey);
-      return { points, base };
+      return { points, base, readKeys: [...keys, key, baseKey], descriptor };
     }
 
     const manifest = parseAncestor(parseIncrementalManifest, text, key, 3);
@@ -190,26 +194,36 @@ async function readChain(
  * targetManifestKey 可指向已发布目录,或托管端已提交的 staging 目录。
  * readManifestText 也读取同一命名空间下的 base.json,以便核对基线游标。
  * catalogOf 负责校验工件 SHA-256 并解析目录,缺工件时报 NotFound。
- * 基线 catalog 只有固定路径,故 catalogOf 此时收到 sha256: null 表示格式未记录哈希。
+ * 基线 catalog 的引用和 sha256 来自 base.json(写端提交基线时固定)。
+ * trusted:调用方自己的配置里这个项目在桶里的位置(前缀和项目目录)。链绑定的命名空间必须和它一致,
+ * 每个要读的 key(目标、祖先、base.json、状态文件、工件)都先核对落在这个项目目录下再读。
  */
 export async function planRestore(
   src: ChainSource,
   targetManifestKey: string,
   targetManifestSha256: string | null,
-  /** sha256 为 null 表示这份目录没有记录哈希(基线的目录只有固定路径),适配器不做哈希核对 */
-  catalogOf: (meta: { key: string; sha256: string | null }) => Promise<Catalog>,
+  /** 校验 sha256 后解析目录;规划读的目录都带期望的 sha256 */
+  catalogOf: (meta: { key: string; sha256: string }) => Promise<Catalog>,
+  trusted: { prefix: string; project: string },
 ): Promise<RestorePlan> {
-  const text = await readDependency(targetManifestKey, () => src.readManifestText(targetManifestKey));
-  if (targetManifestSha256 !== null) checkSha(hashText(text), targetManifestSha256, targetManifestKey);
+  // 与现有写端完全相同的拼法(snapshot-store.ts、worker 的恢复与盘点):空前缀时键以 "/" 开头,不另做猜测
+  const projectRoot = `${trusted.prefix}/${trusted.project}`;
+  const metaRoot = `${projectRoot}/.incr`;
+  const insideProject = (key: string) => key.startsWith(`${projectRoot}/`) && !key.split("/").some((seg) => seg === "." || seg === "..");
+  if (!insideProject(targetManifestKey)) throw new ChainRefusal("parent_mismatch", `${targetManifestKey}: outside the trusted project`);
   const targetName = pointNameOf(targetManifestKey);
   if (!targetName) throw new ChainRefusal("parent_mismatch", targetManifestKey);
+  // 提交了还没发布的点在 staging 里,谁都能往那儿写:必须带提交时记下的 sha256 才能拿它当目标
+  const staged = targetManifestKey.split("/").includes("staging") && targetManifestKey.includes("/.incr/staging/");
+  if (staged && targetManifestSha256 === null) throw new ChainRefusal("sha_mismatch", `${targetManifestKey}: a staged target needs its committed sha256`);
+  const text = await readDependency(targetManifestKey, () => src.readManifestText(targetManifestKey));
+  if (targetManifestSha256 !== null) checkSha(hashText(text), targetManifestSha256, targetManifestKey);
   const target = point(targetName, parseAncestor(parseIncrementalManifest, text, targetManifestKey, 3));
   const { chain: binding } = target.manifest;
-  const { prefix, project } = binding.namespace;
-  // 与现有写端完全相同的拼法(snapshot-store.ts、worker 的恢复与盘点):空前缀时键以 "/" 开头,不另做猜测
-  const projectRoot = `${prefix}/${project}`;
-  const metaRoot = `${projectRoot}/.incr`;
-  const { points, base } = await readChain(src, target, targetManifestKey, metaRoot);
+  if (binding.namespace.prefix !== trusted.prefix || binding.namespace.project !== trusted.project) {
+    throw new ChainRefusal("parent_mismatch", `${targetManifestKey}: chain bound to another project`);
+  }
+  const { points, base, readKeys, descriptor } = await readChain(src, target, targetManifestKey, metaRoot, insideProject);
   const baseName = binding.base.name;
   const chain = [baseName, ...points.map(({ name }) => name).reverse()];
 
@@ -226,9 +240,8 @@ export async function planRestore(
     if (status.state !== "ok") unavailable.push(status);
   }
 
-  // 所有要读的工件都必须在这条链绑定的项目目录下:manifest 是"从桶里来的数据",
+  // 所有要读的工件都必须在这个项目目录下:manifest 是"从桶里来的数据",
   // 不能借它让持有多项目读权限的凭据读到别的项目(交叉审查)
-  const insideProject = (key: string) => key.startsWith(`${projectRoot}/`) && !key.split("/").some((seg) => seg === "." || seg === "..");
   for (const { manifest } of points) {
     for (const ref of [manifest.chain.meta.schema, manifest.chain.meta.catalog, manifest.chain.meta.digests, manifest.sequences]) {
       if (!insideProject(ref.key)) throw new ChainRefusal("parent_mismatch", `${ref.key}: outside ${projectRoot}`);
@@ -254,7 +267,9 @@ export async function planRestore(
     else dependencies.set(ref.key, ref);
   }
 
-  const baseCatalog = { key: `${metaRoot}/meta/${baseName}/catalog.json.gz`, sha256: null };
+  // 基线目录的引用和 sha256 来自 base.json(提交基线时固定),必须就在基线自己的元数据目录里
+  const baseCatalog = descriptor.meta.catalog;
+  if (baseCatalog.key !== `${metaRoot}/meta/${baseName}/catalog.json.gz`) throw new ChainRefusal("parent_mismatch", `${baseCatalog.key}: not the base's catalog`);
   let baseTables: Map<number, { schema: string; name: string }> | undefined;
   for (const { oid } of catalog.tables) {
     let start: PlannedTable["start"] | undefined;
@@ -268,7 +283,9 @@ export async function planRestore(
       }
       if (entry?.mode === "rows") {
         const { rows, pk, big } = entry;
-        replay.push({ point: current.name, rows, pk, ...(big === undefined ? {} : { big }) });
+        // 按列哈希只用在大字段表上:同一个点里其余表照常是变化行。带大字段文件的条目按列哈希格式回放
+        // (格式解析已保证只有声明了 colhash 的点才会有大字段文件)
+        replay.push({ point: current.name, format: big === undefined ? "rows" : "colhash", rows, pk, ...(big === undefined ? {} : { big }) });
         dependOn(rows);
         dependOn(pk);
         if (big) dependOn(big);
@@ -297,18 +314,12 @@ export async function planRestore(
     if (!insideProject(ref.key)) throw new ChainRefusal("parent_mismatch", `${ref.key}: outside ${projectRoot}`);
   }
 
+  // 规划时读过的元数据(目标和祖先的 manifest、基线 manifest、base.json、用来定起点的基线目录)失效同样不能恢复
+  const metadata = new Set([...readKeys, ...(baseTables !== undefined ? [baseCatalog.key] : [])]);
   for (const status of unavailable) {
-    // 基线目录在规划时已读,回放不再下载;如果用它决定了起点,仍要检查其离线状态。
-    const failed = status.failedObjects.find((key) => dependencies.has(key) || (baseTables !== undefined && key === baseCatalog.key));
+    const failed = status.failedObjects.find((key) => dependencies.has(key) || metadata.has(key));
     if (failed !== undefined) throw new ChainRefusal("unavailable_dependency", `${status.point}: ${failed}`);
   }
 
-  // dropped 只报告中间增量点里出现过的 OID;基线独有的表不影响按目标目录建表。
-  const dropped = new Set<number>();
-  for (const { manifest } of points.slice(1).reverse()) {
-    for (const { oid } of manifest.tables) {
-      if (!targetOids.has(oid)) dropped.add(oid);
-    }
-  }
-  return { target: targetName, base: baseName, chain, tables, dependencies: [...dependencies.values()], dropped: [...dropped] };
+  return { target: targetName, base: baseName, chain, tables, dependencies: [...dependencies.values()] };
 }

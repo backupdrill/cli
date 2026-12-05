@@ -36,7 +36,10 @@ function manifest() {
       { oid: 11, mode: "full", full: { ...file("11.full"), count: 1, columns: ["id"] }, reason: "new_table" },
     ],
     sequences: file("sequences"),
-    auth: { status: "included", dump: file("auth.dump") },
+    auth: {
+      status: "included", dump: { ...file("auth.dump"), bytes: 9, format: "custom" },
+      rows: { users: 1, identities: 1 }, passwordHashes: { none: 0, portable: 1, encrypted: 0, unrecognized: 0 },
+    },
     dump: null,
     storage: { location: { base: "demo/point-1" }, fileCount: 1, totalBytes: 7, files: [{ ...file("storage/example"), bucket: "avatars", bytes: 7 }] },
   };
@@ -58,7 +61,10 @@ const pointStatus = {
   point: "point-1", state: "unavailable", reason: "missing_object",
   failedObjects: ["demo/point-1/example"], updatedAt: "2026-01-01T00:00:00.000Z",
 };
-const chainBase = { chainId, base, cursor: "9007199254740992", source, namespace };
+const chainBase = {
+  chainId, base, cursor: "9007199254740992", source, namespace,
+  meta: { schema: { key: "demo/.incr/meta/point-0/schema.pgcustom", sha256 }, catalog: { key: "demo/.incr/meta/point-0/catalog.json.gz", sha256 }, digests: { key: "demo/.incr/meta/point-0/digests.json.gz", sha256 } },
+};
 const bucketSum = { n: "0", pk1: "-9007199254740993", pk2: "9007199254740993" };
 const digests = {
   encoding: "decimal-string-v1",
@@ -304,4 +310,43 @@ test("row counts in digests cannot be negative; signed hash sums can", () => {
   assertMalformed(parseDigests, negativeTruthCount, "n");
   // pk1/pk2 和删除桶号本来就有符号
   assert.doesNotThrow(() => parseDigests(JSON.stringify(digests)));
+});
+
+test("OIDs are 32-bit and nonzero in manifests, catalogs and digests alike", () => {
+  for (const oid of [0, 2 ** 32]) {
+    const m = manifest();
+    m.tables[1].oid = oid;
+    assertMalformed(parseIncrementalManifest, m, "tables[1].oid");
+    const c = catalog();
+    c.tables[0].oid = oid;
+    assertMalformed(parseCatalog, c, "tables[0].oid");
+  }
+  assertMalformed(parseDigests, { ...digests, tables: { 0: digests.tables[10] } }, `tables["0"]`);
+});
+
+test("a big-column file only appears in points that declare the column-hash format", () => {
+  const m = manifest();
+  delete m.chain.formats.colhash;
+  assertMalformed(parseIncrementalManifest, m, "tables[0].big");
+  delete m.tables[0].big;
+  assert.equal(parseIncrementalManifest(JSON.stringify(m)).tables[0].big, undefined);
+});
+
+test("an included Auth section is checked as strictly as in v2", () => {
+  for (const drop of ["rows", "passwordHashes"]) {
+    const m = manifest();
+    delete m.auth[drop];
+    assertMalformed(parseIncrementalManifest, m, `auth.${drop}`);
+  }
+  const m = manifest();
+  m.auth.dump.format = "plain";
+  assertMalformed(parseIncrementalManifest, m, "auth.dump.format");
+  // 其他状态照旧宽松:读端当作没有 Auth
+  assert.equal(parseIncrementalManifest(JSON.stringify({ ...manifest(), auth: { status: "skipped", reason: "future-reason" } })).auth.status, "skipped");
+});
+
+test("base.json pins the base's metadata references", () => {
+  assertMalformed(parseChainBase, { ...chainBase, meta: undefined }, "meta");
+  assertMalformed(parseChainBase, { ...chainBase, meta: { ...chainBase.meta, catalog: { key: "x" } } }, "meta.catalog");
+  assert.equal(parseChainBase(JSON.stringify(chainBase)).meta.catalog.sha256, "a".repeat(64));
 });

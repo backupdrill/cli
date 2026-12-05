@@ -45,11 +45,14 @@ function makeCatalog(oids) {
 
 function makeChain(length, {
   tablesAt = (i) => [rows(i, 10)], baseOids = [10], targetOids, changeManifest, changeBase, staging = false,
-  objectRoot = root,
+  objectRoot = root, renameAtBase,
 } = {}) {
   const texts = new Map();
   const locate = (key) => objectRoot + key.slice(root.length);
-  const catalogs = new Map([[locate(catalogKey(0)), makeCatalog(baseOids)]]);
+  const baseCatalog = makeCatalog(baseOids);
+  // 表在基线之后改过名、换过 schema:基线目录里还是旧名字
+  if (renameAtBase) Object.assign(baseCatalog.tables.find((t) => t.oid === renameAtBase.oid), renameAtBase.as);
+  const catalogs = new Map([[locate(catalogKey(0)), baseCatalog]]);
   const status = new Map();
   const statusReads = [];
   const catalogReads = [];
@@ -76,7 +79,13 @@ function makeChain(length, {
   const baseText = `${JSON.stringify(baseManifest, null, 2)}\n`.replaceAll(`"${root}/`, `"${objectRoot}/`);
   const base = { name: pointName(0), manifestKey: keyAt(0), manifestSha256: sha(baseText) };
   texts.set(base.manifestKey, baseText);
-  texts.set(locate(descriptorKey), JSON.stringify({ chainId, base, cursor: cursor(0), ...binding }));
+  // base.json 固定基线元数据的引用和 sha256(写端提交基线时记下)
+  const baseMeta = {
+    schema: file(locate(`${root}/.incr/meta/${pointName(0)}/schema.pgcustom`)),
+    catalog: file(locate(catalogKey(0))),
+    digests: file(locate(`${root}/.incr/meta/${pointName(0)}/digests.json.gz`)),
+  };
+  texts.set(locate(descriptorKey), JSON.stringify({ chainId, base, cursor: cursor(0), ...binding, meta: baseMeta }));
   const last = length - 1;
   let parent = base;
   for (let i = 1; i <= last; i++) {
@@ -85,7 +94,9 @@ function makeChain(length, {
       schemaVersion: 3, kind: "incremental",
       chain: {
         chainId, depth: i, cursor: cursor(i), snapshotXmax: cursor(i + 100),
-        ...structuredClone(binding), hashVersion: 1, formats: { digests: "decimal-string-v1" },
+        ...structuredClone(binding), hashVersion: 1,
+        // 有大字段文件的点声明按列哈希格式
+        formats: { digests: "decimal-string-v1", ...(tables.some((t) => t.big) ? { colhash: 1 } : {}) },
         parent: { ...parent, cursor: cursor(i - 1) }, base: { ...base },
         meta: {
           schema: file(`${root}/.incr/meta/${pointName(i)}/schema.pgcustom`),
@@ -106,8 +117,10 @@ function makeChain(length, {
     catalogs.set(locate(catalogKey(i)), makeCatalog(i === last && targetOids ? targetOids : tables.map(({ oid }) => oid)));
     parent = { name: nameAt(i), manifestKey: keyAt(i), manifestSha256: sha(text) };
   }
+  const manifestReads = [];
   const src = {
     async readManifestText(key) {
+      manifestReads.push(key);
       if (!texts.has(key)) throw Object.assign(new Error(key), { name: "NotFound" });
       return texts.get(key);
     },
@@ -126,8 +139,10 @@ function makeChain(length, {
     return catalogs.get(ref.key);
   };
   return {
-    manifests, texts, statusReads, catalogReads, src,
-    plan: (targetSha = parent.manifestSha256) => planRestore(src, parent.manifestKey, targetSha, catalogOf),
+    manifests, texts, statusReads, catalogReads, manifestReads, src, keyAt, descriptor: locate(descriptorKey),
+    trusted: { prefix: binding.namespace.prefix, project: binding.namespace.project },
+    plan: (targetSha = parent.manifestSha256, trusted = { prefix: binding.namespace.prefix, project: binding.namespace.project }) =>
+      planRestore(src, parent.manifestKey, targetSha, catalogOf, trusted),
     setStatus(i, state, reason, failedObjects = []) {
       const point = nameAt(i);
       status.set(point, { point, state, reason, failedObjects, updatedAt: "2026-01-01T00:00:00.000Z" });
@@ -148,7 +163,8 @@ for (const length of [6, 13]) {
     assert.equal(plan.base, pointName(0));
     assert.deepEqual(plan.chain, Array.from({ length }, (_, i) => pointName(i)));
     assert.deepEqual(chain.statusReads, plan.chain);
-    assert.deepEqual(chain.catalogReads, [file(catalogKey(length - 1)), { key: catalogKey(0), sha256: null }]);
+    // 基线目录按 base.json 里固定的 sha256 读
+    assert.deepEqual(chain.catalogReads, [file(catalogKey(length - 1)), file(catalogKey(0))]);
     assert.deepEqual(plan.tables.map(({ oid }) => oid), [10]);
     assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", baseSchema: "public", baseName: "items" });
     assert.deepEqual(plan.tables[0].replay.map(({ point }) => point), plan.chain.slice(1));
@@ -165,7 +181,7 @@ test("空前缀时与现有写端一样以 / 开头拼键,不另做猜测", asyn
   const chain = makeChain(3, { objectRoot: "/demo" });
   const plan = await chain.plan();
   assert.equal(plan.tables[0].start.kind, "base");
-  assert.deepEqual(chain.catalogReads.at(-1), { key: `/demo/.incr/meta/${pointName(0)}/catalog.json.gz`, sha256: null });
+  assert.deepEqual(chain.catalogReads.at(-1), file(`/demo/.incr/meta/${pointName(0)}/catalog.json.gz`));
 });
 
 function chainWithFull() {
@@ -178,7 +194,12 @@ function chainWithFull() {
       return tables;
     },
     changeManifest(manifest, i) {
-      if (i >= 4) manifest.auth = { status: "included", dump: artifact(i, "auth.dump") };
+      if (i >= 4) {
+        manifest.auth = {
+          status: "included", dump: { ...artifact(i, "auth.dump"), bytes: 9, format: "custom" },
+          rows: { users: 1, identities: 0 }, passwordHashes: { none: 0, portable: 1, encrypted: 0, unrecognized: 0 },
+        };
+      }
     },
   });
 }
@@ -188,7 +209,6 @@ test("中间 full 裁剪旧增量与其辅助文件,新表和删表按目标目�
   const plan = await chain.plan(null);
   const byOid = new Map(plan.tables.map((table) => [table.oid, table]));
   assert.deepEqual([...byOid.keys()], [10, 13, 12]);
-  assert.deepEqual(plan.dropped, [11]);
   assert.deepEqual(byOid.get(10).start, { point: pointName(3), kind: "full", file: full(3, 10, "shape_changed").full });
   assert.deepEqual(byOid.get(10).replay.map(({ point }) => point), [pointName(4), pointName(5)]);
   assert.deepEqual(byOid.get(10).replay[0].big, artifact(4, "10.big"));
@@ -410,3 +430,52 @@ test("从基线起步的表带上基线时的 schema 和表名,改名后仍能�
   const plan = await chain.plan();
   assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", baseSchema: "public", baseName: "items" });
 });
+
+test("the caller's project folder is the only one the planner reads from", async () => {
+  // 目标不在信任的项目目录下:一个字节都不读
+  const chain = makeChain(3);
+  await refusal(chain.plan(undefined, { prefix: "example", project: "other" }), "parent_mismatch", "outside the trusted project");
+  assert.deepEqual(chain.manifestReads, []);
+  // 链绑定的是另一个项目(目标键在信任目录下,但 manifest 说自己属于别处)
+  const foreign = makeChain(3, { changeManifest: (m) => { m.chain.namespace.project = "other"; } });
+  await refusal(foreign.plan(null), "parent_mismatch", "chain bound to another project");
+  // 父引用指向别的项目:读之前就拒绝
+  const escaping = makeChain(3, { changeManifest: (m, i) => { if (i === 2) m.chain.parent.manifestKey = "example/other/point-1/manifest.json"; } });
+  await refusal(escaping.plan(null), "parent_mismatch");
+  assert.ok(!escaping.manifestReads.some((key) => key.startsWith("example/other/")));
+});
+
+test("a staged target is planned only with its committed sha256", async () => {
+  const chain = makeChain(3, { staging: true });
+  await refusal(chain.plan(null), "sha_mismatch", "a staged target needs its committed sha256");
+  assert.equal((await chain.plan()).chain.length, 3);
+});
+
+test("offline status on planning metadata blocks the restore too", async () => {
+  for (const pick of [(c) => c.descriptor, (c) => c.keyAt(1), (c) => c.keyAt(0)]) {
+    const chain = makeChain(3);
+    chain.setStatus(1, "unavailable", "missing_object", [pick(chain)]);
+    await refusal(chain.plan(), "unavailable_dependency", pick(chain));
+  }
+});
+
+test("each replayed entry says whether it is plain changed rows or column-hashed", async () => {
+  const chain = makeChain(3, { tablesAt: (i) => [rows(i, 10, i === 2)] });
+  const plan = await chain.plan();
+  assert.deepEqual(plan.tables[0].replay.map(({ point, format }) => [point, format]), [[pointName(1), "rows"], [pointName(2), "colhash"]]);
+});
+
+test("the base catalog is read with the sha256 pinned in base.json and must be the base's own", async () => {
+  const chain = makeChain(3);
+  const descriptor = JSON.parse(chain.texts.get(chain.descriptor));
+  descriptor.meta.catalog.key = catalogKey(1);
+  chain.texts.set(chain.descriptor, JSON.stringify(descriptor));
+  await refusal(chain.plan(), "parent_mismatch", "not the base's catalog");
+});
+
+test("a table renamed after the base starts from the base under its old name", async () => {
+  const chain = makeChain(3, { renameAtBase: { oid: 10, as: { schema: "legacy", name: "old_items" } } });
+  const plan = await chain.plan();
+  assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", baseSchema: "legacy", baseName: "old_items" });
+});
+
