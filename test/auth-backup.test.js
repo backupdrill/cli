@@ -416,10 +416,25 @@ test(
         await sql(admin, "create database target");
         const targetUrl = `postgresql://postgres:pw@127.0.0.1:${port}/target`;
         await sql(targetUrl, AUTH_DDL);
-        const psqlLine = blocks[1].split("\n").find((l) => l.startsWith("psql "));
-        assert.match(psqlLine, /^psql -X --single-transaction -v ON_ERROR_STOP=1/);
-        const restoreOnce = () =>
-          x("psql", ["-X", "--single-transaction", "-v", "ON_ERROR_STOP=1", "--dbname", targetUrl, "-f", "restore.sql"], { cwd: dir });
+        // 照手册原样执行:先存证书,再跑恢复块(只把连接串换成本地 Docker,本地没有 Supabase 的证书)
+        const certBlock = blocks.find((b) => b.includes("cat > supabase-ca.crt <<'PEM'"));
+        await x("bash", ["-c", certBlock], { cwd: dir });
+        assert.match(readFileSync(join(dir, "supabase-ca.crt"), "utf8"), /^-----BEGIN CERTIFICATE-----/);
+        const restoreBlock = blocks.find((b) => b.includes("psql -X --single-transaction -v ON_ERROR_STOP=1"));
+        const restoreOnce = async () => {
+          const run = await x(
+            "bash",
+            [
+              "-c",
+              restoreBlock
+                .replace("read -rs PGPASSWORD && export PGPASSWORD   # hidden prompt", "true")
+                .replace("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt", targetUrl),
+            ],
+            { cwd: dir }
+          );
+          if (!/restore committed/.test(run.stdout)) throw new Error(run.stderr);
+          return run;
+        };
         await restoreOnce();
 
         const after = await sql(

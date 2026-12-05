@@ -256,13 +256,72 @@ Snapshots taken with 2.10.0 or later usually hold the Auth users as well. For th
 
 If the restore is cut off while it commits, `backupdrill restore --status` (same `BACKUPDRILL_TARGET_DATABASE_URL`, same machine) says whether it committed. If it did, `backupdrill restore --finish --confirm-target <ref>` does the grants and foreign keys that come after the commit, and it can be run again safely. `--skip-auth` leaves the Auth users out and restores the database the way 2.9 did; use it if you already copied the users into the target yourself.
 
-Or restore by hand. For a snapshot with Auth users, follow step 4 of its `RECOVERY.md`, which restores `auth.dump` and `dump.pgcustom` in one transaction. For a snapshot without them, restore the dump into an **empty** database, without `--clean`:
+Or restore by hand. For a snapshot with Auth users, follow step 4 of its `RECOVERY.md`, which restores `auth.dump` and `dump.pgcustom` in one transaction. For a snapshot without them, restore the dump into an **empty** database in one transaction too, without `--clean`. For a snapshot taken with 2.13.0 or later, use the commands in its `RECOVERY.md`, which are written for that snapshot's schemas. The example below is for a snapshot of `public` alone. Its first block writes `database.list`, the archive's list without the `CREATE SCHEMA public` entry, because the target already has that schema. If the target already has another schema that the dump creates, such as one you made for an extension, add that schema's statement as another pattern on the `case` line, for example `| 'CREATE SCHEMA extensions;'`.
 
 ```bash
-pg_restore --no-owner --no-privileges --dbname "<target-connection-string>" dump.pgcustom
+(
+  set -euo pipefail
+  rm -f database.list
+  full_list=$(mktemp database.full.list.XXXXXX)
+  entry_list=$(mktemp schema-entry.list.XXXXXX)
+  new_list=$(mktemp database.list.XXXXXX)
+  pg_restore -l dump.pgcustom > "$full_list"
+  schema_entry='^[0-9]+; [0-9]+ [0-9]+ SCHEMA - '
+  while IFS= read -r entry; do
+    if [[ $entry =~ $schema_entry ]]; then
+      printf '%s\n' "$entry" > "$entry_list"
+      create=$(pg_restore -L "$entry_list" -f - dump.pgcustom | grep '^CREATE SCHEMA ')
+      case "$create" in 'CREATE SCHEMA public;' | 'CREATE SCHEMA "public";') continue ;; esac
+    fi
+    printf '%s\n' "$entry"
+  done < "$full_list" > "$new_list"
+  rm -f "$full_list" "$entry_list"
+  mv "$new_list" database.list
+  echo "database.list is ready"
+)
 ```
 
-One error is expected and harmless: `schema "public" already exists` — the target always has it. An error on a foreign key into `auth.users` means the users have to be copied in first (see [Tables that reference auth.users](#tables-that-reference-authusers)). After that, set the grants yourself (next section). Don't use `--clean` against a Supabase project: it drops and recreates the `public` schema, and with it the grants Supabase put on it. The `backupdrill restore` command above handles all of this (plus verification) for you.
+The connection checks the server's certificate against Supabase's root certificate, the one the CLI ships with and every Supabase project uses. Save it as `supabase-ca.crt` in the folder you run the commands from:
+
+```bash
+cat > supabase-ca.crt <<'PEM'
+-----BEGIN CERTIFICATE-----
+MIIDxDCCAqygAwIBAgIUbLxMod62P2ktCiAkxnKJwtE9VPYwDQYJKoZIhvcNAQEL
+BQAwazELMAkGA1UEBhMCVVMxEDAOBgNVBAgMB0RlbHdhcmUxEzARBgNVBAcMCk5l
+dyBDYXN0bGUxFTATBgNVBAoMDFN1cGFiYXNlIEluYzEeMBwGA1UEAwwVU3VwYWJh
+c2UgUm9vdCAyMDIxIENBMB4XDTIxMDQyODEwNTY1M1oXDTMxMDQyNjEwNTY1M1ow
+azELMAkGA1UEBhMCVVMxEDAOBgNVBAgMB0RlbHdhcmUxEzARBgNVBAcMCk5ldyBD
+YXN0bGUxFTATBgNVBAoMDFN1cGFiYXNlIEluYzEeMBwGA1UEAwwVU3VwYWJhc2Ug
+Um9vdCAyMDIxIENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqQXW
+QyHOB+qR2GJobCq/CBmQ40G0oDmCC3mzVnn8sv4XNeWtE5XcEL0uVih7Jo4Dkx1Q
+DmGHBH1zDfgs2qXiLb6xpw/CKQPypZW1JssOTMIfQppNQ87K75Ya0p25Y3ePS2t2
+GtvHxNjUV6kjOZjEn2yWEcBdpOVCUYBVFBNMB4YBHkNRDa/+S4uywAoaTWnCJLUi
+cvTlHmMw6xSQQn1UfRQHk50DMCEJ7Cy1RxrZJrkXXRP3LqQL2ijJ6F4yMfh+Gyb4
+O4XajoVj/+R4GwywKYrrS8PrSNtwxr5StlQO8zIQUSMiq26wM8mgELFlS/32Uclt
+NaQ1xBRizkzpZct9DwIDAQABo2AwXjALBgNVHQ8EBAMCAQYwHQYDVR0OBBYEFKjX
+uXY32CztkhImng4yJNUtaUYsMB8GA1UdIwQYMBaAFKjXuXY32CztkhImng4yJNUt
+aUYsMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAB8spzNn+4VU
+tVxbdMaX+39Z50sc7uATmus16jmmHjhIHz+l/9GlJ5KqAMOx26mPZgfzG7oneL2b
+VW+WgYUkTT3XEPFWnTp2RJwQao8/tYPXWEJDc0WVQHrpmnWOFKU/d3MqBgBm5y+6
+jB81TU/RG2rVerPDWP+1MMcNNy0491CTL5XQZ7JfDJJ9CCmXSdtTl4uUQnSuv/Qx
+Cea13BX2ZgJc7Au30vihLhub52De4P/4gonKsNHYdbWjg7OWKwNv/zitGDVDB9Y2
+CMTyZKG3XEu5Ghl1LEnI3QmEKsqaCLv12BnVjbkSeZsMnevJPs1Ye6TjjJwdik5P
+o/bKiIz+Fq8=
+-----END CERTIFICATE-----
+PEM
+```
+
+Run the restore after the first block prints `database.list is ready`; if that block fails, fix the error and run it again first. A successful restore prints `restore committed`:
+
+```bash
+read -rs PGPASSWORD && export PGPASSWORD   # hidden prompt
+pg_restore --single-transaction --exit-on-error --no-owner --no-privileges -L database.list \
+  --dbname "postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt" \
+  dump.pgcustom && echo "restore committed"
+unset PGPASSWORD
+```
+
+An error before the commit rolls the restore back: the snapshot's tables aren't left on the target, but extensions you installed first stay, and a sequence that already existed there can keep a new value. If the connection drops during the commit, check the target before running it again. If a foreign key into `auth.users` fails with `is not present in table "users"`, some restored rows point at users the target doesn't have; copy them in first, keeping their IDs (see [Tables that reference auth.users](#tables-that-reference-authusers)). Another foreign key error can mean rows in the source point at a parent row that no longer exists: delete that key's `FK CONSTRAINT` line from `database.list`, run the restore again, and add the key back once the rows are fixed, or use `backupdrill restore`, which can add such a key as `NOT VALID` when both tables are in the restore (partitioned tables and a few other cases are exceptions). After a successful manual restore, set the grants yourself (next section). Don't use `--clean` against a Supabase project: it drops and recreates the `public` schema, and with it the grants Supabase put on it. `backupdrill restore` runs these steps for you and checks the target before and after; it doesn't copy in Auth users the snapshot doesn't have.
 
 ### Grants for anon, authenticated and service_role
 
@@ -292,14 +351,14 @@ A drill of such a snapshot can't catch this. Its sandbox has no `auth.users` at 
 ✗ references outside the backup: public.profiles → auth.users (profiles_id_fkey): 200 of 200 row(s) point at auth.users rows the target doesn't have
 ```
 
-While that check fails, no snapshot data is written. Copy the users into the new project first, then run the restore. While the old project is still reachable, the Postgres tools can do it. Use the Session pooler string of each project, and type the passwords at hidden prompts so they stay out of your shell history:
+While that check fails, no snapshot data is written. Copy the users into the new project first, then run the restore. While the old project is still reachable, the Postgres tools can do it. Use the Session pooler string of each project, save `supabase-ca.crt` as shown under the manual restore above, and type the passwords at hidden prompts so they stay out of your shell history:
 
 ```bash
 read -rs OLD_PW; read -rs NEW_PW
 PGPASSWORD="$OLD_PW" pg_dump --data-only --table=auth.users --table=auth.identities \
-  "postgresql://postgres.<old-ref>@<old-pooler-host>:5432/postgres" |
+  "postgresql://postgres.<old-ref>@<old-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt" |
   PGPASSWORD="$NEW_PW" psql -v ON_ERROR_STOP=1 \
-  "postgresql://postgres.<new-ref>@<new-pooler-host>:5432/postgres"
+  "postgresql://postgres.<new-ref>@<new-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt"
 unset OLD_PW NEW_PW
 ```
 
