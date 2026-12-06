@@ -154,7 +154,14 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
           assert.deepEqual(modes, ["snapshot"]);
           assert.equal(manifest.auth.status, "included", JSON.stringify(manifest.auth));
           assert.deepEqual(manifest.auth.rows, { users: 4, identities: 4 });
-          assert.ok(mem.files.get("auth.dump").length > 0);
+          // 看归档本身:快照之后注册的用户不在里面
+          const dir = mkdtempSync(join(tmpdir(), "bd-incr-auth-"));
+          const file = join(dir, "auth.dump");
+          writeFileSync(file, mem.files.get("auth.dump"));
+          const { stdout } = await x(process.env.BACKUPDRILL_PG_RESTORE || "pg_restore", ["--data-only", "-f", "-", file], { maxBuffer: 64 * 1024 * 1024 });
+          rmSync(dir, { recursive: true, force: true });
+          assert.ok(String(stdout).includes("pw@example.test"), "the Auth archive has the users from the snapshot");
+          assert.ok(!String(stdout).includes("late@example.test"), "a user registered after the snapshot must not be in the Auth archive");
         } finally {
           await coordinator.query("rollback").catch(() => {});
           await coordinator.end();

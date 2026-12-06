@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -62,23 +62,47 @@ const SEQ_NAME = new RegExp(String.raw`^${SEQ_PART}\.${SEQ_PART}$`);
  * 名字是 quote_ident(schema).quote_ident(name),值在 bigint 范围内。原文从不送进 psql,
  * 由调用方用解析出的字段重新生成语句;任何一行不符都抛错,回放随之中止。
  */
-export function parseSequenceFile(text: string): Array<{ qualified: string; value: string; isCalled: boolean }> {
-  const out: Array<{ qualified: string; value: string; isCalled: boolean }> = [];
+export function parseSequenceFile(text: string): SequenceRecord[] {
   const lines = text.split("\n");
   if (lines.at(-1) === "") lines.pop();
-  for (const [i, line] of lines.entries()) {
-    const match = SEQ_LINE.exec(line);
-    if (!match) throw new Error(`sequences.sql line ${i + 1} is not a plain setval record`);
-    const [, plain, escaped, digits, called] = match;
-    const name = plain !== undefined
-      ? plain.replace(/''/g, "'")
-      : escaped.replace(/''|\\[\\rn]/g, (token) => ({ "''": "'", "\\\\": "\\", "\\r": "\r", "\\n": "\n" })[token]!);
-    if (!SEQ_NAME.test(name)) throw new Error(`sequences.sql line ${i + 1} does not name a schema-qualified sequence`);
-    const value = BigInt(digits);
-    if (value < -(2n ** 63n) || value > 2n ** 63n - 1n) throw new Error(`sequences.sql line ${i + 1}: value out of range`);
-    out.push({ qualified: name, value: value.toString(), isCalled: called === "true" });
+  return lines.map((line, i) => parseSequenceLine(line, i + 1));
+}
+
+export interface SequenceRecord { qualified: string; value: string; isCalled: boolean }
+
+/** sequences.sql 的一行(行号从 1 起,只用于报错) */
+export function parseSequenceLine(line: string, lineNumber: number): SequenceRecord {
+  const match = SEQ_LINE.exec(line);
+  if (!match) throw new Error(`sequences.sql line ${lineNumber} is not a plain setval record`);
+  const [, plain, escaped, digits, called] = match;
+  const name = plain !== undefined
+    ? plain.replace(/''/g, "'")
+    : escaped.replace(/''|\\[\\rn]/g, (token) => ({ "''": "'", "\\\\": "\\", "\\r": "\r", "\\n": "\n" })[token]!);
+  if (!SEQ_NAME.test(name)) throw new Error(`sequences.sql line ${lineNumber} does not name a schema-qualified sequence`);
+  const value = BigInt(digits);
+  if (value < -(2n ** 63n) || value > 2n ** 63n - 1n) throw new Error(`sequences.sql line ${lineNumber}: value out of range`);
+  return { qualified: name, value: value.toString(), isCalled: called === "true" };
+}
+
+/**
+ * 逐行读一个文件:严格的 UTF-8(坏字节报错),只按 \n 分行,一行超过 maxChars 就报错——
+ * 文件来自客户的桶,整份读进内存或一行不封顶都可能把 worker 撑爆
+ */
+async function* fileLines(path: string, signal: AbortSignal, maxChars: number): AsyncGenerator<string> {
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let pending = "";
+  for await (const chunk of createReadStream(path, { signal }) as AsyncIterable<Buffer>) {
+    pending += decoder.decode(chunk, { stream: true });
+    let start = 0;
+    for (let at = pending.indexOf("\n"); at !== -1; at = pending.indexOf("\n", start)) {
+      yield pending.slice(start, at);
+      start = at + 1;
+    }
+    pending = pending.slice(start);
+    if (pending.length > maxChars) throw new Error(`a line is longer than ${maxChars} characters`);
   }
-  return out;
+  pending += decoder.decode();
+  if (pending) yield pending;
 }
 
 export function parseTocLine(line: string): TocEntry | null {
@@ -212,7 +236,8 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     if (at < 1) throw new Error("invalid PostgreSQL connection parameter");
     const key = decodeURIComponent(part.slice(0, at));
     const value = decodeURIComponent(part.slice(at + 1));
-    if (!/^[a-z_][a-z0-9_]*$/.test(key) || /^(?:service|password)$/.test(key)) throw new Error("invalid PostgreSQL connection parameter");
+    // port 也算改目标:libpq 让 ?port= 压过 URL 里的端口(同一台主机上的另一个实例)
+    if (!/^[a-z_][a-z0-9_]*$/.test(key) || /^(?:service|password|port)$/.test(key)) throw new Error("invalid PostgreSQL connection parameter");
     if (key === "ssl" && value === "true") options.set("sslmode", "require");
     else options.set(key, value);
   }
@@ -369,8 +394,24 @@ async function endServerSession(databaseUrl: string, session: ServerSession, ide
 
 /** 回放读进内存的结构脚本和目录的上限(字符):归档来自客户的桶,不可信 */
 const REPLAY_OUTPUT_LIMIT = 64 * 1024 * 1024;
-/** sequences.sql 的上限:一行一条 setval(约 100 字节),16 MiB 够十几万个序列 */
-const MAX_SEQUENCE_FILE_BYTES = 16 * 1024 * 1024;
+/** sequences.sql 一行的上限(一条 setval,名字最长两段各 63 字节,加引号和转义也远小于它);每批核对、设置的条数 */
+const MAX_SEQUENCE_LINE_CHARS = 64 * 1024;
+const SEQUENCE_BATCH = 5_000;
+
+/**
+ * 归档生成的 SQL 不直接交给 psql,而是放进一个 DO 块里 EXECUTE:里面的 COMMIT / ROLLBACK / END / PREPARE TRANSACTION
+ * 由服务端拒绝("EXECUTE of transaction commands is not implemented"),在回放事务里执行之前就失败,
+ * 工件没法把回放事务的一部分提交掉。两层美元引号的标记是随机的,脚本里出现了就拒绝(不让它跳出字符串);
+ * psql 也不在引号里认元命令。
+ */
+function guarded(script: string): string {
+  if (!script.trim()) return "";
+  const outer = `bd${randomUUID().replace(/-/g, "")}`;
+  const inner = `bd${randomUUID().replace(/-/g, "")}`;
+  const quote = (tag: string) => `$${tag}$`;
+  if (script.includes(quote(outer)) || script.includes(quote(inner))) throw new Error("the archive SQL contains the replay's quoting tag");
+  return `\nDO ${quote(outer)} BEGIN EXECUTE ${quote(inner)}${script}${quote(inner)}; END ${quote(outer)};\n`;
+}
 
 const qualified = (schema: string, name: string) => `${quoteIdent(schema)}.${quoteIdent(name)}`;
 const columnList = (columns: string[]) => columns.map(quoteIdent).join(", ");
@@ -414,14 +455,14 @@ export async function replayChain(opts: {
   psqlBin: string;
   commit: boolean;
   /**
-   * 回放目标。现在只支持演练沙箱(一次性的库,工件里的 SQL 以恢复角色执行,和今天的全量演练一样):
+   * 回放目标,省略 = 演练沙箱。现在只支持演练沙箱(一次性的库,工件里的 SQL 以恢复角色执行,和今天的全量演练一样):
    * 往真实目标(托管恢复)回放要先有事务内对账、对工件语句的检查和最小权限角色(统一清单)
    */
-  target: "sandbox";
+  target?: "sandbox";
   /** 调用方的截止或取消:触发时结束 psql,服务器回滚整笔事务(工件里的 SQL 可以先把 statement_timeout 关掉) */
   signal?: AbortSignal;
 }): Promise<{ tablesLoaded: number; rowsReplayed: number }> {
-  if (opts.target !== "sandbox") throw new Error("incremental replay only runs into a drill sandbox for now");
+  if ((opts.target ?? "sandbox") !== "sandbox") throw new Error("incremental replay only runs into a drill sandbox for now");
   // 连接串里的 host / dbname / user / options 之类不能把回放带到调用方核对过的目标以外
   assertNoHostOverride(opts.databaseUrl);
   // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
@@ -578,7 +619,7 @@ export async function replayChain(opts: {
         // 空库里通常也有 public,跳过已存在的 schema DDL 才能保留目标默认所有权。
         const existing = new Set(entries.filter((_, i) => present.has(names[i])).map(({ id }) => id));
         const pre = schema.entries.filter(({ id }) => !removed.has(id) && !existing.has(id));
-        await send(await ddl(schema.path, pre, ["--section=pre-data"]));
+        await send(guarded(await ddl(schema.path, pre, ["--section=pre-data"])));
         // 删除桶号是对主键文本取哈希,文本格式要和导出端一致:bytea 的文本还取决于源库的 bytea_output
         await send(`\nSET DateStyle = 'ISO';\nSET IntervalStyle = 'postgres';\nSET extra_float_digits = 3;\n` +
           `SET TIME ZONE ${literal(opts.targetCatalog.timezone)};\nSET lc_monetary = ${literal(opts.targetCatalog.lcMonetary)};\n` +
@@ -634,7 +675,7 @@ END $bd$;
           const [s, n] = key.split("\0");
           throw new Error(`missing PRIMARY KEY ${quoteIdent(pk!)} on ${qualified(s, n)}`);
         }
-        await send(await ddl(schema.path, selected));
+        await send(guarded(await ddl(schema.path, selected)));
       });
 
       let base: { path: string; byOid: Map<number, TocEntry[]> } | undefined;
@@ -722,7 +763,7 @@ END $bd$;
           removed.add(entries[i].id);
           return true;
         }) : [];
-        await send(await ddl(schema.path, schema.post.filter(({ id }) => !removed.has(id)), ["--section=post-data"]));
+        await send(guarded(await ddl(schema.path, schema.post.filter(({ id }) => !removed.has(id)), ["--section=post-data"])));
         return deferred;
       });
       for (const fk of foreignKeys) {
@@ -742,17 +783,16 @@ END $bd$;
 END $bd$;
 `));
       await step("restoring constraint comments", async () => {
-        await send(await ddl(schema.path, constraintComments));
+        await send(guarded(await ddl(schema.path, constraintComments)));
       });
       await step("restoring sequences", async () => {
         const path = await opts.inputs.localPath(opts.sequencesRef, signal);
-        // 序列文件来自客户的桶:先看大小再读进内存;不把原文送进 psql,解析成 (序列名, bigint, bool) 后自己生成语句,格式不符就中止
-        if ((await stat(path)).size > MAX_SEQUENCE_FILE_BYTES) throw new Error(`sequences.sql is larger than ${MAX_SEQUENCE_FILE_BYTES} bytes`);
-        const records = parseSequenceFile(await readFile(path, "utf8"));
-        // setval 不随回滚撤销:只许设置这次回放自己建出来的序列(pg_class 行由本事务写入),目标库原有的序列一个都不碰。
-        // 回放目标必须独占(托管恢复的目标是新的空项目,演练沙箱每次一个):回放期间别的会话新建、又被工件改过目录行的序列,
-        // 这里分不出来
-        if (records.length) {
+        // 序列文件来自客户的桶:逐行读、按批处理(不整份进内存);不把原文送进 psql,解析成 (序列名, bigint, bool) 后
+        // 自己生成语句,格式不符就中止。
+        // setval 不随回滚撤销:只许设置这次回放自己建出来的序列(pg_class 行由本事务写入),目标库原有的序列一个都不碰;
+        // 每一批先核对再设。回放目标必须独占(托管恢复的目标是新的空项目,演练沙箱每次一个):回放期间别的会话新建、
+        // 又被工件改过目录行的序列,这里分不出来
+        const apply = async (records: SequenceRecord[]) => {
           const names = records.map(({ qualified }) => `${literal(qualified)}::pg_catalog.regclass`).join(", ");
           // 开事务时记下的既有序列和 OID 下限在本进程里,工件里的 SQL 改不到:既有序列的目录行在回放中被改过(比如 GRANT)
           // 照样排除;开事务时别的事务已经建了、还没提交(所以不在清单里)的序列,OID 比下限小,也排除
@@ -764,10 +804,20 @@ END $bd$;
               and not (c.oid = any (${literal(`{${target.sequences.join(",")}}`)}::pg_catalog.oid[]))
             where c.oid is null`);
           if (outside !== "0") throw new Error("sequences.sql names a sequence that this replay did not create");
+          for (const record of records) {
+            await send(`SELECT pg_catalog.setval(${literal(record.qualified)}::pg_catalog.regclass, ${record.value}, ${record.isCalled});\n`);
+          }
+        };
+        let batch: SequenceRecord[] = [];
+        let lineNumber = 0;
+        for await (const line of fileLines(path, signal, MAX_SEQUENCE_LINE_CHARS)) {
+          batch.push(parseSequenceLine(line, ++lineNumber));
+          if (batch.length >= SEQUENCE_BATCH) {
+            await apply(batch);
+            batch = [];
+          }
         }
-        for (const record of records) {
-          await send(`SELECT pg_catalog.setval(${literal(record.qualified)}::pg_catalog.regclass, ${record.value}, ${record.isCalled});\n`);
-        }
+        if (batch.length) await apply(batch);
       });
       const views = await step("finding materialized views", async () =>
         JSON.parse(await query(materializedViewsSql(target.views))) as Array<{ schema: string; name: string }>);

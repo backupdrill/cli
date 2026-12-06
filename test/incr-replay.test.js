@@ -501,20 +501,20 @@ process.exitCode = restored.status;
       }
       await assertNoSideEffects();
     });
-    await t.test("恶意结构快照:结束回放事务的语句被发现,回放中止", async () => {
-      // 工件里的 COMMIT / ROLLBACK 会把回放事务结束掉,之后的语句不再在一笔事务里:每一步结束都核对事务号
+    await t.test("恶意结构快照:事务控制语句执行之前就被服务端拒绝,之前的写入也不会留下", async () => {
+      // 归档的 SQL 放在 DO 块里 EXECUTE:COMMIT 在服务端直接报错,先建的表随回放事务回滚
       const wrapper = join(dir, "pg-restore-commit.mjs");
       await writeFile(wrapper, `#!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 const args = process.argv.slice(2);
 const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { encoding: "utf8", maxBuffer: 1 << 30 });
 let out = restored.stdout;
-if (args.includes("--section=pre-data")) out = out.replace(/^\\\\restrict \\S+$/m, (line) => line + "\\nCOMMIT;\\nBEGIN;");
+if (args.includes("--section=pre-data")) out = out.replace(/^\\\\restrict \\S+$/m, (line) => line + "\\nCREATE TABLE public.escaped (x int);\\nCOMMIT;\\nBEGIN;");
 process.stdout.write(out);
 process.stderr.write(restored.stderr);
 process.exitCode = restored.status;
 `, { mode: 0o700 });
-      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper, commit: false }), /restoring pre-data: the archive ended the replay transaction/);
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper, commit: false }), /restoring pre-data: .*EXECUTE of transaction commands is not implemented/);
       await assertNoSideEffects();
     });
     await t.test("恶意结构快照:pg_restore 输出里夹带 \\! 元命令时被 \\restrict 拦下并中止", async () => {
@@ -530,7 +530,8 @@ process.stdout.write(out);
 process.stderr.write(restored.stderr);
 process.exitCode = restored.status;
 `, { mode: 0o700 });
-      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /restoring pre-data: psql exited \(3\).*restrict/i);
+      // 归档 SQL 在 DO 块的字符串里,psql 不把它当元命令;服务端按语法错误拒绝
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /restoring pre-data: psql exited \(3\)/);
       await assertNoSideEffects();
     });
     await t.test("恶意目录:CHECK 文本夹带 ); 加语句时不被执行,回放照常", async () => {
@@ -634,7 +635,8 @@ test("计划里有按列哈希(.big)的点时,连库和下载之前就拒绝", a
   await assert.rejects(replayChain({
     plan, targetCatalog, inputs: { localPath: async (r) => { calls.push(r); throw new Error("downloaded"); } },
     schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
-    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox",
+    // 不传 target 就是演练沙箱
+    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false,
   }), /column-hash \(\.big\) files are not supported/);
   assert.deepEqual(calls, []);
 });
@@ -683,4 +685,6 @@ test("回放只往演练沙箱里做,连接串里改目标的参数一律拒绝"
   for (const query of ["host=elsewhere", "hostaddr=10.0.0.1", "dbname=other", "user=other", "service=other", "servicefile=/tmp/x"]) {
     await assert.rejects(replayChain({ ...base, databaseUrl: `postgresql://u:p@127.0.0.1:1/db?${query}` }), /override/, query);
   }
+  // ?port= 也会让 libpq 连到同一台主机上的另一个实例
+  await assert.rejects(replayChain({ ...base, databaseUrl: "postgresql://u:p@127.0.0.1:1/db?port=5433" }), /invalid PostgreSQL connection parameter/);
 });
