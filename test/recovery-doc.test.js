@@ -225,6 +225,7 @@ test("备份范围选了 auth:三种目标都照给步骤,开头不承诺能自�
     assert.ok(doc.includes("email\n   support@backupdrill.com with the project name and the snapshot time."));
     assert.ok(doc.includes("--single-transaction"), "没有撞表时手动步骤能用,照给");
     assert.ok(!doc.includes("## Easiest path") && !doc.includes("## The BackupDrill CLI"), "CLI 会被空目标检查拦下,不给 CLI 那一节");
+    assert.doesNotMatch(doc, /`backupdrill restore` can add such a key/, "不给 CLI 一节,正文也不拿 CLI 当退路");
     assert.ok(!doc.includes("you can restore the database by following") && !doc.includes("you can follow the\nmanual steps"));
     assert.ok(!/is complete/.test(doc), "不说备份完整这种定心话");
   }
@@ -258,7 +259,7 @@ test("带 Auth 的 CLI 段:--status 的每种回答各给下一步", () => {
   for (const line of [
     "- `in progress`: wait and check again;",
     "- `aborted`: the restore rolled back; fix the cause and run it again;",
-    "- \"This target isn't the database the record was written for\": if\n  `BACKUPDRILL_TARGET_DATABASE_URL` points somewhere else, set it to the target you\n  restored into and run `backupdrill restore --status` again; if that target was\n  recreated since, check it as below;",
+    "- \"This target isn't the database the record was written for\": if\n  `BACKUPDRILL_TARGET_DATABASE_URL` points somewhere else, set it to the target you\n  restored into and run `backupdrill restore --status` again; if the database was\n  recreated since, its contents can't tell you what happened to the old one",
     "- `unknown`, or no record on this machine: connect to the target and check for one\n  of the snapshot's tables that wasn't there before, and whether `auth.users` has\n  this snapshot's users",
   ]) {
     assert.ok(doc.includes(line), line);
@@ -319,3 +320,9 @@ test("renderRunbook:带 Auth 的快照在 Google Drive 里写文件夹里的文�
   assert.doesNotMatch(drive, /backupdrill restore/);
 });
 
+test("dump 直接放在桶根时,目录里写的就是 manifest 记的键,不拼出 dump.pgcustom/dump.pgcustom", () => {
+  const doc = renderRecoveryDoc({ ...manifest, storage: null, dump: { ...manifest.dump, key: "dump.pgcustom" } }, ctx);
+  assert.ok(doc.includes("- **Database dump**: `dump.pgcustom`\n"));
+  assert.ok(doc.includes("- **Machine-readable inventory**: `manifest.json`"));
+  assert.doesNotMatch(doc, /dump\.pgcustom\/dump\.pgcustom|`\/manifest\.json`/);
+});

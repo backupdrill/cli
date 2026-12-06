@@ -284,7 +284,8 @@ export function authRecoveryText(manifest: Manifest, place: RunbookPlace): AuthR
 SMTP, redirect URLs, email templates), ${storagePolicies}secret values, Edge Function
 code and most platform settings aren't in this snapshot**. In the new project,
 re-enter your secrets and redeploy your Edge Functions from your copies. Reapply
-your project settings, and set up the Auth settings listed above again.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""} Sessions don't carry over, so users
+any other project settings your app depends on, and set up your sign-in providers,
+SMTP, redirect URLs and email templates again.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""} Sessions don't carry over, so users
 sign in again, and users who had MFA enroll again. The Auth users themselves
 (IDs, emails, password hashes, sign-in identities) are in this snapshot and are
 restored in step 4 below, together with the database.
@@ -376,9 +377,9 @@ ${READ_TARGET_PASSWORD.map((line) => `  ${line}`).join("\n")}
 
 The script stops if the target already has Auth users, triggers or policies on the
 Auth tables, or tables in the restored schemas, so it never merges into an
-existing project. The Auth users go in first, keeping their original IDs, so
-foreign keys into \`auth.users\` resolve, and their count is checked against this
-snapshot. Links and codes for password resets, email confirmations and email or
+existing project. It loads the Auth users first and keeps their original IDs, then
+checks the \`auth.users\` and \`auth.identities\` row counts against this snapshot;
+PostgreSQL can still reject a foreign key whose user isn't in the snapshot. Links and codes for password resets, email confirmations and email or
 phone changes that were pending at backup time are cleared. ${
         authObjects.length
           ? "The script recreates the triggers on the Auth tables that it can; the notes under \"Not covered\" list any trigger or policy left for you to recreate."
@@ -412,13 +413,15 @@ recreates \`public\`, and the grants Supabase put on it go with it.
  */
 export type RecoveryDocSource =
   | { kind: "bucket"; bucket: string; endpoint?: string; region?: string; prefix: string }
-  | { kind: "drive"; folderPath: string }
-  | { kind: "download" };
+  | { kind: "drive"; folderPath: string };
+
+/** 托管存储的下载。单独一个类型:2.13.0 导出的 RecoveryDocSource 只有 bucket 和 drive,加进去会破坏下游的穷举判断 */
+export type RecoveryDocDownloadSource = { kind: "download" };
 
 export interface RunbookContext {
   snapshot: string;
   projectName: string;
-  source: RecoveryDocSource;
+  source: RecoveryDocSource | RecoveryDocDownloadSource;
 }
 
 /** 生成手册所需的非秘密快照坐标。刻意不收连接串/密钥类型——签名即防线。 */
@@ -446,7 +449,8 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
  */
 export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
   const source = ctx.source;
-  const base = manifest.dump.key.replace(/\/dump\.pgcustom$/, "");
+  // 快照目录;dump 直接放在桶根时为空串(拼路径时不留开头的斜杠)
+  const base = manifest.dump.key.includes("/") ? manifest.dump.key.replace(/\/dump\.pgcustom$/, "") : "";
   const db = manifest.database;
   const extensions = db.extensions ?? [];
   const storage = manifest.storage;
@@ -480,7 +484,7 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
   // 文件在哪:清单里怎么称呼一个文件,第 3 步怎么拿到 dump
   const fileRef = (name: string) =>
     source.kind === "bucket"
-      ? `\`${base}/${name}\``
+      ? `\`${name === "dump.pgcustom" ? manifest.dump.key : base ? `${base}/${name}` : name}\``
       : source.kind === "download"
         ? `\`${ctx.snapshot}/${name}\``
         : `\`${name}\` in this folder`;
@@ -503,7 +507,8 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
   // 备份范围选了 auth:主 dump 里有整个 auth schema,新项目自带 auth schema,手动和 CLI 都恢复不了它,
   // 备份范围选了 auth、又没有单独 auth.dump:开头换成提醒先读第 4 步,不给 CLI 那一节(CLI 的空目标检查必然拦下);手动步骤照给
   const authInDump = authMaybeInMainDump(manifest);
-  const hasCli = source.kind !== "drive";
+  // 不给 CLI 那一节的地方(Drive;备份范围选了 auth 的快照,CLI 的空目标检查必然拦下),正文也不拿 CLI 当退路
+  const hasCli = source.kind !== "drive" && !authMaybeInMainDump(manifest);
   const storagePolicies = storagePolicyCoverage(manifest) === "missing" ? "Storage access policies, " : "";
 
   // 2.0 形态:凭据只经环境变量(argv 对全机器可见);写入需要键入目标 ref 确认。
@@ -545,8 +550,8 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
     ? `Supabase **Auth settings (sign-in providers, SMTP, redirect URLs, email templates),
 ${storagePolicies}secret values, Edge Function code and most platform settings aren't
 in this snapshot**. In the new project, re-enter your secrets and redeploy your Edge
-Functions from your copies. Reapply your project settings, and set up the Auth
-settings listed above again.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""}
+Functions from your copies. Reapply any other project settings your app depends on,
+and set up your sign-in providers, SMTP, redirect URLs and email templates again.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""}
 `
     : `Supabase **Auth users/sessions, ${storagePolicies}secret values, Edge Function code and
 most platform settings aren't in this snapshot**. In the new project, re-enter your
@@ -691,8 +696,10 @@ machine with the same \`BACKUPDRILL_TARGET_DATABASE_URL\`:
       };
 - "This target isn't the database the record was written for": if
   \`BACKUPDRILL_TARGET_DATABASE_URL\` points somewhere else, set it to the target you
-  restored into and run \`backupdrill restore --status\` again; if that target was
-  recreated since, check it as below;
+  restored into and run \`backupdrill restore --status\` again; if the database was
+  recreated since, its contents can't tell you what happened to the old one: check
+  that the replacement has nothing in the schemas you restore before starting a
+  new restore there;
 - \`unknown\`, or no record on this machine: connect to the target and check for one
   of the snapshot's tables that wasn't there before, and whether \`auth.users\` has
   this snapshot's users; run the restore again only once you've confirmed it rolled
@@ -713,7 +720,7 @@ The CLI verifies the dump checksum and checks for existing objects in the schema
 being restored. It checks foreign keys that point outside the snapshot, such as
 references to \`auth.users\`, and warns when it can't check one. It
 installs the extensions, then restores the database in one transaction with the
-engine BackupDrill's restore drills use: an SQL error rolls it back and the
+engine BackupDrill's restore drills use: an SQL error before the commit rolls it back and the
 extensions stay installed (if the connection drops while it commits, check the
 target before retrying). After the commit it sets the grants above, adds foreign
 keys whose rows point at a missing parent row as \`NOT VALID\` (under the conditions

@@ -259,7 +259,7 @@ If the restore is cut off while it commits, run `backupdrill restore --status` o
 - `in progress`: wait and run `--status` again.
 - `aborted`: the restore rolled back. Fix the cause, then run the restore again.
 - `committed`: the database transaction committed. If it says the grants or foreign keys after the commit may be missing, run `backupdrill restore --finish --confirm-target <ref>` with the original snapshot settings (including `--from-dir` if you used it); it can be run again safely.
-- "This target isn't the database the record was written for": if `BACKUPDRILL_TARGET_DATABASE_URL` points somewhere else, set it to the target you restored into and run `--status` again. If that target was recreated since, check it as for `unknown`.
+- "This target isn't the database the record was written for": if `BACKUPDRILL_TARGET_DATABASE_URL` points somewhere else, set it to the target you restored into and run `--status` again. If the database was recreated since, its contents can't tell you what happened to the old one: check that the replacement has nothing in the schemas you restore before starting a new restore there.
 - `unknown`, or no record on this machine: connect to the target and check for one of the snapshot's tables that wasn't there before, and whether `auth.users` has the snapshot's users. Run the restore again only once you've confirmed it rolled back.
 
 `--skip-auth` leaves the Auth users out and restores the database the way 2.9 did; use it if you already copied the users into the target yourself.
@@ -384,7 +384,7 @@ PGGSSENCMODE=disable PGPASSWORD="$OLD_PW" pg_dump --data-only --table=auth.users
 unset OLD_PW NEW_PW
 ```
 
-`auth.identities` holds each user's sign-in identities; copy it with `auth.users` to keep them, and set up the sign-in providers again in the new project. Users with portable password hashes keep their old passwords; users whose hashes were encrypted with the old project's key need a password reset. If the old project is gone, the users can only come from a backup that includes them: a backupdrill snapshot taken with 2.10.0 or later, or Supabase's own daily backups on a paid plan.
+Copy `auth.identities` with `auth.users` to keep accounts linked to their sign-in providers, and set up those providers again in the new project. Users can keep their old passwords if the new project can read their password hashes; users whose hashes were encrypted with the old project's key need a password reset. If the old project is gone, the users can only come from a backup that includes them: a backupdrill snapshot taken with 2.10.0 or later, or Supabase's own daily backups on a paid plan.
 
 Triggers you created on `auth.users`, such as the common one that inserts a `profiles` row on sign-up, belong to that table, so a snapshot without Auth users doesn't have them either. Create them again after the restore.
 
