@@ -41,8 +41,12 @@ interface TocEntry {
 }
 
 /** pg_restore 生成的脚本头里会出现的行:注释、空行、SET、set_config、\restrict 包装 */
+// 会话设置的取值可以带引号,引号里可以有分号(SET default_tablespace = 'app;indexes';)。引号后面不许紧跟同一种引号:
+// '' 只能算引号里的转义,不能拆成两段,正则就只有一种匹配法,不会因为回溯卡住
+const SETTING_LINE = /^SET [a-z_]+ = (?:'(?:[^']|'')*'(?!')|"(?:[^"]|"")*"(?!")|[^;'"])*;$/;
+
 function isPrologueLine(line: string): boolean {
-  return line === "" || line.startsWith("--") || /^SET [a-z_]+ = [^;]*;$/.test(line) ||
+  return line === "" || line.startsWith("--") || SETTING_LINE.test(line) ||
     /^SELECT pg_catalog\.set_config\('[a-z_]+', '[^']*', false\);$/.test(line) || /^\\(?:un)?restrict \S+$/.test(line);
 }
 
@@ -513,9 +517,36 @@ const CONSTRAINT_COMMENT = new RegExp(
 // 条目里别的语句、函数体、策略里的多行字符串里出现同样的文字都不算
 const ADDED_CONSTRAINT = new RegExp(String.raw`^ALTER (TABLE (?:ONLY )?|DOMAIN )(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) `);
 const CREATED_INDEX = new RegExp(String.raw`^CREATE (?:UNIQUE )?INDEX (${IDENT}) ON (?:ONLY )?(${IDENT})\.(${IDENT}) `);
-// 触发器名和 ON 之间是事件清单:带引号的列名、WHEN 里的字符串都可以含分号,按记号整段跳过
-const TOKENS = String.raw`(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|[^;"'])*?`;
-const CREATED_TRIGGER = new RegExp(String.raw`^CREATE (?:CONSTRAINT )?TRIGGER (${IDENT}) ${TOKENS} ON (${IDENT})\.(${IDENT}) `);
+const TRIGGER_HEAD = new RegExp(String.raw`^CREATE (?:CONSTRAINT )?TRIGGER (${IDENT}) `);
+const TRIGGER_TARGET = new RegExp(String.raw`(${IDENT})\.(${IDENT}) `, "y");
+
+/**
+ * 触发器建在哪张表上:触发器名和 ON 之间是事件清单,带引号的列名、WHEN 里的字符串都可以含分号和" ON "。
+ * 一遍扫过去,跳过引号里的内容,找到第一个引号外的" ON <schema>.<表> ";不用带重复记号的正则,工件构造不出让它回溯卡死的输入
+ */
+function triggerOn(body: string): { name: string; schema: string; table: string } | null {
+  const head = TRIGGER_HEAD.exec(body);
+  if (!head) return null;
+  let quote: string | null = null;
+  for (let i = head[0].length; i < body.length; i++) {
+    const c = body[i];
+    if (quote) {
+      if (c === quote) {
+        if (body[i + 1] === quote) i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === ";") return null;
+    else if (body.startsWith(" ON ", i)) {
+      TRIGGER_TARGET.lastIndex = i + 4;
+      const target = TRIGGER_TARGET.exec(body);
+      if (target) return { name: head[1], schema: target[1], table: target[2] };
+    }
+  }
+  return null;
+}
 const CREATED_POLICY = new RegExp(String.raw`^CREATE POLICY (${IDENT}) ON (${IDENT})\.(${IDENT})[ ;\n]`);
 const CREATED_RULE = new RegExp(String.raw`^CREATE RULE (${IDENT}) AS\n    ON [A-Z]+ TO (${IDENT})\.(${IDENT})[ ;\n]`);
 
@@ -548,7 +579,8 @@ export function createdObjects(script: string): string[] {
   const u = unquoteIdent;
   let m: RegExpExecArray | null;
   if ((m = CREATED_INDEX.exec(body))) return [["index", u(m[2]), u(m[1])].join("\0")];
-  if ((m = CREATED_TRIGGER.exec(body))) return [["trigger", u(m[2]), u(m[3]), u(m[1])].join("\0")];
+  const trigger = triggerOn(body);
+  if (trigger) return [["trigger", u(trigger.schema), u(trigger.table), u(trigger.name)].join("\0")];
   if ((m = CREATED_POLICY.exec(body))) return [["policy", u(m[2]), u(m[3]), u(m[1])].join("\0")];
   if ((m = CREATED_RULE.exec(body))) return [["rule", u(m[2]), u(m[3]), u(m[1])].join("\0")];
   return addedConstraints(script);

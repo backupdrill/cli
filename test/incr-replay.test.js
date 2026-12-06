@@ -59,6 +59,13 @@ test("跳过的索引、触发器、策略、规则都认得出,它们的注释�
   assert.deepEqual(createdObjects("CREATE POLICY p ON public.profiles USING ((note <> 'x\nCREATE INDEX other_idx ON public.other USING btree (id)\n'::text));\n"),
     ["policy\0public\0profiles\0p"]);
   assert.deepEqual(createdObjects("SELECT 1;\nCREATE INDEX hidden ON public.t USING btree (x);\n"), []);
+  // 一长串成对的引号、最后对不上:一遍扫完就返回,不会回溯卡住
+  const started = Date.now();
+  assert.deepEqual(createdObjects(`CREATE TRIGGER t AFTER UPDATE OF ${'"a""'.repeat(5000)}x" ON nothing_here;\n`), []);
+  assert.deepEqual(createdObjects(`CREATE TRIGGER t AFTER UPDATE OF ${"'b''".repeat(5000)} ON`), []);
+  assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`);
+  // 带引号、引号里有分号的会话设置算开头的设置,后面的语句照常认
+  assert.deepEqual(createdObjects("SET default_tablespace = 'app;indexes';\n\nCREATE INDEX i ON public.t USING btree (x);\n"), ["index\0public\0i"]);
   for (const [comment, target] of [
     ["COMMENT ON INDEX public.profiles_auth_idx IS 'x';\n", "index\0public\0profiles_auth_idx"],
     ["COMMENT ON TRIGGER audit ON public.profiles IS 'x';\n", "trigger\0public\0profiles\0audit"],
@@ -800,6 +807,22 @@ process.exitCode = restored.status;
         await assertEmpty();
       } finally {
         await sql(src, `DROP TRIGGER audit ON public.profiles; ALTER TABLE public.profiles DROP COLUMN "changed;at"; DROP FUNCTION auth.audit();`);
+      }
+    });
+    await t.test("表空间名带分号的索引在沙箱里按预期缺席跳过,它的注释照样跟着跳过", async () => {
+      // pg_restore 给这个索引的脚本开头会写 SET default_tablespace = 'app;indexes';
+      await run("docker", ["exec", id, "sh", "-c", "mkdir -p /tmp/app_indexes && chown postgres /tmp/app_indexes"]);
+      await sql(`${host}/postgres`, `CREATE TABLESPACE "app;indexes" LOCATION '/tmp/app_indexes'`);
+      await sql(src, `CREATE FUNCTION auth.valid(value text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+        CREATE INDEX profiles_ts_idx ON public.profiles (auth.valid(handle::text)) TABLESPACE "app;indexes";
+        COMMENT ON INDEX public.profiles_ts_idx IS 'in a quoted tablespace';`);
+      try {
+        const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-tablespace.pgcustom`);
+        assert.deepEqual(await replayChain({ ...opts, schemaRef, commit: false }), { ...replayResult, expectedSkips: replayResult.expectedSkips + 2 });
+        await assertEmpty();
+      } finally {
+        await sql(src, "DROP INDEX public.profiles_ts_idx; DROP FUNCTION auth.valid(text);");
+        await sql(`${host}/postgres`, `DROP TABLESPACE "app;indexes"`);
       }
     });
     await t.test("调用 auth 函数的域约束在沙箱里按预期缺席跳过,它的约束注释跟着跳过", async () => {
