@@ -72,9 +72,8 @@ const READ_TARGET_PASSWORD = [
 
 /** 备份范围选了 auth、又没有单独 auth.dump 的快照:三种来源的开头都用这一句,只在这里改 */
 const AUTH_IN_DUMP_OPENER = `This snapshot was set to include the
-\`auth\` schema, which a new Supabase project already has, so its database can't be
-restored with the steps in this file. "Restore the database" below says what to
-send us.`;
+\`auth\` schema, which a new Supabase project already has: read the note at the
+start of step 4 before restoring its database.`;
 
 /** 新 Supabase 项目自带、而且里面已经有表的 schema:转储里带着它们的表,单事务恢复一定在建表时失败 */
 const SUPABASE_SCHEMAS_WITH_TABLES = ["auth", "storage", "realtime"];
@@ -122,15 +121,21 @@ function databaseListLines(writeDatabaseList = true): string[] {
  * 转储里带着新项目自带、已经有表的 schema(auth、storage、realtime)时,单事务恢复一定在建这些表时回滚。
  * 如实写出来,不让读者照做到失败才知道
  */
-function supabaseSchemaConflict(db: Manifest["database"]): string {
-  const conflicting = SUPABASE_SCHEMAS_WITH_TABLES.filter((name) => schemaSelected(db, name));
+function supabaseSchemaConflict(manifest: Manifest): string {
+  const conflicting = SUPABASE_SCHEMAS_WITH_TABLES.filter((name) => schemaSelected(manifest, name));
   if (!conflicting.length) return "";
   const quoted = conflicting.map((name) => `\`${name}\``);
   const names = quoted.length === 1 ? quoted[0] : `${quoted.slice(0, -1).join(", ")} and ${quoted[quoted.length - 1]}`;
   return `   This snapshot's schema list includes ${names}. A new Supabase project already
    has ${conflicting.length === 1 ? "that schema" : "those schemas"}, with tables of its own: if the dump creates any of those
    tables again, the restore rolls back there. If that happens, email
-   support@backupdrill.com with the project name and the snapshot time.
+   support@backupdrill.com with the project name and the snapshot time.${
+     conflicting.includes("auth")
+       ? `
+   \`backupdrill restore\` doesn't restore such a snapshot either: it stops because the
+   new project's \`auth\` schema isn't empty.`
+       : ""
+   }
 
 `;
 }
@@ -196,15 +201,37 @@ function downloadGetArchives(snapshot: string, withAuth: boolean): string {
  */
 export function authMaybeInMainDump(manifest: Manifest): boolean {
   if (manifest.auth?.status === "included") return false;
-  return schemaSelected(manifest.database, "auth") || manifest.auth?.reason === "schemas_include_auth";
+  return schemaSelected(manifest, "auth") || manifest.auth?.reason === "schemas_include_auth";
+}
+
+/** 2.12.1 之前的 manifest 记的是用户写的 --schema 模式,之后记的是在源库上解析出的真实名字(见 manifest.ts) */
+function schemasArePatterns(manifest: Manifest): boolean {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(manifest.toolVersion);
+  if (!m) return false;
+  const [major, minor, patch] = m.slice(1).map(Number);
+  return major < 2 || (major === 2 && (minor < 12 || (minor === 12 && patch < 1)));
 }
 
 /**
- * 备份范围里有没有选这个 schema。老版本的 manifest 里存的是用户写的模式:"auth"、AUTH(不加引号会折成小写)、
- * 带双引号的 "auth" 都算;带通配符的模式这里认不出,按没选处理(手册开头另教读者用 pg_restore --list 自己查)
+ * 备份范围里有没有选这个 schema。2.12.1 起记的是真实名字,只认完全相同(源库里可以真有一个叫 AUTH 的 schema);
+ * 更早的 manifest 记的是模式:"auth"、AUTH(不加引号会折成小写)、带双引号的 "auth" 都算
  */
-function schemaSelected(db: Manifest["database"], name: string): boolean {
-  return db.schemas.some((pattern) => pattern === name || pattern === `"${name}"` || plainSchemaName(pattern) === name);
+function schemaSelected(manifest: Manifest, name: string): boolean {
+  const schemas = manifest.database.schemas;
+  if (!schemasArePatterns(manifest)) return schemas.includes(name);
+  return schemas.some((pattern) => pattern === name || pattern === `"${name}"` || plainSchemaName(pattern) === name);
+}
+
+/**
+ * Storage 访问策略(storage.objects 上的策略)在不在转储里:选了 storage 就在;老 manifest 里有认不出的模式
+ * (通配、带引号的其他写法)时说不准,手册教读者自己查,不下结论
+ */
+function storagePolicyCoverage(manifest: Manifest): "included" | "missing" | "unknown" {
+  if (schemaSelected(manifest, "storage")) return "included";
+  const unclear =
+    schemasArePatterns(manifest) &&
+    manifest.database.schemas.some((pattern) => plainSchemaName(pattern) === null && !/^"[^"]+"$/.test(pattern));
+  return unclear ? "unknown" : "missing";
 }
 
 export function authRecoveryText(manifest: Manifest, place: RunbookPlace): AuthRecoveryText {
@@ -255,7 +282,7 @@ export function authRecoveryText(manifest: Manifest, place: RunbookPlace): AuthR
     : [];
 
   if (!auth) return { contentsLine: authLine, included: null };
-  const storagePolicies = schemaSelected(db, "storage") ? "" : "Storage access policies, ";
+  const storagePolicies = storagePolicyCoverage(manifest) === "missing" ? "Storage access policies, " : "";
   const notCovered = `Supabase **Auth sessions and MFA factors, Auth settings (sign-in providers,
 SMTP, redirect URLs, email templates), ${storagePolicies}secret values, Edge Function
 code and most platform settings aren't in this snapshot**. After restoring, set the
@@ -480,7 +507,7 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
   // 不给会失败的步骤,只给联系方式(Storage 文件照常能恢复)
   const supportOnly = authMaybeInMainDump(manifest);
   const hasCli = source.kind !== "drive";
-  const storagePolicies = schemaSelected(db, "storage") ? "" : "Storage access policies, ";
+  const storagePolicies = storagePolicyCoverage(manifest) === "missing" ? "Storage access policies, " : "";
 
   // 2.0 形态:凭据只经环境变量(argv 对全机器可见);写入需要键入目标 ref 确认。
   // DB-only 快照不出现 Storage 凭据与旗标——不为用不上的能力索要宽权限 key
@@ -574,7 +601,7 @@ shasum -a 256 dump.pgcustom   # must print ${manifest.dump.sha256}
 \`\`\`
 
 4. Restore the database **in one transaction**.
-${supabaseSchemaConflict(db)}${SAVE_CA_STEP}
+${supabaseSchemaConflict(manifest)}${SAVE_CA_STEP}
    Then write \`database.list\`, the archive's list without the \`CREATE SCHEMA\`
    entries for schemas the target already has (\`public\`, the ones created for
    extensions in step 2, and any other the new project comes with). The block uses
@@ -631,8 +658,8 @@ it drops and recreates \`public\`, and the grants Supabase put on it go with it.
   const storageResume = storage
     ? `
 If the Storage part is interrupted after the database restore committed, run the
-same command again without \`--database\` and without
-\`BACKUPDRILL_TARGET_DATABASE_URL\` to retry Storage alone. Files already in the
+same command again without \`--database\`, skipping the line that reads
+\`BACKUPDRILL_TARGET_DATABASE_URL\`, to retry Storage alone. Files already in the
 target whose size and SHA-256 match the snapshot are skipped; if one differs, the
 CLI stops without writing anything.`
     : "";
@@ -661,12 +688,14 @@ machine with the same \`BACKUPDRILL_TARGET_DATABASE_URL\`:
 
 - \`in progress\`: wait and check again;
 - \`aborted\`: the restore rolled back; fix the cause and run it again;
-- \`committed\`: if it says the grants or foreign keys after the commit may be missing, run
+- \`committed\`: the database part is done${storage ? " (Storage isn't; see below for retrying it)" : ""}; if it says the grants or foreign keys after the commit may be missing, run
   \`backupdrill restore${source.kind === "download" ? ' --from-dir "<download folder>"' : ""} --finish --confirm-target <target-ref>\` with the same settings;
-- \`unknown\`, a different database, or no record on this machine: connect to the
-  target and check whether \`auth.users\` has this snapshot's users and the restored
-  schemas have its tables; run the restore again only once you've confirmed it
-  didn't commit.${storageResume}
+- a different database: set \`BACKUPDRILL_TARGET_DATABASE_URL\` back to the target
+  you restored into and ask again;
+- \`unknown\`, or no record on this machine: connect to the target and check for one
+  of the snapshot's tables that wasn't there before, and whether \`auth.users\` has
+  this snapshot's users; run the restore again only once you've confirmed it rolled
+  back.${storageResume}
 
 `
     : `## ${cliHeading}
@@ -687,7 +716,7 @@ extensions stay installed (if the connection drops while it commits, check the
 target before retrying). After the commit it sets the grants above, adds foreign
 keys whose rows point at a missing parent row as \`NOT VALID\` (under the conditions
 in step 4), and checks table counts and row presence${
-        storage ? ", then rebuilds buckets, uploads the Storage files back and reconciles every one against the target" : ""
+        storage ? ". For Storage, it creates the buckets that are missing, uploads the files, checks every file's path and size against the snapshot, and checks the SHA-256 of a sample of up to 10 files" : ""
       }.${storageResume}
 
 `;
@@ -734,25 +763,18 @@ ${storage.buckets ? "(bucket attributes — public flag, size and MIME limits �
           ? ` Only ${storage.partial.copied} of the ${storage.partial.total} files were copied into this snapshot; \`storage.partial\` in manifest.json counts the rest by reason.`
           : ""
       }${
-        storagePolicies
+        storagePolicyCoverage(manifest) === "missing"
           ? " Storage access policies (the policies on `storage.objects`) aren't in this snapshot; recreate them in the new project."
-          : ""
-      }
+          : storagePolicyCoverage(manifest) === "unknown"
+            ? " This snapshot's schema list is written as patterns, so check whether it has the Storage access policies: run `pg_restore --list dump.pgcustom` and look for `POLICY` entries on `storage.objects`, then recreate the ones that are missing."
+            : ""
+      } Re-uploaded files don't keep their original owner (\`owner_id\`), so check that
+policies based on the owner still give your users access.
 
 `
     : "";
 
-  const restoreDatabase = supportOnly
-    ? `## Restore the database
-
-The schema list of this snapshot included \`auth\`. A new Supabase project already
-has its own \`auth\` schema, so neither the manual steps nor \`backupdrill restore\`
-can restore this dump into it (the CLI stops because the new project's \`auth\`
-schema isn't empty). Email support@backupdrill.com with the project name and the
-snapshot time.
-
-`
-    : `## Restore the database (into an EMPTY project)
+  const restoreDatabase = `## Restore the database (into an EMPTY project)
 
 1. Create a **fresh** Supabase project (never restore onto the source project),
    and use its **Session Pooler** connection string.
@@ -776,9 +798,11 @@ ${restoreSteps}
    \`EXECUTE\` on its functions, which is what new Supabase projects used to grant by
    default. With these grants, anyone with your project's anon key can read and
    write, through the Data API, every table in \`public\` whose Row Level Security
-   doesn't stop them; a view can bypass RLS on its tables when its owner can (unless
-   it was created with \`security_invoker\`). Before running them, leave out or
-   narrow the grants for anything you had kept private. Schemas other than \`public\`
+   doesn't stop them. A view normally reads its tables with its owner's rights, so if
+   the owner bypasses RLS, the view can show rows a caller couldn't read directly (a
+   view created with \`security_invoker\` uses the caller's rights instead). For
+   anything you had kept private, replace these blanket statements with grants that
+   name the objects and privileges each role needs. Schemas other than \`public\`
    get no grants here:`
    }
 

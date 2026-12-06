@@ -100,8 +100,8 @@ test("授权那一步:有记录照记录给语句,旧快照给 Supabase 以前�
   // 旧快照的授权说准范围:public 里全部表和序列的全部权限、函数的 EXECUTE;没开 RLS 的表会被 anon key 读写
   assert.ok(legacy.includes("every privilege on all tables and sequences in `public`"));
   assert.ok(legacy.includes("anyone with your project's anon key can read and\n   write, through the Data API, every table in `public` whose Row Level Security\n   doesn't stop them"));
-  assert.ok(legacy.includes("a view can bypass RLS on its tables when its owner can"), "视图默认按属主权限读");
-  assert.ok(legacy.includes("Before running them, leave out or\n   narrow the grants"));
+  assert.ok(legacy.includes("A view normally reads its tables with its owner's rights, so if\n   the owner bypasses RLS, the view can show rows a caller couldn't read directly"), "视图默认按属主权限读");
+  assert.ok(legacy.includes("replace these blanket statements with grants that\n   name the objects and privileges each role needs"));
   const recorded = renderRecoveryDoc(
     {
       ...manifest,
@@ -213,16 +213,18 @@ test("三种目标共用一份手册:Google Drive 不给 CLI 命令、写文件�
   );
 });
 
-test("备份范围选了 auth:三种目标都只给联系方式,开头不再说下面的步骤都能自己做", () => {
+test("备份范围选了 auth:三种目标都照给步骤,开头不承诺能自己恢复,第 4 步说明撞表回滚和联系方式", () => {
   const authInDump = { ...manifest, database: { ...manifest.database, schemas: ["public", "auth"] } };
   for (const doc of [
     renderRecoveryDoc(authInDump, ctx),
     renderRunbook(authInDump, { snapshot: "s", projectName: "demo", source: { kind: "drive", folderPath: "f" } }),
     renderRunbook(authInDump, { snapshot: "s", projectName: "demo", source: { kind: "download" } }),
   ]) {
-    assert.ok(doc.includes("A new Supabase project already\nhas its own `auth` schema"));
-    assert.ok(doc.includes("Email support@backupdrill.com"));
-    assert.ok(!doc.includes("--single-transaction"), "不给照做必然失败的命令");
+    assert.ok(doc.includes("This snapshot was set to include the\n`auth` schema, which a new Supabase project already has: read the note at the\nstart of step 4"));
+    assert.ok(doc.includes("This snapshot's schema list includes `auth`. A new Supabase project already\n   has that schema"));
+    assert.ok(doc.includes("email\n   support@backupdrill.com with the project name and the snapshot time."));
+    assert.ok(doc.includes("--single-transaction"), "没有撞表时手动步骤能用,照给");
+    assert.ok(!doc.includes("## Easiest path") && !doc.includes("## The BackupDrill CLI"), "CLI 会被空目标检查拦下,不给 CLI 那一节");
     assert.ok(!doc.includes("you can restore the database by following") && !doc.includes("you can follow the\nmanual steps"));
     assert.ok(!/is complete/.test(doc), "不说备份完整这种定心话");
   }
@@ -256,26 +258,36 @@ test("带 Auth 的 CLI 段:--status 的每种回答各给下一步", () => {
   for (const line of [
     "- `in progress`: wait and check again;",
     "- `aborted`: the restore rolled back; fix the cause and run it again;",
-    "- `unknown`, a different database, or no record on this machine: connect to the\n  target and check whether `auth.users` has this snapshot's users",
+    "- a different database: set `BACKUPDRILL_TARGET_DATABASE_URL` back to the target\n  you restored into and ask again;",
+    "- `unknown`, or no record on this machine: connect to the target and check for one\n  of the snapshot's tables that wasn't there before, and whether `auth.users` has\n  this snapshot's users",
   ]) {
     assert.ok(doc.includes(line), line);
   }
   // committed:桶的命令照常,托管下载的要带 --from-dir
   const committed = (from) =>
-    `- \`committed\`: if it says the grants or foreign keys after the commit may be missing, run\n  \`backupdrill restore${from} --finish --confirm-target <target-ref>\` with the same settings;`;
+    `- \`committed\`: the database part is done (Storage isn't; see below for retrying it); if it says the grants or foreign keys after the commit may be missing, run\n  \`backupdrill restore${from} --finish --confirm-target <target-ref>\` with the same settings;`;
   assert.ok(doc.includes(committed("")));
   const download = renderRunbook(withAuth, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "download" } });
   assert.ok(download.includes(committed(' --from-dir "<download folder>"')));
   assert.ok(doc.includes("sessions don't carry over, so users sign in again") || doc.includes("Sessions\ndon't carry over, so users sign in again"));
 });
 
-test("老 manifest 里存的是模式:带引号的 \"auth\"、大写的 AUTH 也算选了 auth,没有记原因时同样只给联系方式", () => {
+test("schema 名单:2.12.1 之前是模式(\"auth\"、AUTH 都算 auth),之后是真实名字(AUTH 就是 AUTH)", () => {
+  const legacy = (schemas) => ({ ...manifest, toolVersion: "2.11.0", database: { ...manifest.database, schemas } });
+  const modern = (schemas) => ({ ...manifest, toolVersion: "2.12.1", database: { ...manifest.database, schemas } });
   for (const pattern of ['"auth"', "AUTH"]) {
-    const doc = renderRecoveryDoc({ ...manifest, database: { ...manifest.database, schemas: ["public", pattern] } }, ctx);
+    const doc = renderRecoveryDoc(legacy(["public", pattern]), ctx);
     assert.ok(doc.includes("This snapshot was set to include the\n`auth` schema"), pattern);
-    assert.doesNotMatch(doc, /--single-transaction/, pattern);
   }
-  const storage = renderRecoveryDoc({ ...manifest, database: { ...manifest.database, schemas: ["public", '"storage"'] } }, ctx);
+  // 新 manifest 里 AUTH 是源库里真有的一个 schema,不是 Supabase 的 auth
+  const realUpper = renderRecoveryDoc(modern(["public", "AUTH"]), ctx);
+  assert.ok(!realUpper.includes("This snapshot was set to include the\n`auth` schema"));
+  assert.ok(realUpper.includes("## Easiest path"));
+  const storage = renderRecoveryDoc(legacy(["public", '"storage"']), ctx);
   assert.ok(storage.includes("This snapshot's schema list includes `storage`."));
-  assert.doesNotMatch(storage, /Storage access policies/, "storage 在备份范围里,访问策略跟着转储走");
+  assert.doesNotMatch(storage, /Storage access policies \(the policies/, "storage 在备份范围里,访问策略跟着转储走");
+  // 老 manifest 里有通配模式:说不准策略在不在,教读者自己查
+  const wildcard = renderRecoveryDoc({ ...legacy(["public", "stor*"]), storage: { buckets: [], fileCount: 1, totalBytes: 1, files: [] } }, ctx);
+  assert.ok(wildcard.includes("look for `POLICY` entries on `storage.objects`"));
+  assert.doesNotMatch(wildcard, /Storage access policies, secret values/);
 });
