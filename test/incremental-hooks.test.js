@@ -238,6 +238,12 @@ test("the tap gets its own bytes, and a malformed snapshot ID is refused before 
   }
 });
 
+test("the library exports the archive tool guard the worker's shadow day uses before reading a dump", async () => {
+  const { guardArchiveTool } = await import("../dist/lib.js");
+  assert.equal(typeof guardArchiveTool, "function");
+  await assert.rejects(guardArchiveTool("pg_restore", "/nonexistent/pg_restore"), /couldn't read the version/);
+});
+
 test("pgDumpConnection refuses URLs that would point pg_dump somewhere else", async () => {
   const { pgDumpConnection } = await import("../dist/lib.js");
   assert.throws(() => pgDumpConnection("postgresql://u:p@db.example.com:5432/postgres?hostaddr=10.0.0.1"));

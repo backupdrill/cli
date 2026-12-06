@@ -32,16 +32,16 @@ interface TocEntry {
   description: string;
 }
 
-/**
- * pg_restore 17 起在脚本开头写 `SET transaction_timeout = 0;`,PG15/16 不认识这个参数;回放的 psql 遇错即停,
- * 往旧版本目标回放就会在第一步失败(2026-12-05 PG15 补测发现)。只对 17 以前的目标去掉,设成 0 等于默认值。
- */
 /** pg_restore 生成的脚本头里会出现的行:注释、空行、SET、set_config、\restrict 包装 */
 function isPrologueLine(line: string): boolean {
   return line === "" || line.startsWith("--") || /^SET [a-z_]+ = [^;]*;$/.test(line) ||
     /^SELECT pg_catalog\.set_config\('[a-z_]+', '[^']*', false\);$/.test(line) || /^\\(?:un)?restrict \S+$/.test(line);
 }
 
+/**
+ * pg_restore 17 起在脚本开头写 `SET transaction_timeout = 0;`,PG15/16 不认识这个参数;回放的 psql 遇错即停,
+ * 往旧版本目标回放就会在第一步失败(2026-12-05 PG15 补测发现)。只对 17 以前的目标去掉,设成 0 等于默认值。
+ */
 export function withoutUnknownSettings(sql: string): string {
   // 只动 pg_restore 生成的开头那段会话设置(注释、空行、SET、set_config);对象定义、函数体和注释里同样的文本原样保留
   const lines = sql.split("\n");
@@ -62,8 +62,7 @@ const SEQ_PART = String.raw`(?:"(?:[^"\0]|"")+"|[a-z_][a-z0-9_$]*)`;
 const SEQ_NAME = new RegExp(String.raw`^(${SEQ_PART})\.(${SEQ_PART})$`);
 /** PostgreSQL 的标识符最长 63 字节(NAMEDATALEN - 1);写端写的是真实的名字,不会更长 */
 const MAX_IDENTIFIER_BYTES = 63;
-const identifierBytes = (part: string) =>
-  Buffer.byteLength(part.startsWith('"') ? part.slice(1, -1).replace(/""/g, '"') : part, "utf8");
+const identifierBytes = (part: string) => Buffer.byteLength(unquoteIdent(part), "utf8");
 
 /**
  * 解析工件契约里的 sequences.sql(每行一条 setval,见接口文档)。只接受写端会写出的这一种格式:
@@ -427,10 +426,14 @@ function guarded(script: string): string {
   // (带反斜杠的默认值会被悄悄改写)。照脚本自己声明的值,在 DO 块之前单独设好;只认 on / off
   // 只看 pg_restore 生成的脚本头(开头的注释、空行和会话设置):对象定义、注释正文里同样的文本不算
   const declared: string[] = [];
-  for (const line of script.split("\n")) {
+  for (let start = 0; start <= script.length;) {
+    const end = script.indexOf("\n", start);
+    const line = script.slice(start, end === -1 ? script.length : end);
     const setting = /^SET standard_conforming_strings = ([^;]*);$/.exec(line);
     if (setting) declared.push(setting[1]);
     else if (!isPrologueLine(line)) break;
+    if (end === -1) break;
+    start = end + 1;
   }
   if (declared.some((value) => value !== "on" && value !== "off") || new Set(declared).size > 1) {
     throw new Error("the archive SQL sets standard_conforming_strings to something other than one plain on or off");
