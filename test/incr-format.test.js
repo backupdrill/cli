@@ -28,7 +28,7 @@ function manifest() {
       parent: { ...base, cursor: "9007199254740992" }, base: { ...base, catalog: baseCatalogRef },
       meta: { schema: file("schema"), catalog: file("catalog"), digests: file("digests") },
     },
-    database: { schemas: ["public"], tableCount: 2, grants: [], extensions: [] },
+    database: { schemas: ["public"], tableCount: 2, grants: [], extensions: [{ name: "citext", version: "1.6", schema: "extensions" }] },
     tables: [
       {
         oid: 10, mode: "rows", rows: { ...file("10.rows"), count: 0, columns: ["id"], bytes: 42 },

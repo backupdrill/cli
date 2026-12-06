@@ -485,27 +485,33 @@ const ADD_CONSTRAINT = new RegExp(
   String.raw`^ALTER (?:TABLE (?:ONLY )?|DOMAIN )(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) (PRIMARY KEY|CHECK|UNIQUE|EXCLUDE)\b`, "gm",
 );
 const CONSTRAINT_COMMENT = new RegExp(
-  String.raw`^COMMENT ON CONSTRAINT (${IDENT}) ON (${IDENT})\.(${IDENT}) IS ` +
+  String.raw`^COMMENT ON CONSTRAINT (${IDENT}) ON (DOMAIN )?(${IDENT})\.(${IDENT}) IS ` +
     String.raw`(?:'[^']*(?:''[^']*)*'|E'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*'|NULL);(?:\n(?:--[^\r\n]*)?)*$`,
 );
 
-const ADDED_CONSTRAINT = new RegExp(String.raw`^ALTER TABLE (?:ONLY )?(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) `, "gm");
+const ADDED_CONSTRAINT = new RegExp(String.raw`^ALTER (TABLE (?:ONLY )?|DOMAIN )(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) `, "gm");
 
-/** 一条 post-data 条目加的表约束(任何种类),写成 tableKey + "\0" + 约束名:用来认出跟着它一起跳过的约束注释 */
-export function addedConstraints(script: string): string[] {
-  return [...script.matchAll(ADDED_CONSTRAINT)].map(([, schema, name, constraint]) =>
-    `${tableKey({ schema: unquoteIdent(schema), name: unquoteIdent(name) })}\0${unquoteIdent(constraint)}`);
+/** 约束在跳过名单里的键:表约束和域约束分开(同一个 schema 里表和域可以同名) */
+export function constraintKey(on: "table" | "domain", schema: string, name: string, constraint: string): string {
+  return `${on}\0${tableKey({ schema, name })}\0${constraint}`;
 }
 
-export function parseConstraintComment(script: string): { schema: string; name: string; constraint: string } | null {
+/** 一条 post-data 条目加的表约束或域约束(任何种类):用来认出跟着它一起跳过的约束注释 */
+export function addedConstraints(script: string): string[] {
+  return [...script.matchAll(ADDED_CONSTRAINT)].map(([, kind, schema, name, constraint]) =>
+    constraintKey(kind.startsWith("DOMAIN") ? "domain" : "table", unquoteIdent(schema), unquoteIdent(name), unquoteIdent(constraint)));
+}
+
+/** 约束注释所属的对象:表约束(on: "table")或域约束(on: "domain") */
+export function parseConstraintComment(script: string): { on: "table" | "domain"; schema: string; name: string; constraint: string } | null {
   // 单条归档脚本的正文必须只有这条 COMMENT,否则不能根据一个匹配的行跳过整条目。
   const lines = script.split("\n");
   const start = lines.findIndex((line) => line.includes("\r") || !isPrologueLine(line));
   if (start === -1) return null;
   const match = CONSTRAINT_COMMENT.exec(lines.slice(start).join("\n"));
   if (!match) return null;
-  const [, constraint, schema, name] = match;
-  return { schema: unquoteIdent(schema), name: unquoteIdent(name), constraint: unquoteIdent(constraint) };
+  const [, constraint, domain, schema, name] = match;
+  return { on: domain ? "domain" : "table", schema: unquoteIdent(schema), name: unquoteIdent(name), constraint: unquoteIdent(constraint) };
 }
 
 function validateReplayDatabase(database: ReplayDatabase): void {
@@ -1021,7 +1027,7 @@ END $bd$;
         for (const entry of constraintComments) {
           const script = await ddl(schema.path, [entry]);
           const comment = parseConstraintComment(script);
-          if (comment && skippedConstraints.has(`${tableKey(comment)}\0${comment.constraint}`)) {
+          if (comment && skippedConstraints.has(constraintKey(comment.on, comment.schema, comment.name, comment.constraint))) {
             result.expectedSkips++;
             continue;
           }

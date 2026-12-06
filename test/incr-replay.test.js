@@ -41,15 +41,20 @@ test("TOC 区分数据、主键候选、外键和独立 CHECK,保留含空格的
 
 test("跳过的 post-data 条目里加的表约束(外键、CHECK、唯一)都认得出,约束注释跟着跳过", () => {
   assert.deepEqual(addedConstraints(`--\n-- Name: t c\n--\n\nALTER TABLE ONLY public.profiles\n    ADD CONSTRAINT profiles_user_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id);\n`),
-    ["public\0profiles\0profiles_user_fkey"]);
+    ["table\0public\0profiles\0profiles_user_fkey"]);
   assert.deepEqual(addedConstraints(`ALTER TABLE "My Schema"."my table"\n    ADD CONSTRAINT "has ""quote""" CHECK (auth.ok(x)) NOT VALID;\n`),
-    ["My Schema\0my table\0has \"quote\""]);
+    ["table\0My Schema\0my table\0has \"quote\""]);
+  assert.deepEqual(addedConstraints(`ALTER DOMAIN public.handle\n    ADD CONSTRAINT handle_ok CHECK (auth.valid(VALUE)) NOT VALID;\n`),
+    ["domain\0public\0handle\0handle_ok"]);
   assert.deepEqual(addedConstraints("CREATE INDEX i ON public.t (x);\n"), []);
 });
 
 test("约束注释只识别单条表约束注释,保留带引号的标识符", () => {
   assert.deepEqual(parseConstraintComment("COMMENT ON CONSTRAINT profile_fk ON public.profiles IS 'owner''s profile';\n"), {
-    schema: "public", name: "profiles", constraint: "profile_fk",
+    on: "table", schema: "public", name: "profiles", constraint: "profile_fk",
+  });
+  assert.deepEqual(parseConstraintComment("COMMENT ON CONSTRAINT handle_ok ON DOMAIN public.handle IS 'checked';\n"), {
+    on: "domain", schema: "public", name: "handle", constraint: "handle_ok",
   });
   assert.deepEqual(parseConstraintComment(`-- archive header
 SET standard_conforming_strings = on;
@@ -57,10 +62,9 @@ SET standard_conforming_strings = on;
 COMMENT ON CONSTRAINT "user ""reference""" ON "app schema"."user profiles" IS E'first\\nsecond';
 
 -- PostgreSQL database dump complete
-`), { schema: "app schema", name: "user profiles", constraint: 'user "reference"' });
+`), { on: "table", schema: "app schema", name: "user profiles", constraint: 'user "reference"' });
   for (const sql of [
     "COMMENT ON CONSTRAINT profile_fk ON profiles IS 'owner';",
-    "COMMENT ON CONSTRAINT profile_fk ON DOMAIN public.profiles IS 'owner';",
     "COMMENT ON CONSTRAINT profile_fk ON public.profiles IS 'unterminated;",
     "COMMENT ON CONSTRAINT profile_fk ON public.profiles IS 'owner';\nSELECT 1;",
     "COMMENT ON CONSTRAINT profile_fk ON public.profiles IS 'owner';\n-- end\rSELECT 1;",
@@ -282,7 +286,7 @@ async function fixture(dir, url) {
   const manifest = {
     schemaVersion: 3, kind: "incremental", database: {
       schemas: ["public"], tableCount: tables.length, grants: [],
-      extensions: ["citext", "ltree"].map((name) => ({ name, schema: "extensions" })),
+      extensions: ["citext", "ltree"].map((name) => ({ name, version: "1.0", schema: "extensions" })),
     },
     chain: { chainId, depth: 1, cursor: "20", snapshotXmax: "21", source, namespace, hashVersion: 1,
       formats: { digests: "decimal-string-v1" }, parent: { ...base, cursor: "10" }, base: { ...base, catalog: baseCatalogRef },
@@ -670,6 +674,19 @@ process.exitCode = restored.status;
         await sql(target, "DROP SCHEMA keep CASCADE");
       }
       await assertNoSideEffects();
+    });
+    await t.test("调用 auth 函数的域约束在沙箱里按预期缺席跳过,它的约束注释跟着跳过", async () => {
+      await sql(src, `CREATE FUNCTION auth.valid(value text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+        CREATE DOMAIN public.handle AS text;
+        ALTER DOMAIN public.handle ADD CONSTRAINT handle_ok CHECK (auth.valid(VALUE)) NOT VALID;
+        COMMENT ON CONSTRAINT handle_ok ON DOMAIN public.handle IS 'checked by auth';`);
+      try {
+        const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-domain.pgcustom`);
+        assert.deepEqual(await replayChain({ ...opts, schemaRef, commit: false }), { ...replayResult, expectedSkips: replayResult.expectedSkips + 2 });
+        await assertEmpty();
+      } finally {
+        await sql(src, "DROP DOMAIN public.handle; DROP FUNCTION auth.valid(text);");
+      }
     });
     await t.test("manifest 声明带 auth 时,指向 auth.users 的缺失外键使整笔回滚", async () => {
       // 先放一份 uid() 让表的默认值能建出来,才能单独验证 post-data 的 auth 缺席分类。
