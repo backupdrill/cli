@@ -33,30 +33,6 @@ function markdownSchemaName(name: string): string {
   return /^[a-z_][a-z0-9_]*$/.test(name) ? name : markdownCode(name);
 }
 
-/** 生成手册所需的非秘密快照坐标。刻意不收连接串/密钥类型——签名即防线。 */
-export interface RecoveryDocContext {
-  snapshot: string; // 快照时间戳目录名
-  bucket: string;
-  endpoint?: string; // S3 兼容端点(R2/B2 需要;AWS 可省)
-  region?: string; // 无原始配置可依时,签名区域错了 AWS/B2 直接失败
-  prefix: string;
-  projectName: string;
-}
-
-/**
- * 手册里的归档放在哪。bucket = S3 兼容桶(CLI 和 worker 的自有桶);drive = 托管 worker 的 Google Drive 目标,
- * 手册就在备份文件夹里,文件写名字不写对象键;开源 CLI 读不了 Drive,不给 CLI 命令
- */
-export type RecoveryDocSource =
-  | { kind: "bucket"; bucket: string; endpoint?: string; region?: string; prefix: string }
-  | { kind: "drive"; folderPath: string };
-
-export interface RunbookContext {
-  snapshot: string;
-  projectName: string;
-  source: RecoveryDocSource;
-}
-
 function quoteSqlIdent(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
@@ -93,6 +69,11 @@ const READ_TARGET_PASSWORD = [
   "unset PGHOSTADDR PGOPTIONS PGSERVICE PGSERVICEFILE",
   "export PGGSSENCMODE=disable",
 ];
+
+/** 备份范围选了 auth、又没有单独 auth.dump 的快照:三种来源的开头都用这一句,只在这里改 */
+const AUTH_IN_DUMP_OPENER = `This snapshot was set to include the
+\`auth\` schema, which a new Supabase project already has: read the note at the
+start of step 4 before restoring its database.`;
 
 /** 新 Supabase 项目自带、而且里面已经有表的 schema:转储里带着它们的表,单事务恢复一定在建表时失败 */
 const SUPABASE_SCHEMAS_WITH_TABLES = ["auth", "storage", "realtime"];
@@ -140,8 +121,11 @@ function databaseListLines(writeDatabaseList = true): string[] {
  * 转储里带着新项目自带、已经有表的 schema(auth、storage、realtime)时,单事务恢复一定在建这些表时回滚。
  * 如实写出来,不让读者照做到失败才知道
  */
-function supabaseSchemaConflict(db: Manifest["database"]): string {
-  const conflicting = SUPABASE_SCHEMAS_WITH_TABLES.filter((name) => db.schemas.includes(name));
+function supabaseSchemaConflict(manifest: Manifest): string {
+  // auth 和开头用同一个判断(包括老 manifest 里 au* 这类模式加 schemas_include_auth 的情况)
+  const conflicting = SUPABASE_SCHEMAS_WITH_TABLES.filter((name) =>
+    name === "auth" ? authMaybeInMainDump(manifest) : schemaSelected(manifest, name)
+  );
   if (!conflicting.length) return "";
   const quoted = conflicting.map((name) => `\`${name}\``);
   const names = quoted.length === 1 ? quoted[0] : `${quoted.slice(0, -1).join(", ")} and ${quoted[quoted.length - 1]}`;
@@ -168,6 +152,7 @@ const AUTH_NOT_INCLUDED_TEXT: Record<string, string> = {
   server_too_old: "the source database runs PostgreSQL 11, and a separate `auth.dump` requires PostgreSQL 12 or newer",
 };
 
+
 /** POSIX 安全的 shell 值引用:项目名/前缀里合法的空格与元字符不得拆散或改写命令。 */
 function shellQuote(value: string): string {
   return /^[A-Za-z0-9._/:@=-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
@@ -175,9 +160,13 @@ function shellQuote(value: string): string {
 
 /**
  * 手册里的归档在哪。bucket = S3 兼容桶,写完整对象键;folder = 托管 worker 的 Google Drive 目标,
- * 手册就放在归档旁边,写文件名,name 是下载那一步说的"从哪里下"(如 "Google Drive folder")
+ * 手册就放在归档旁边,写文件名,name 是下载那一步说的"从哪里下"(如 "Google Drive folder");
+ * download = 托管存储的下载(下载脚本建的文件夹:backupdrill-download.json 索引 + files/ 下的编号文件),
+ * 写索引里的键 <快照名>/<文件名>
  */
 export type RecoveryDocPlace = { kind: "bucket" } | { kind: "folder"; name: string };
+/** 引擎内部多一种:托管存储的下载(只由 renderRunbook 传入;导出的 RecoveryDocPlace 保持原样,不破坏下游的穷举判断) */
+type RunbookPlace = RecoveryDocPlace | { kind: "download"; snapshot: string };
 
 export interface AuthRecoveryText {
   /** "What this snapshot contains" 里 Auth 那一行(带换行);manifest 没有 auth 段时为空串 */
@@ -186,10 +175,22 @@ export interface AuthRecoveryText {
   included: { notCovered: string; restoreSteps: string } | null;
 }
 
+/** 托管下载里的"取出归档"那一句(第 3 步开头):按索引里的键找到编号文件,复制成原文件名 */
+function downloadGetArchives(snapshot: string, withAuth: boolean): string {
+  return withAuth
+    ? `3. Get both archives out of the download: in \`backupdrill-download.json\`, the
+   entries whose \`key\` is \`${snapshot}/dump.pgcustom\` and \`${snapshot}/auth.dump\`
+   each have a \`path\` (such as \`files/000002\`). Copy those two files to
+   \`dump.pgcustom\` and \`auth.dump\`, then verify them:`
+    : `3. Get the dump out of the download: in \`backupdrill-download.json\`, the entry
+   whose \`key\` is \`${snapshot}/dump.pgcustom\` has a \`path\` (such as
+   \`files/000002\`). Copy that file to \`dump.pgcustom\`, then verify it:`;
+}
+
 /**
- * RECOVERY.md 里和 Auth 用户有关的段落(2.10.0 起)。S3 版(renderRecoveryDoc)和托管 worker 的
- * Google Drive 版共用这一份:单事务恢复脚本里的空目标检查、清理待处理链接、行数核对,两边不能各写各的。
- * 没有 auth 字段的快照:included 为 null;contentsLine 只在备份范围选了 auth 时有一行(见 authMaybeInMainDump),否则为空,手册和 2.10.0 之前一样
+ * RECOVERY.md 里和 Auth 用户有关的段落(2.10.0 起)。S3 版、托管 worker 的 Google Drive 版和托管存储版
+ * 都由 renderRunbook 生成,共用这一份:单事务恢复脚本里的空目标检查、清理待处理链接、行数核对,不能各写各的。
+ * 没有 auth 字段的快照:included 为 null;contentsLine 只在备份范围选了 auth 时有一行(见 authMaybeInMainDump),否则为空
  */
 /**
  * 没有 auth.dump、备份范围却选了 auth 的快照:Auth 用户可能在主 dump 里。manifest 的表清单是转储前查的,
@@ -197,24 +198,56 @@ export interface AuthRecoveryText {
  */
 export function authMaybeInMainDump(manifest: Manifest): boolean {
   if (manifest.auth?.status === "included") return false;
-  return manifest.database.schemas.includes("auth") || manifest.auth?.reason === "schemas_include_auth";
+  return schemaSelected(manifest, "auth") || manifest.auth?.reason === "schemas_include_auth";
 }
 
-export function authRecoveryText(manifest: Manifest, place: RecoveryDocPlace): AuthRecoveryText {
+/** 2.12.1 之前的 manifest 记的是用户写的 --schema 模式,之后记的是在源库上解析出的真实名字(见 manifest.ts) */
+function schemasArePatterns(manifest: Manifest): boolean {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(manifest.toolVersion);
+  if (!m) return false;
+  const [major, minor, patch] = m.slice(1).map(Number);
+  return major < 2 || (major === 2 && (minor < 12 || (minor === 12 && patch < 1)));
+}
+
+/**
+ * 备份范围里有没有选这个 schema。2.12.1 起记的是真实名字,只认完全相同(源库里可以真有一个叫 AUTH 的 schema);
+ * 更早的 manifest 记的是模式:"auth"、AUTH(不加引号会折成小写)、带双引号的 "auth" 都算
+ */
+function schemaSelected(manifest: Manifest, name: string): boolean {
+  const schemas = manifest.database.schemas;
+  if (!schemasArePatterns(manifest)) return schemas.includes(name);
+  return schemas.some((pattern) => pattern === name || pattern === `"${name}"` || plainSchemaName(pattern) === name);
+}
+
+/**
+ * Storage 访问策略(storage.objects 上的策略)在不在转储里:选了 storage 就在;老 manifest 里有认不出的模式
+ * (通配、带引号的其他写法)时说不准,手册教读者自己查,不下结论
+ */
+function storagePolicyCoverage(manifest: Manifest): "included" | "missing" | "unknown" {
+  if (schemaSelected(manifest, "storage")) return "included";
+  const unclear =
+    schemasArePatterns(manifest) &&
+    manifest.database.schemas.some((pattern) => plainSchemaName(pattern) === null && !/^"[^"]+"$/.test(pattern));
+  return unclear ? "unknown" : "missing";
+}
+
+export function authRecoveryText(manifest: Manifest, place: RunbookPlace): AuthRecoveryText {
   const db = manifest.database;
   const mb = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
   // 只有 included 的快照带 auth.dump
   const auth = manifest.auth?.status === "included" ? manifest.auth : null;
-  const dumpFile = place.kind === "bucket" ? manifest.dump.key : "dump.pgcustom";
-  const authFile = place.kind === "bucket" ? (auth?.dump?.key ?? "auth.dump") : "auth.dump";
-  const authListing = place.kind === "bucket" ? `\`${authFile}\`` : "`auth.dump` in this folder";
-  const container = place.kind === "bucket" ? "bucket" : place.name;
+  const authListing =
+    place.kind === "bucket"
+      ? `\`${auth?.dump?.key ?? "auth.dump"}\``
+      : place.kind === "download"
+        ? `\`${place.snapshot}/auth.dump\``
+        : "`auth.dump` in this folder";
   const authLine = auth
     ? `- **Supabase Auth users**: ${authListing}
   (pg_dump custom format, ${mb(auth.dump!.bytes)} MB, sha256 \`${auth.dump!.sha256}\`) — ${auth.rows!.users.toLocaleString("en-US")} users, ${auth.rows!.identities.toLocaleString("en-US")} sign-in identities
 `
     : authMaybeInMainDump(manifest)
-      ? `- **Supabase Auth users**: this snapshot has no separate \`auth.dump\`. The schema list selected \`auth\`, so the database dump may hold them. Before restoring Auth users, run \`pg_restore --list dump.pgcustom\` and look for \`TABLE DATA\` entries for \`auth.users\` and \`auth.identities\`.
+      ? `- **Supabase Auth users**: this snapshot has no separate \`auth.dump\`. The schema list selected \`auth\`, so the database dump may hold them. To check, run \`pg_restore --list dump.pgcustom\` and look for \`TABLE DATA\` entries for \`auth.users\` and \`auth.identities\`.
 `
       : manifest.auth
       ? `- **Supabase Auth users**: not in this snapshot (${AUTH_NOT_INCLUDED_TEXT[manifest.auth.reason ?? ""] ?? markdownCode(manifest.auth.reason ?? "not captured")})
@@ -246,15 +279,23 @@ export function authRecoveryText(manifest: Manifest, place: RecoveryDocPlace): A
     : [];
 
   if (!auth) return { contentsLine: authLine, included: null };
+  const storagePolicies = storagePolicyCoverage(manifest) === "missing" ? "Storage access policies, " : "";
   const notCovered = `Supabase **Auth sessions and MFA factors, Auth settings (sign-in providers,
-SMTP, redirect URLs, email templates), secret values, Edge Function code and most
-platform settings are NOT in this snapshot**. After restoring, reconfigure them
-by hand; everyone signs in once more. The Auth users themselves (IDs, emails,
-password hashes, sign-in identities) are in this snapshot and are restored in
-step 4 below, together with the database.
+SMTP, redirect URLs, email templates), ${storagePolicies}secret values, Edge Function
+code and most platform settings aren't in this snapshot**. In the new project,
+re-enter your secrets and redeploy your Edge Functions from your copies. Reapply
+any other project settings your app depends on, and set up your sign-in providers,
+SMTP, redirect URLs and email templates again.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""} Sessions don't carry over, so users
+sign in again, and users who had MFA enroll again. The Auth users themselves
+(IDs, emails, password hashes, sign-in identities) are in this snapshot and are
+restored in step 4 below, together with the database.
 ${authNotes.length ? `\n${authNotes.join("\n")}\n` : ""}`;
-  const restoreSteps = `3. Download \`${dumpFile}\` and \`${authFile}\` from this
-   ${container}, then verify them:
+  const getArchives =
+    place.kind === "download"
+      ? downloadGetArchives(place.snapshot, true)
+      : `3. Download \`${place.kind === "bucket" ? manifest.dump.key : "dump.pgcustom"}\` and \`${place.kind === "bucket" ? (auth.dump?.key ?? "auth.dump") : "auth.dump"}\` from this
+   ${place.kind === "bucket" ? "bucket" : place.name}, then verify them:`;
+  const restoreSteps = `${getArchives}
 
 \`\`\`bash
 shasum -a 256 dump.pgcustom   # must print ${manifest.dump.sha256}
@@ -263,6 +304,13 @@ shasum -a 256 auth.dump       # must print ${auth.dump!.sha256}
 
 4. Restore the Auth users and the database **in one transaction**.
 ${SAVE_CA_STEP}
+   Use \`pg_restore\` and \`psql\` from the same PostgreSQL client package, at least
+   as new as the version listed above and at least 17.6, 16.10, 15.14, 14.19 or
+   13.22 in their series (18 and newer are fine): older releases let an archive run
+   commands on your machine through psql. pg_restore 17 and newer write
+   \`SET transaction_timeout\`, which PostgreSQL 16 and older reject, so with those,
+   check that the target runs PostgreSQL 17 or newer.
+
    Then turn both archives into one SQL file, \`restore.sql\`. The block asks the
    target which schemas it already has: when the terminal pauses, type the target's
    database password and press Enter (nothing shows while you type, and the password
@@ -314,11 +362,8 @@ ${authObjects.length ? `    pg_restore --no-owner --no-privileges -L "$work/auth
 )
 \`\`\`
 
-   Then run it against the empty target. pg_restore 17 and newer write
-   \`SET transaction_timeout\`, which PostgreSQL 16 and older reject, so restore into
-   a PostgreSQL 17+ project (new Supabase projects are) or generate the file with a
-   pg_restore matching the target. Type the password again when the terminal pauses,
-   and wait for \`restore committed\` before setting the grants:
+   Then run it against the empty target. Type the password again when the terminal
+   pauses, and wait for \`restore committed\` before setting the grants:
 
 \`\`\`bash
 (
@@ -332,13 +377,13 @@ ${READ_TARGET_PASSWORD.map((line) => `  ${line}`).join("\n")}
 
 The script stops if the target already has Auth users, triggers or policies on the
 Auth tables, or tables in the restored schemas, so it never merges into an
-existing project. The Auth users go in first, so foreign keys into
-\`auth.users\` resolve, and their count is checked against this snapshot. Links
-and codes for password resets, email confirmations and email or phone changes
-that were pending at backup time are cleared. ${
+existing project. It loads the Auth users first and keeps their original IDs, then
+checks the \`auth.users\` and \`auth.identities\` row counts against this snapshot;
+PostgreSQL can still reject a foreign key whose user isn't in the snapshot. Links and codes for password resets, email confirmations and email or
+phone changes that were pending at backup time are cleared. ${
         authObjects.length
-          ? "Your triggers on the Auth tables are recreated at the end."
-          : "There are no triggers of your own on the Auth tables to recreate."
+          ? "The script recreates the triggers on the Auth tables that it can; the notes under \"Not covered\" list any trigger or policy left for you to recreate."
+          : "The script recreates no triggers on the Auth tables; the notes under \"Not covered\" list any trigger or policy left for you to recreate."
       } An error before the commit rolls the restore back: the Auth users and the
 snapshot's tables aren't left on the target, but the extensions from step 2 stay
 installed, and a sequence that already existed there (such as one belonging to an
@@ -348,12 +393,55 @@ wasn't on the target before${
         auth.rows!.users > 0
           ? `, or whether \`auth.users\`, empty before, now has ${auth.rows!.users} rows`
           : ""
-      }. Run it again only once you've confirmed the restore rolled back. Do **not** use \`--clean\` against a Supabase project: it drops and
+      }. Run it again only once you've confirmed the restore rolled back. If a foreign
+key reports a missing parent row, use the table and key values in the error to see
+what the restore is missing; ${
+        place.kind === "folder"
+          ? "email support@backupdrill.com with the snapshot time and the constraint name from the error."
+          : "`backupdrill restore` can add such a key as `NOT VALID` after the commit when the snapshot has both tables and their data. That excludes keys involving partitioned tables, extension tables or generated columns, and if the CLI can't match the foreign key definitions to the archive's list, it keeps all of them in the main transaction."
+      } Do **not** use \`--clean\` against a Supabase project: it drops and
 recreates \`public\`, and the grants Supabase put on it go with it.
 `;
   return { contentsLine: authLine, included: { notCovered, restoreSteps } };
 }
 
+/**
+ * 归档在哪、怎么拿到(手册里唯一随目标不同的部分)。
+ *  - bucket:S3 兼容桶(CLI 写的 RECOVERY.md);CLI 命令用桶参数
+ *  - drive:托管 worker 的 Google Drive 目标;开源 CLI 读不了 Drive,不给 CLI 命令
+ *  - download:托管存储的下载(下载脚本建的文件夹);CLI 命令用 --from-dir(2.12.0 起)
+ */
+export type RecoveryDocSource =
+  | { kind: "bucket"; bucket: string; endpoint?: string; region?: string; prefix: string }
+  | { kind: "drive"; folderPath: string };
+
+/** 托管存储的下载。单独一个类型:2.13.0 导出的 RecoveryDocSource 只有 bucket 和 drive,加进去会破坏下游的穷举判断 */
+export type RecoveryDocDownloadSource = { kind: "download" };
+
+export interface RunbookContext {
+  snapshot: string;
+  projectName: string;
+  source: RecoveryDocSource;
+}
+
+/** 托管存储下载用的上下文;RunbookContext 保持 2.13.0 的样子,下游原有的赋值和判断照样编译 */
+export interface DownloadRunbookContext {
+  snapshot: string;
+  projectName: string;
+  source: RecoveryDocDownloadSource;
+}
+
+/** 生成手册所需的非秘密快照坐标。刻意不收连接串/密钥类型——签名即防线。 */
+export interface RecoveryDocContext {
+  snapshot: string; // 快照时间戳目录名
+  bucket: string;
+  endpoint?: string; // S3 兼容端点(R2/B2 需要;AWS 可省)
+  region?: string; // 无原始配置可依时,签名区域错了 AWS/B2 直接失败
+  prefix: string;
+  projectName: string;
+}
+
+/** S3 兼容桶里的手册(CLI 每次备份写进快照前缀) */
 export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): string {
   return renderRunbook(manifest, {
     snapshot: ctx.snapshot,
@@ -363,16 +451,19 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
 }
 
 /**
- * RECOVERY.md 的唯一一份渲染:S3 桶和 Google Drive 共用同一套步骤和注意事项,只有"文件在哪、怎么拿、有没有 CLI"
- * 按来源不同。worker 的 Drive 版直接调这里,不再各写一份
+ * RECOVERY.md 全文。三种目标(自有桶、Google Drive、托管下载)共用这一份:恢复步骤、注意事项、授权 SQL
+ * 完全相同,只有"文件在哪、怎么拿到"和 CLI 命令的来源参数不同。
  */
-export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
+export function renderRunbook(manifest: Manifest, ctx: RunbookContext | DownloadRunbookContext): string {
   const source = ctx.source;
-  const onDrive = source.kind === "drive";
+  // 快照目录,和 CLI 读 Storage 时一样从 dump 的键反推(snapshot-store storageBaseOf),写手册不能和读取各算各的
   const base = manifest.dump.key.replace(/\/dump\.pgcustom$/, "");
+  // 清单这类和 dump 放在一起的文件:按 dump 所在目录拼;dump 在桶根时就在桶根(Storage 路径另按上面 CLI 的算法)
+  const dumpDir = manifest.dump.key.includes("/") ? manifest.dump.key.slice(0, manifest.dump.key.lastIndexOf("/") + 1) : "";
   const db = manifest.database;
   const extensions = db.extensions ?? [];
-  const storage = manifest.storage;
+  // Google Drive 备份只有数据库:manifest 里即使带了 Storage 段,Drive 版也一律按没有 Storage 写,不自相矛盾
+  const storage = source.kind === "drive" ? null : manifest.storage;
   // 授权 SQL 里有取自源库的 schema 和对象名,可能带反引号:围栏比 SQL 里最长的一串反引号还长,名字关不掉它
   const grantsSql = recoveryGrantsSql(db);
   let longestBacktickRun = 0;
@@ -400,45 +491,83 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
         .join("\n")
     : "-- (this snapshot records no extensions)";
 
+  // 文件在哪:清单里怎么称呼一个文件,第 3 步怎么拿到 dump
+  const fileRef = (name: string) =>
+    source.kind === "bucket"
+      ? `\`${name === "dump.pgcustom" ? manifest.dump.key : `${dumpDir}${name}`}\``
+      : source.kind === "download"
+        ? `\`${ctx.snapshot}/${name}\``
+        : `\`${name}\` in this folder`;
+  const storageLocation =
+    source.kind === "bucket"
+      ? `\`${base}/storage/<bucket>/<key>\``
+      : source.kind === "download"
+        ? `\`${ctx.snapshot}/storage/<bucket>/<key>\``
+        : "`storage/<bucket>/<key>` in this folder";
+  const place: RunbookPlace =
+    source.kind === "bucket"
+      ? { kind: "bucket" }
+      : source.kind === "download"
+        ? { kind: "download", snapshot: ctx.snapshot }
+        : { kind: "folder", name: "Google Drive folder" };
+
   // Auth 用户(2.10.0 起):没有 auth 字段的快照,下面用到的三段都和以前一样
-  const authText = authRecoveryText(manifest, onDrive ? { kind: "folder", name: "Google Drive folder" } : { kind: "bucket" });
+  const authText = authRecoveryText(manifest, place);
   const auth = authText.included;
+  // 备份范围选了 auth:主 dump 里有整个 auth schema,新项目自带 auth schema,手动和 CLI 都恢复不了它,
+  // 备份范围选了 auth、又没有单独 auth.dump:开头换成提醒先读第 4 步,不给 CLI 那一节(CLI 的空目标检查必然拦下);手动步骤照给
+  const authInDump = authMaybeInMainDump(manifest);
+  // 不给 CLI 那一节的地方(Drive;备份范围选了 auth 的快照,CLI 的空目标检查必然拦下),正文也不拿 CLI 当退路
+  const hasCli = source.kind !== "drive" && !authMaybeInMainDump(manifest);
+  const storagePolicies = storagePolicyCoverage(manifest) === "missing" ? "Storage access policies, " : "";
 
   // 2.0 形态:凭据只经环境变量(argv 对全机器可见);写入需要键入目标 ref 确认。
   // DB-only 快照不出现 Storage 凭据与旗标——不为用不上的能力索要宽权限 key
-  // Drive 没有 CLI 命令(开源 CLI 读不了 Drive),这条只给桶
-  const cliRestoreCommand = source.kind !== "bucket" ? "" : [
+  const sourceArgs =
+    source.kind === "bucket"
+      ? [
+          `  --snapshot ${shellQuote(ctx.snapshot)} \\`,
+          `  --bucket ${shellQuote(source.bucket)} \\`,
+          ...(source.endpoint ? [`  --endpoint ${shellQuote(source.endpoint)} \\`] : []),
+          ...(source.region ? [`  --region ${shellQuote(source.region)} \\`] : []),
+          `  --prefix ${shellQuote(source.prefix)} \\`,
+          `  --project-name ${shellQuote(ctx.projectName)} \\`,
+        ]
+      : [`  --from-dir "<download folder>" \\`];
+  const cliRestoreCommand = [
     `read -rs BACKUPDRILL_TARGET_DATABASE_URL && export BACKUPDRILL_TARGET_DATABASE_URL   # hidden prompt`,
     ...(storage
       ? [`read -rs BACKUPDRILL_TARGET_SERVICE_ROLE_KEY && export BACKUPDRILL_TARGET_SERVICE_ROLE_KEY`]
       : []),
     `backupdrill restore \\`,
-    `  --snapshot ${shellQuote(ctx.snapshot)} \\`,
-    `  --bucket ${shellQuote(source.bucket)} \\`,
-    ...(source.endpoint ? [`  --endpoint ${shellQuote(source.endpoint)} \\`] : []),
-    ...(source.region ? [`  --region ${shellQuote(source.region)} \\`] : []),
-    `  --prefix ${shellQuote(source.prefix)} \\`,
-    `  --project-name ${shellQuote(ctx.projectName)} \\`,
+    ...sourceArgs,
     `  --database \\`,
     ...(storage ? [`  --target-supabase-url https://<target-ref>.supabase.co \\`] : []),
     `  --confirm-target <target-ref>`,
   ].join("\n");
+  const cliHeading = auth ? "The BackupDrill CLI" : "Easiest path — the BackupDrill CLI";
 
-  // 没有 Auth 的快照:以下两段与 2.10.0 之前逐字一致。备份范围选了 auth 的快照另说:Auth 用户可能在主 dump 里,
-  // 这里只列确实缺的东西,怎么查写在清单那一行
+  const snapshotKind = storage
+    ? storage.partial
+      ? "This is a database snapshot with part of the Storage files (see above), not a full project image."
+      : "This is a database + Storage snapshot, not a full project image."
+    : "This is a database snapshot, not a full project image.";
+
+  // 没有 Auth 的快照。备份范围选了 auth 的快照另说:Auth 用户在主 dump 里,这里只列确实缺的东西
   const notCovered = auth
     ? auth.notCovered
-    : authMaybeInMainDump(manifest)
-    ? `Secret values, Edge Function code and most platform settings are **NOT in this
-snapshot**. After restoring, reconfigure them by hand.
+    : authInDump
+    ? `Supabase **Auth settings (sign-in providers, SMTP, redirect URLs, email templates),
+${storagePolicies}secret values, Edge Function code and most platform settings aren't
+in this snapshot**. In the new project, re-enter your secrets and redeploy your Edge
+Functions from your copies. Reapply any other project settings your app depends on,
+and set up your sign-in providers, SMTP, redirect URLs and email templates again.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""}
 `
-    : `Supabase **Auth users/sessions, secret values, Edge Function code and most
-platform settings are NOT in this snapshot**. After restoring, reconfigure them
-by hand. ${onDrive ? "This is a database snapshot" : "This is a database + Storage snapshot"}, not a full project image.
-${
-  db.schemas.includes("auth")
-    ? ""
-    : `
+    : `Supabase **Auth users/sessions, ${storagePolicies}secret values, Edge Function code and
+most platform settings aren't in this snapshot**. In the new project, re-enter your
+secrets and redeploy your Edge Functions from your copies. Reapply your project
+settings.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""} ${snapshotKind}
+
 If a table in this snapshot has a foreign key into \`auth.users\` (a \`profiles.id\`
 that references it, for example), copy the Auth users into the new project,
 keeping their original IDs, **before** restoring. When the restore adds such a key,
@@ -455,30 +584,36 @@ After the block in step 4 that writes \`database.list\`, delete the matching
 before running the restore. Then add the keys back once the users exist, or as \`NOT VALID\` if some rows will
 never have one. If PostgreSQL rejects \`NOT VALID\` on a partitioned table, leave
 that key out until every row points to an existing user.${
-        onDrive
-          ? ""
-          : `
-The CLI command under "Easiest path" below, run with \`--dry-run\` added (it needs
+        hasCli
+          ? `
+The CLI command under "${cliHeading}" below, run with \`--dry-run\` added (it needs
 \`--database\` and the target connection string), checks those keys against the
 new project: look for \`references outside the backup\` in its output. It reports
 missing \`auth.users\` references for the keys PostgreSQL checks during the
 restore, with row counts where it has them, and warns about checks it couldn't
 complete.`
+          : ""
       }
 Triggers on \`auth.users\` aren't in this snapshot either; recreate them afterwards.
-`
-}`;
+`;
+
+  const getDump =
+    source.kind === "download"
+      ? downloadGetArchives(ctx.snapshot, false)
+      : `3. Download \`${source.kind === "bucket" ? manifest.dump.key : "dump.pgcustom"}\` from this ${
+          source.kind === "bucket" ? "bucket" : "Google Drive folder"
+        }, then verify it:`;
 
   const restoreSteps = auth
     ? auth.restoreSteps
-    : `3. Download \`${onDrive ? "dump.pgcustom" : manifest.dump.key}\` from this ${onDrive ? "Google Drive folder" : "bucket"}, then verify it:
+    : `${getDump}
 
 \`\`\`bash
 shasum -a 256 dump.pgcustom   # must print ${manifest.dump.sha256}
 \`\`\`
 
 4. Restore the database **in one transaction**.
-${supabaseSchemaConflict(db)}${SAVE_CA_STEP}
+${supabaseSchemaConflict(manifest)}${SAVE_CA_STEP}
    Then write \`database.list\`, the archive's list without the \`CREATE SCHEMA\`
    entries for schemas the target already has (\`public\`, the ones created for
    extensions in step 2, and any other the new project comes with). The block uses
@@ -525,20 +660,32 @@ table and key values in the error to see what the restore is missing. If you nee
 the data before you can fix that, delete that key's \`FK CONSTRAINT\` line from
 \`database.list\` (and its \`COMMENT ... CONSTRAINT\` line, if the key has a
 comment), run the restore again, and add the key back after fixing the reference.${
-        onDrive
-          ? ""
-          : ` \`backupdrill restore\` can add such a
-key as \`NOT VALID\` instead when the snapshot has both tables and their data,
-except keys involving partitioned tables, extension tables or generated columns,
-and keys it can't match to the archive's list.`
+        hasCli
+          ? " `backupdrill restore` can add such a key as `NOT VALID` after the commit when the snapshot has both tables and their data. That excludes keys involving partitioned tables, extension tables or generated columns, and if the CLI can't match the foreign key definitions to the archive's list, it keeps all of them in the main transaction."
+          : ""
       } Do **not** use \`--clean\` against a Supabase project:
 it drops and recreates \`public\`, and the grants Supabase put on it go with it.
 `;
 
-  const cliSection = auth
-    ? `## The BackupDrill CLI
+  // 前面空一行:接在 --status 的列表后面时,不空行会被 Markdown 并进最后一条
+  const storageResume = storage
+    ? `
 
-\`backupdrill restore\` 2.10.0 and newer does step 4 for you: the Auth users and the
+If the Storage part is interrupted after the database restore committed, run the
+same command again without \`--database\`, skipping the line that reads
+\`BACKUPDRILL_TARGET_DATABASE_URL\`, to retry Storage alone. Files already in the
+target whose size and SHA-256 match the snapshot are skipped; if one differs, the
+CLI stops without writing anything.`
+    : "";
+  const dryRunLine = `Run the command with \`--dry-run\` first: it checks the archive and the target
+without changing the target.`;
+
+  const cliSection = !hasCli
+    ? ""
+    : auth
+    ? `## ${cliHeading}
+
+\`backupdrill restore\` ${source.kind === "download" ? "2.12.0" : "2.10.0"} and newer does step 4 for you: the Auth users and the
 database go in one transaction, and it checks the target before writing anything.
 It needs \`psql\` from the same PostgreSQL client package as \`pg_restore\`.
 
@@ -547,75 +694,108 @@ npm install -g backupdrill
 ${cliRestoreCommand}
 \`\`\`
 
-Add \`--dry-run\` first to preview every check without writing anything. (Skip the
-\`read\` lines to have the CLI prompt you itself; \`unset\` the variables afterwards.)
-If it's interrupted while committing, run \`backupdrill restore --status\` with the same
-\`BACKUPDRILL_TARGET_DATABASE_URL\` on the same machine: it says whether the restore
-committed. If it did and the grants or foreign keys after the commit didn't finish,
-\`backupdrill restore --finish --confirm-target <target-ref>\` with the same settings
-does them. \`--skip-auth\` restores the database without the Auth users.
+${dryRunLine} (Skip the \`read\` lines to have the CLI prompt you itself; \`unset\` the
+variables afterwards.) \`--skip-auth\` restores the database without the Auth users.
+
+If it's interrupted while committing, run \`backupdrill restore --status\` on the same
+machine with the same \`BACKUPDRILL_TARGET_DATABASE_URL\`:
+
+- \`in progress\`: wait and check again;
+- \`aborted\`: the restore rolled back; fix the cause and run it again;
+- \`committed\`: the database transaction committed; if it says the grants or foreign keys after the commit may be missing, run
+  \`backupdrill restore${source.kind === "download" ? ' --from-dir "<download folder>"' : ""} --finish --confirm-target <target-ref>\` with the same settings${
+        storage ? ". If Storage files are still missing, follow the Storage retry below" : ""
+      };
+- "This target isn't the database the record was written for": if
+  \`BACKUPDRILL_TARGET_DATABASE_URL\` points somewhere else, set it to the target you
+  restored into and run \`backupdrill restore --status\` again; if the database was
+  recreated since, its contents can't tell you what happened to the old one: check
+  that the replacement has nothing in the schemas you restore before starting a
+  new restore there;
+- \`unknown\`, or no record on this machine: connect to the target and check for one
+  of the snapshot's tables that wasn't there before, and whether \`auth.users\` has
+  this snapshot's users; run the restore again only once you've confirmed it rolled
+  back.${storageResume}
 
 `
-    : `## Easiest path — the BackupDrill CLI
+    : `## ${cliHeading}
 
 \`\`\`bash
 npm install -g backupdrill
 ${cliRestoreCommand}
 \`\`\`
 
-Add \`--dry-run\` first to preview every check without writing anything. (Skip the
-\`read\` lines to have the CLI prompt you itself; \`unset\` both variables afterwards.)
-The CLI verifies the archive checksum, refuses non-empty targets, checks that rows
-referenced outside the snapshot (such as \`auth.users\`) are on the target, installs
-the extensions, restores the database in a single transaction through the same
-engine the weekly drills use (an SQL error rolls it back and the extensions stay
-installed; if the connection drops while it commits, check the target before
-retrying), sets the grants above, verifies table counts and row presence afterwards, then rebuilds buckets, uploads the
-Storage files back and reconciles every one against the target.
+${dryRunLine} (Skip the \`read\` lines to have the CLI prompt you itself; \`unset\` ${
+        storage ? "both variables" : "the variable"
+      } afterwards.)
+The CLI verifies the dump checksum and checks for existing objects in the schemas
+being restored. It checks foreign keys that point outside the snapshot, such as
+references to \`auth.users\`, and warns when it can't check one. It
+installs the extensions, then restores the database in one transaction with the
+engine BackupDrill's restore drills use: an SQL error before the commit rolls it back and the
+extensions stay installed (if the connection drops while it commits, check the
+target before retrying). After the commit it sets the grants above, adds foreign
+keys whose rows point at a missing parent row as \`NOT VALID\` (under the conditions
+in step 4), and checks table counts and row presence${
+        storage ? ", then restores the Storage files" : ""
+      }.${storageResume}
 
 `;
 
-  return `# BackupDrill recovery runbook — ${ctx.projectName} @ ${ctx.snapshot}
+  const intro =
+    source.kind === "bucket"
+      ? authInDump
+        ? `This file was written next to the snapshot it describes. ${AUTH_IN_DUMP_OPENER}`
+        : `This file was written next to the snapshot it describes. The manual steps below use
+standard PostgreSQL tools and the files in this bucket, and don't need the BackupDrill
+service or website.`
+      : source.kind === "drive"
+        ? `This file sits in the same Google Drive folder as the backup it describes:
+${markdownCode(source.folderPath)}.${
+            authInDump
+              ? ` ${AUTH_IN_DUMP_OPENER}`
+              : " The manual steps below use standard PostgreSQL tools and the files in\nthis folder, and don't need the BackupDrill service or website."
+          }`
+        : `To get this backup, open the project in BackupDrill, find this backup and select
+**Download**, then run the download script it gives you in a terminal. The folder
+the script creates holds \`backupdrill-download.json\` and a \`files/\` folder: every
+file of the backup is in \`files/\` under a number (its \`path\`), and
+\`backupdrill-download.json\` gives each one's original name (its \`key\`, such as
+\`${ctx.snapshot}/dump.pgcustom\`).${
+            authInDump
+              ? ` ${AUTH_IN_DUMP_OPENER}`
+              : ` Once you have the download, the manual steps
+below don't need the BackupDrill service or website.`
+          }`;
+
+  const storageSection = storage
+    ? `## Restore Storage files
 
 ${
-    onDrive
-      ? `This file sits in the same Google Drive folder as the backup it describes:
-${markdownCode(source.folderPath)}. Everything below works with standard PostgreSQL tools,
-even if BackupDrill is unreachable.`
-      : `This file was written next to the snapshot it describes and is **self-contained**:
-even if BackupDrill (the service and the website) is unreachable, everything below
-works with standard PostgreSQL tools against this bucket alone.`
-  }
+  source.kind === "download"
+    ? `In \`backupdrill-download.json\`, each file's original name,
+\`${ctx.snapshot}/storage/<original-bucket>/<original-key>\`, is its \`key\`; its \`path\`
+is where the file is in this download.`
+    : `Files live at \`${base}/storage/<original-bucket>/<original-key>\` in this
+bucket.`
+} Recreate each bucket in the target project, then re-upload the files
+${storage.buckets ? "(bucket attributes — public flag, size and MIME limits — are recorded in manifest.json under `storage.buckets`)" : "(bucket attributes were not captured for this snapshot; recreate buckets with the settings you know)"}.${
+        storage.partial
+          ? ` Only ${storage.partial.copied} of the ${storage.partial.total} files were copied into this snapshot; \`storage.partial\` in manifest.json counts the rest by reason.`
+          : ""
+      }${
+        storagePolicyCoverage(manifest) === "missing"
+          ? " Storage access policies (the policies on `storage.objects`) aren't in this snapshot; recreate them in the new project."
+          : storagePolicyCoverage(manifest) === "unknown"
+            ? " This snapshot's schema list is written as patterns, so check whether it has the Storage access policies: run `pg_restore --list dump.pgcustom` and look for `POLICY` entries on `storage.objects`, then recreate the ones that are missing."
+            : ""
+      } Re-uploaded files don't keep their original owner (\`owner_id\`), so check that
+policies based on the owner still give your users access.
 
-## What this snapshot contains
+`
+    : "";
 
-- **Database dump**: ${onDrive ? "`dump.pgcustom` in this folder" : `\`${manifest.dump.key}\``}
-  (pg_dump custom format, ${mb(manifest.dump.bytes)} MB, sha256 \`${manifest.dump.sha256}\`)
-  - schemas: ${db.schemas.map(markdownSchemaName).join(", ")} — ${db.tableCount} tables, ~${db.estimatedRowTotal.toLocaleString("en-US")} rows at backup time
-  - source PostgreSQL ${db.serverVersion}, archive written by ${db.pgDumpVersion} — restore with pg_restore ${requiredRestoreMajor} or newer (the archive format follows the dump tool, not the server)
-${
-  extensions.length
-    ? `  - extensions required: ${extensions.map((e) => `${e.name} (schema "${e.schema}")`).join(", ")}`
-    : "  - no extensions recorded"
-}
-- **Storage files**: ${
-    onDrive
-      ? "none. Google Drive backups contain the database only."
-      : storage
-      ? storage.partial
-        ? `copied ${storage.partial.copied} of ${storage.partial.total} files (${mb(storage.totalBytes)} MB) to \`${base}/storage/<bucket>/<key>\`. ` +
-          `See manifest.json for file checksums and \`storage.partial\` for skip counts by reason`
-        : `${storage.fileCount} files, ${mb(storage.totalBytes)} MB under \`${base}/storage/<bucket>/<key>\` — per-file sha256 in manifest.json`
-      : manifest.storageFailure
-        ? `not in this snapshot — copying them failed (${manifest.storageFailure.reason}); the database part is complete`
-        : "none (database-only snapshot)"
-  }
-${authText.contentsLine}- **Machine-readable inventory**: ${onDrive ? "`manifest.json` in this folder" : `\`${base}/manifest.json\``}
-
-## Not covered — plan for these separately
-
-${notCovered}
-## Restore the database (into an EMPTY project)
+  const restoreDatabase = `## Restore the database (into an EMPTY project)
 
 1. Create a **fresh** Supabase project (never restore onto the source project),
    and use its **Session Pooler** connection string.
@@ -634,25 +814,56 @@ ${restoreSteps}
    these roles (and \`PUBLIC\`) on everything the restore created, then grants back
    what the source had at backup time (the same list is in manifest.json under
    \`database.grants\`). A grant whose object isn't in this restore is skipped with a warning:`
-       : `This snapshot was taken before BackupDrill recorded grants. The statements below
-   give the three roles Supabase's old default access to everything in \`public\`;
-   afterwards, revoke it on any table you had kept private:`
+       : `This snapshot was taken before BackupDrill recorded grants. If you kept any
+   objects private, replace the statements below with grants that name the objects
+   and privileges each role needs. As written, they give the three roles every
+   privilege on all tables and sequences in \`public\` and \`EXECUTE\` on its
+   functions, which is what new Supabase projects used to grant by default. If the
+   Data API exposes \`public\`, these grants can let anyone with your project's anon
+   key read or change rows wherever RLS is disabled or permits the operation. Views use their
+   owner's rights by default and can show rows a caller couldn't read directly if the
+   owner bypasses RLS; a \`security_invoker\` view uses the caller's rights. Schemas
+   other than \`public\` get no grants here:`
    }
 
 ${sqlFence}sql
 ${grantsSql}
 ${sqlFence}
 
+`;
+
+  return `# BackupDrill recovery runbook — ${ctx.projectName} @ ${ctx.snapshot}
+
+${intro}
+
+## What this snapshot contains
+
+- **Database dump**: ${fileRef("dump.pgcustom")}
+  (pg_dump custom format, ${mb(manifest.dump.bytes)} MB, sha256 \`${manifest.dump.sha256}\`)
+  - schemas: ${db.schemas.map(markdownSchemaName).join(", ")} — ${db.tableCount} tables, ~${db.estimatedRowTotal.toLocaleString("en-US")} rows at backup time
+  - source PostgreSQL ${db.serverVersion}, archive written by ${db.pgDumpVersion} — restore with pg_restore ${requiredRestoreMajor} or newer (the archive format follows the dump tool, not the server)
 ${
-    onDrive
-      ? ""
-      : `## Restore Storage files
+  extensions.length
+    ? `  - extensions required: ${extensions.map((e) => `${e.name} (schema "${e.schema}")`).join(", ")}`
+    : "  - no extensions recorded"
+}
+- **Storage files**: ${
+    source.kind === "drive"
+      ? "none. Google Drive backups contain the database only."
+      : storage
+      ? storage.partial
+        ? `copied ${storage.partial.copied} of ${storage.partial.total} files (${mb(storage.totalBytes)} MB) to ${storageLocation}. ` +
+          `See manifest.json for file checksums and \`storage.partial\` for skip counts by reason`
+        : `${storage.fileCount} files, ${mb(storage.totalBytes)} MB under ${storageLocation} — per-file sha256 in manifest.json`
+      : manifest.storageFailure
+        ? `not in this snapshot — copying them failed (${markdownCode(manifest.storageFailure.reason)}); the database part is complete`
+        : "none (database-only snapshot)"
+  }
+${authText.contentsLine}- **Machine-readable inventory**: ${fileRef("manifest.json")}
 
-Files live at \`${base}/storage/<original-bucket>/<original-key>\` in this
-bucket. Recreate each bucket in the target project, then re-upload the files
-${storage?.buckets ? "(bucket attributes — public flag, size and MIME limits — are recorded in manifest.json under `storage.buckets`)" : "(bucket attributes were not captured for this snapshot; recreate buckets with the settings you know)"}.
+## Not covered — plan for these separately
 
-${cliSection}`
-  }More: https://backupdrill.com/docs/restore
+${notCovered}
+${restoreDatabase}${storageSection}${authInDump ? "" : cliSection}More: https://backupdrill.com/docs/restore
 `;
 }

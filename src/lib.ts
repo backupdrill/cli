@@ -8,10 +8,11 @@ export { runDrill, drillDump } from "./drill.js";
 export { runRestore, restoreStatus, finishRestore } from "./restore.js";
 export { fileRestoreRecords, restoreRecordKey } from "./restore-record.js";
 export type { RestoreRecord, RestoreRecordStore, RestorePhase } from "./restore-record.js";
-// RECOVERY.md 的授权那一步和 Auth 用户那几段:worker 的 Drive 版手册和这里的 S3 版用同一份
+// RECOVERY.md:自有桶、托管 worker 的 Google Drive 目标、托管存储的下载三种目标共用 renderRunbook 这一份,
+// 只有"文件在哪、怎么拿到"不同。授权 SQL 和 Auth 用户那几段也单独导出(老调用方)
 export { recoveryGrantsSql } from "./grants.js";
-export { authRecoveryText, renderRunbook } from "./recovery-doc.js";
-export type { AuthRecoveryText, RecoveryDocPlace, RecoveryDocSource, RunbookContext } from "./recovery-doc.js";
+export { authRecoveryText, renderRunbook, renderRecoveryDoc } from "./recovery-doc.js";
+export type { AuthRecoveryText, RecoveryDocPlace, RecoveryDocSource, RecoveryDocDownloadSource, RunbookContext, DownloadRunbookContext, RecoveryDocContext } from "./recovery-doc.js";
 // 身份判定三件套对外导出:托管 worker 用它们与 app 侧 shared 的副本做同规则回归(交叉审查)
 export { projectRefOf, assertNoHostOverride, libpqChildEnv } from "./restore-engine.js";
 export { sameDatabaseTarget } from "./restore.js";

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { renderRecoveryDoc } from "../dist/recovery-doc.js";
+import { renderRecoveryDoc, renderRunbook } from "../dist/recovery-doc.js";
 
 const manifest = {
   schemaVersion: 2,
@@ -97,7 +97,11 @@ test("备份范围里有新项目自带、已经有表的 schema(auth、storage�
 test("授权那一步:有记录照记录给语句,旧快照给 Supabase 以前的默认授权并提醒收回", () => {
   const legacy = renderRecoveryDoc(manifest, ctx);
   assert.ok(legacy.includes("grant all on all tables in schema public to anon, authenticated, service_role;"));
-  assert.ok(legacy.includes("revoke it on any table you had kept private"));
+  // 旧快照的授权说准范围:public 里全部表和序列的全部权限、函数的 EXECUTE;没开 RLS 的表会被 anon key 读写
+  assert.ok(legacy.includes("every\n   privilege on all tables and sequences in `public`"));
+  assert.ok(legacy.includes("If the\n   Data API exposes `public`, these grants can let anyone with your project's anon\n   key read or change rows wherever RLS is disabled or permits the operation."));
+  assert.ok(legacy.includes("Views use their\n   owner's rights by default and can show rows a caller couldn't read directly if the\n   owner bypasses RLS"), "视图默认按属主权限读");
+  assert.ok(legacy.includes("If you kept any\n   objects private, replace the statements below with grants that name the objects\n   and privileges each role needs."), "先说怎么做");
   const recorded = renderRecoveryDoc(
     {
       ...manifest,
@@ -117,7 +121,7 @@ test("授权那一步:有记录照记录给语句,旧快照给 Supabase 以前�
 
 test("诚实边界:未覆盖项明示;零秘密(占位符而非真实连接串)", () => {
   const doc = renderRecoveryDoc(manifest, ctx);
-  assert.ok(/Auth users\/sessions, secret values, Edge Function/.test(doc), "未覆盖清单");
+  assert.ok(/Auth users\/sessions, Storage access policies, secret values, Edge Function/.test(doc), "未覆盖清单");
   assert.ok(!/BACKUPDRILL_TARGET_DATABASE_URL="/.test(doc), "不再教用户把连接串写进 export 行");
   assert.ok(!/postgresql:\/\/[^<\s]+:[^<\s]+@/.test(doc), "不得出现带凭据形态的连接串");
 });
@@ -176,35 +180,128 @@ test("手册:只备 public 时写明先搬 auth.users;转储自带 auth 时不�
   assert.doesNotMatch(withAuth, /\*\*before\*\* restoring/);
 });
 
-test("renderRunbook:桶的手册和 renderRecoveryDoc 逐字相同;Google Drive 版只换文件位置、不给 CLI", async () => {
-  const { renderRunbook } = await import("../dist/recovery-doc.js");
-  const bucketSource = { kind: "bucket", bucket: ctx.bucket, endpoint: ctx.endpoint, region: ctx.region, prefix: ctx.prefix };
-  assert.equal(
-    renderRunbook(manifest, { snapshot: ctx.snapshot, projectName: ctx.projectName, source: bucketSource }),
-    renderRecoveryDoc(manifest, ctx)
-  );
+test("三种目标共用一份手册:Google Drive 不给 CLI 命令、写文件夹里的文件名;托管下载用 --from-dir 和索引里的键", () => {
+  const bucket = renderRecoveryDoc(manifest, ctx);
   const dbOnly = { ...manifest, storage: null };
-  const drive = renderRunbook(dbOnly, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "drive", folderPath: "BackupDrill/a`b (1a2b)/x" } });
-  // 文件夹路径是用户起的项目名拼出来的,带反引号也不能把格式弄断
-  assert.ok(drive.includes("This file sits in the same Google Drive folder as the backup it describes:\n`` BackupDrill/a`b (1a2b)/x ``."));
+  const drive = renderRunbook(dbOnly, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "drive", folderPath: "BackupDrill/demo (1a2b)/x" } });
+  assert.ok(drive.includes("This file sits in the same Google Drive folder as the backup it describes:\n` BackupDrill/demo (1a2b)/x `"));
+  // 文件夹路径里有反引号也不会把代码格式弄断(项目名是用户起的)
+  const odd = renderRunbook(dbOnly, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "drive", folderPath: "BackupDrill/a`b (1a2b)/x" } });
+  assert.ok(odd.includes("`` BackupDrill/a`b (1a2b)/x ``"));
   assert.ok(drive.includes("- **Database dump**: `dump.pgcustom` in this folder"));
-  assert.ok(drive.includes("- **Storage files**: none. Google Drive backups contain the database only."));
-  assert.ok(drive.includes("- **Machine-readable inventory**: `manifest.json` in this folder"));
   assert.ok(drive.includes("3. Download `dump.pgcustom` from this Google Drive folder, then verify it:"));
-  // 开源 CLI 读不了 Drive:不给 CLI 一节、不给 backupdrill restore,也没有 Storage 一节
+  // 开源 CLI 读不了 Drive:不给 CLI 那一节、不给 backupdrill restore 命令,也不拿 CLI 当退路
   assert.ok(!drive.includes("## Easiest path") && !drive.includes("## The BackupDrill CLI"));
-  assert.doesNotMatch(drive, /backupdrill restore/);
-  assert.ok(!drive.includes("## Restore Storage files"));
-  // 第 4 步和桶的一样(单事务、证书、清单),只少了 CLI 那一句
-  const step4 = (doc) => doc.slice(doc.indexOf("4. Restore the database"), doc.indexOf("\n5. Set the grants"));
-  const bucketStep4 = step4(renderRecoveryDoc(dbOnly, ctx));
-  assert.ok(bucketStep4.includes(" `backupdrill restore` can add such a\nkey as `NOT VALID`"));
+  assert.ok(!drive.includes("## Restore Storage files"), "Drive 只有数据库,不给 Storage 一节");
+  // manifest 里带着 Storage 段也一样:Drive 版不给 Storage 一节,目录里也不说有文件
+  const driveWithStorage = renderRunbook(manifest, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "drive", folderPath: "f" } });
+  assert.ok(manifest.storage, "这个夹具带 Storage");
+  assert.ok(!driveWithStorage.includes("## Restore Storage files"));
+  assert.ok(driveWithStorage.includes("- **Storage files**: none. Google Drive backups contain the database only."));
+  assert.ok(!drive.includes("--dry-run"));
+  assert.doesNotMatch(drive, /`backupdrill restore`/);
+  // 其他外键报错:手册自带的退路(删掉那条外键再恢复),不依赖 CLI
+  assert.ok(drive.includes("delete that key's `FK CONSTRAINT` line from\n`database.list`"));
+  const download = renderRunbook(manifest, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "download" } });
+  assert.ok(download.includes('--from-dir "<download folder>"'));
+  assert.ok(!download.includes("--bucket"));
+  assert.ok(download.includes(`whose \`key\` is \`${ctx.snapshot}/dump.pgcustom\``));
+  assert.ok(download.includes(`\`${ctx.snapshot}/storage/<original-bucket>/<original-key>\`, is its \`key\``));
+  // 下载那几处之外,步骤和注意事项逐字相同
+  const steps = (doc) => doc.slice(doc.indexOf("4. Restore the database"), doc.indexOf("\n5. Set the grants"));
+  assert.equal(steps(download), steps(bucket));
   assert.equal(
-    step4(drive),
-    bucketStep4.replace(/ `backupdrill restore` can add such a\nkey as `NOT VALID`[\s\S]*?and keys it can't match to the archive's list\./, "")
+    steps(drive),
+    steps(renderRecoveryDoc(dbOnly, ctx)).replace(
+      " `backupdrill restore` can add such a key as `NOT VALID` after the commit when the snapshot has both tables and their data. That excludes keys involving partitioned tables, extension tables or generated columns, and if the CLI can't match the foreign key definitions to the archive's list, it keeps all of them in the main transaction.",
+      ""
+    )
   );
 });
 
+test("备份范围选了 auth:三种目标都照给步骤,开头不承诺能自己恢复,第 4 步说明撞表回滚和联系方式", () => {
+  const authInDump = { ...manifest, database: { ...manifest.database, schemas: ["public", "auth"] } };
+  for (const doc of [
+    renderRecoveryDoc(authInDump, ctx),
+    renderRunbook(authInDump, { snapshot: "s", projectName: "demo", source: { kind: "drive", folderPath: "f" } }),
+    renderRunbook(authInDump, { snapshot: "s", projectName: "demo", source: { kind: "download" } }),
+  ]) {
+    assert.ok(doc.includes("This snapshot was set to include the\n`auth` schema, which a new Supabase project already has: read the note at the\nstart of step 4"));
+    assert.ok(doc.includes("This snapshot's schema list includes `auth`. A new Supabase project already\n   has that schema"));
+    assert.ok(doc.includes("email\n   support@backupdrill.com with the project name and the snapshot time."));
+    assert.ok(doc.includes("--single-transaction"), "没有撞表时手动步骤能用,照给");
+    assert.ok(!doc.includes("## Easiest path") && !doc.includes("## The BackupDrill CLI"), "CLI 会被空目标检查拦下,不给 CLI 那一节");
+    assert.doesNotMatch(doc, /`backupdrill restore` can add such a key/, "不给 CLI 一节,正文也不拿 CLI 当退路");
+    assert.ok(!doc.includes("you can restore the database by following") && !doc.includes("you can follow the\nmanual steps"));
+    assert.ok(!/is complete/.test(doc), "不说备份完整这种定心话");
+  }
+});
+
+test("CLI 那一段:演练不再写每周;--status 可能答不清时怎么办", () => {
+  const doc = renderRecoveryDoc(manifest, ctx);
+  assert.ok(!doc.includes("weekly drills"));
+  assert.ok(doc.includes("with the\nengine BackupDrill's restore drills use"));
+  // 先提交,后授权、再补外键:说明里的顺序和 CLI 一致
+  assert.ok(doc.indexOf("After the commit it sets the grants above") > doc.indexOf("restores the database in one transaction"));
+  assert.ok(doc.includes("Run the command with `--dry-run` first: it checks the archive and the target"));
+});
+
+test("带 Auth 的 CLI 段:--status 的每种回答各给下一步", () => {
+  const withAuth = {
+    ...manifest,
+    auth: {
+      status: "included",
+      dump: { key: "backupdrill/demo/s/auth.dump", format: "custom", bytes: 10, sha256: "y" },
+      rows: { users: 1, identities: 1 },
+      passwordHashes: { none: 1, portable: 0, encrypted: 0, unrecognized: 0 },
+      anonymousUsers: 0,
+      ssoUsers: 0,
+      mfaUsers: 0,
+      triggers: [],
+      policies: [],
+    },
+  };
+  const doc = renderRecoveryDoc(withAuth, ctx);
+  for (const line of [
+    "- `in progress`: wait and check again;",
+    "- `aborted`: the restore rolled back; fix the cause and run it again;",
+    "- \"This target isn't the database the record was written for\": if\n  `BACKUPDRILL_TARGET_DATABASE_URL` points somewhere else, set it to the target you\n  restored into and run `backupdrill restore --status` again; if the database was\n  recreated since, its contents can't tell you what happened to the old one",
+    "- `unknown`, or no record on this machine: connect to the target and check for one\n  of the snapshot's tables that wasn't there before, and whether `auth.users` has\n  this snapshot's users",
+  ]) {
+    assert.ok(doc.includes(line), line);
+  }
+  // committed:桶的命令照常,托管下载的要带 --from-dir
+  const committed = (from) =>
+    `- \`committed\`: the database transaction committed; if it says the grants or foreign keys after the commit may be missing, run\n  \`backupdrill restore${from} --finish --confirm-target <target-ref>\` with the same settings. If Storage files are still missing, follow the Storage retry below;`;
+  assert.ok(doc.includes(committed("")));
+  const download = renderRunbook(withAuth, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "download" } });
+  assert.ok(download.includes(committed(' --from-dir "<download folder>"')));
+  assert.match(doc, /Sessions don't carry over, so users\s+sign in again/);
+});
+
+test("schema 名单:2.12.1 之前是模式(\"auth\"、AUTH 都算 auth),之后是真实名字(AUTH 就是 AUTH)", () => {
+  const legacy = (schemas) => ({ ...manifest, toolVersion: "2.11.0", database: { ...manifest.database, schemas } });
+  const modern = (schemas) => ({ ...manifest, toolVersion: "2.12.1", database: { ...manifest.database, schemas } });
+  for (const pattern of ['"auth"', "AUTH"]) {
+    const doc = renderRecoveryDoc(legacy(["public", pattern]), ctx);
+    assert.ok(doc.includes("This snapshot was set to include the\n`auth` schema"), pattern);
+  }
+  // au* 这类模式加 schemas_include_auth:开头和第 4 步的说明用同一个判断,不会指向一条不存在的说明
+  const starred = renderRecoveryDoc({ ...legacy(["public", "au*"]), auth: { status: "skipped", reason: "schemas_include_auth" } }, ctx);
+  assert.ok(starred.includes("read the note at the\nstart of step 4"));
+  assert.ok(starred.includes("This snapshot's schema list includes `auth`."));
+  // 新 manifest 里 AUTH 是源库里真有的一个 schema,不是 Supabase 的 auth
+  const realUpper = renderRecoveryDoc(modern(["public", "AUTH"]), ctx);
+  assert.ok(!realUpper.includes("This snapshot was set to include the\n`auth` schema"));
+  assert.ok(realUpper.includes("## Easiest path"));
+  const storage = renderRecoveryDoc(legacy(["public", '"storage"']), ctx);
+  assert.ok(storage.includes("This snapshot's schema list includes `storage`."));
+  assert.doesNotMatch(storage, /Storage access policies \(the policies/, "storage 在备份范围里,访问策略跟着转储走");
+  // 老 manifest 里有通配模式:说不准策略在不在,教读者自己查
+  const wildcard = renderRecoveryDoc({ ...legacy(["public", "stor*"]), storage: { buckets: [], fileCount: 1, totalBytes: 1, files: [] } }, ctx);
+  assert.ok(wildcard.includes("look for `POLICY` entries on `storage.objects`"));
+  assert.doesNotMatch(wildcard, /Storage access policies, secret values/);
+});
 test("renderRunbook:带 Auth 的快照在 Google Drive 里写文件夹里的文件名,单事务脚本和桶的同一份", async () => {
   const { renderRunbook, authRecoveryText } = await import("../dist/recovery-doc.js");
   const withAuth = {
@@ -227,4 +324,11 @@ test("renderRunbook:带 Auth 的快照在 Google Drive 里写文件夹里的文�
   assert.ok(drive.includes(folder.included.restoreSteps));
   assert.ok(drive.includes("3. Download `dump.pgcustom` and `auth.dump` from this\n   Google Drive folder"));
   assert.doesNotMatch(drive, /backupdrill restore/);
+});
+
+test("dump 直接放在桶根时,目录里写的就是 manifest 记的键,不拼出 dump.pgcustom/dump.pgcustom", () => {
+  const doc = renderRecoveryDoc({ ...manifest, storage: null, dump: { ...manifest.dump, key: "dump.pgcustom" } }, ctx);
+  assert.ok(doc.includes("- **Database dump**: `dump.pgcustom`\n"));
+  assert.ok(doc.includes("- **Machine-readable inventory**: `manifest.json`"));
+  assert.doesNotMatch(doc, /dump\.pgcustom\/dump\.pgcustom|dump\.pgcustom\/manifest\.json/);
 });

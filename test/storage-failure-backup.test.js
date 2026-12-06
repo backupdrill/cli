@@ -67,7 +67,7 @@ test("Storage that cannot be listed leaves a complete database snapshot with sto
     const manifestKey = keys.find((k) => k.endsWith("/manifest.json"));
     assert.ok(manifestKey, "the snapshot is committed");
     assert.match(target.objects.get(manifestKey).toString(), /"storageFailure"/);
-    assert.match(target.objects.get(keys.find((k) => k.endsWith("/RECOVERY.md"))).toString(), /copying them failed \(could not list Storage files: access denied\)/);
+    assert.match(target.objects.get(keys.find((k) => k.endsWith("/RECOVERY.md"))).toString(), /copying them failed \(` could not list Storage files: access denied `\)/);
   } finally {
     for (const m of mocks) m.mock.restore();
     if (previous === undefined) delete process.env.BACKUPDRILL_PG_DUMP;
