@@ -278,7 +278,7 @@ async function setupSource(url) {
     INSERT INTO public.tags VALUES ('Alpha', 1), ('Beta', 2), ('Gamma', 3);
     CREATE TABLE public.paths (path extensions.ltree PRIMARY KEY, n int);
     INSERT INTO public.paths VALUES ('top.a', 1), ('top.b', 2), ('top.c', 3);
-    CREATE TABLE public.plain (item_id uuid REFERENCES public.items, payload text);
+    CREATE TABLE public.plain (item_id uuid REFERENCES public.items, payload text DEFAULT E'back\\\\slash');
     INSERT INTO public.plain VALUES ('${u(2)}', 'orphan'), (NULL, 'keep');
     CREATE SEQUENCE public.example_seq;
     CREATE MATERIALIZED VIEW public.z_summary AS SELECT count(*) AS total FROM public.items;
@@ -517,7 +517,7 @@ process.exitCode = restored.status;
       await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper, commit: false }), /restoring pre-data: .*EXECUTE of transaction commands is not implemented/);
       await assertNoSideEffects();
     });
-    await t.test("恶意结构快照:pg_restore 输出里夹带 \\! 元命令时被 \\restrict 拦下并中止", async () => {
+    await t.test("恶意结构快照:pg_restore 输出里夹带 \\! 元命令时不会在 worker 上执行,回放中止", async () => {
       // 把元命令插在 pg_restore 自己的 \unrestrict 之前,模拟 CVE-2025-8714 那类工件:不靠我们去掉的包装行也要拦住
       const wrapper = join(dir, "pg-restore-evil.mjs");
       await writeFile(wrapper, `#!/usr/bin/env node
@@ -530,8 +530,8 @@ process.stdout.write(out);
 process.stderr.write(restored.stderr);
 process.exitCode = restored.status;
 `, { mode: 0o700 });
-      // 归档 SQL 在 DO 块的字符串里,psql 不把它当元命令;服务端按语法错误拒绝
-      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /restoring pre-data: psql exited \(3\)/);
+      // 归档 SQL 在 DO 块的字符串里,psql 不把它当元命令;服务端按语法错误拒绝(\restrict 仍是第二道)
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /restoring pre-data: psql exited \(3\): syntax error at or near "\\"/);
       await assertNoSideEffects();
     });
     await t.test("恶意目录:CHECK 文本夹带 ); 加语句时不被执行,回放照常", async () => {
@@ -548,6 +548,50 @@ process.exitCode = restored.status;
       const items = targetCatalog.tables.find(({ name }) => name === "renamed items");
       items.checks[0].name = "units_valid\"); DROP TABLE public.events; --";
       await assert.rejects(replayChain({ ...opts, targetCatalog }), /setting aside CHECK constraints: the CHECK constraints in the schema archive do not match the catalog/);
+      await assertNoSideEffects();
+    });
+    // 新建一个目标库,装好扩展;用完删掉
+    const freshTarget = async (name, setup = "") => {
+      await sql(`${host}/postgres`, `CREATE DATABASE ${name}`);
+      await sql(`${host}/${name}`, "CREATE SCHEMA extensions; CREATE EXTENSION citext SCHEMA extensions; CREATE EXTENSION ltree SCHEMA extensions;" + setup);
+      return { url: `${host}/${name}`, databaseUrl: `${host}/${name}`.replace("postgres@", "postgres:replay-test@"),
+        drop: () => sql(`${host}/postgres`, `DROP DATABASE ${name} WITH (FORCE)`) };
+    };
+    await t.test("目标库关着 standard_conforming_strings 时,带反斜杠的默认值照样原样恢复", async () => {
+      // 归档 SQL 在 EXECUTE 里先整段解析再执行:脚本开头的 SET 来不及,得在 DO 块之前按脚本声明的值设好
+      const fresh = await freshTarget("replay_strings");
+      try {
+        await sql(`${host}/postgres`, "ALTER DATABASE replay_strings SET standard_conforming_strings = off");
+        assert.deepEqual(await replayChain({ ...opts, databaseUrl: fresh.databaseUrl }), { tablesLoaded: 8, rowsReplayed: 12 });
+        // 两边按同一个设置显示,比的是存下来的值
+        const defaultOf = (url) => sql(url, `SET standard_conforming_strings = on; SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+          WHERE adrelid = 'public.plain'::regclass AND adnum = (SELECT attnum FROM pg_attribute WHERE attrelid = 'public.plain'::regclass AND attname = 'payload')`);
+        assert.equal(await defaultOf(fresh.url), await defaultOf(src));
+        assert.match(await defaultOf(src), /back\\slash/);
+      } finally {
+        await fresh.drop();
+      }
+    });
+    await t.test("序列文件超过一批时分批核对、设置;后面一批不通过时整笔回滚", async () => {
+      const filler = "SELECT pg_catalog.setval('public.example_seq', 10, true);\n".repeat(5_000);
+      const fresh = await freshTarget("replay_batches");
+      try {
+        // 第二批把序列设到 4242:提交后能看到,说明第二批也执行了
+        const sequencesRef = await save(`${root}/point-1/batched-sequences.sql`, filler + "SELECT pg_catalog.setval('public.example_seq', 4242, true);\n");
+        assert.deepEqual(await replayChain({ ...opts, databaseUrl: fresh.databaseUrl, sequencesRef }), { tablesLoaded: 8, rowsReplayed: 12 });
+        assert.equal((await sql(fresh.url, "SELECT last_value FROM public.example_seq")).trim(), "4242");
+      } finally {
+        await fresh.drop();
+      }
+      // 第二批点名目标库原有的序列:中止,第一批设过的回放序列随事务回滚,原有序列不动
+      await sql(target, "CREATE SCHEMA keep; CREATE SEQUENCE keep.outside_seq; SELECT setval('keep.outside_seq', 5)");
+      try {
+        const sequencesRef = await save(`${root}/point-1/batched-evil-sequences.sql`, filler + "SELECT pg_catalog.setval('keep.outside_seq', 999, true);\n");
+        await assert.rejects(replayChain({ ...opts, sequencesRef }), /restoring sequences: sequences\.sql names a sequence that this replay did not create/);
+        assert.equal((await sql(target, "SELECT last_value FROM keep.outside_seq")).trim(), "5");
+      } finally {
+        await sql(target, "DROP SCHEMA keep CASCADE");
+      }
       await assertNoSideEffects();
     });
     await t.test("commit=false 执行完整回放后回滚", async () => {
@@ -635,8 +679,7 @@ test("计划里有按列哈希(.big)的点时,连库和下载之前就拒绝", a
   await assert.rejects(replayChain({
     plan, targetCatalog, inputs: { localPath: async (r) => { calls.push(r); throw new Error("downloaded"); } },
     schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
-    // 不传 target 就是演练沙箱
-    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false,
+    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox",
   }), /column-hash \(\.big\) files are not supported/);
   assert.deepEqual(calls, []);
 });
@@ -681,10 +724,37 @@ test("回放只往演练沙箱里做,连接串里改目标的参数一律拒绝"
     schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
     pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox",
   };
-  await assert.rejects(replayChain({ ...base, target: "real" }), /only runs into a drill sandbox/);
+  // 必须明确写出沙箱:省略、null、别的值都在任何读写之前拒绝
+  for (const target of [undefined, null, "real"]) {
+    await assert.rejects(replayChain({ ...base, target }), /only runs into a drill sandbox/, String(target));
+  }
   for (const query of ["host=elsewhere", "hostaddr=10.0.0.1", "dbname=other", "user=other", "service=other", "servicefile=/tmp/x"]) {
     await assert.rejects(replayChain({ ...base, databaseUrl: `postgresql://u:p@127.0.0.1:1/db?${query}` }), /override/, query);
   }
   // ?port= 也会让 libpq 连到同一台主机上的另一个实例
   await assert.rejects(replayChain({ ...base, databaseUrl: "postgresql://u:p@127.0.0.1:1/db?port=5433" }), /invalid PostgreSQL connection parameter/);
+});
+
+test("逐行读文件:跨读块的多字节字符照样解出,坏 UTF-8 和超长的行都拒绝", async () => {
+  const { readLines } = await import("../dist/incr/replay.js");
+  const dir = await mkdtemp(join(tmpdir(), "backupdrill-lines-"));
+  try {
+    const lines = async (bytes, max = 1024 * 1024) => {
+      const file = join(dir, "f");
+      await writeFile(file, bytes);
+      const out = [];
+      for await (const line of readLines(file, new AbortController().signal, max)) out.push(line);
+      return out;
+    };
+    // 读块是 64 KiB:让"雪"的三个字节正好跨在第一块的末尾
+    const head = Buffer.alloc(64 * 1024 - 1, 0x61);
+    const got = await lines(Buffer.concat([head, Buffer.from("雪\nb\n")]));
+    assert.deepEqual(got.map((line) => line.slice(-1)), ["雪", "b"]);
+    assert.deepEqual(await lines(Buffer.from("x\ny")), ["x", "y"]);
+    await assert.rejects(lines(Buffer.from([0x61, 0xff, 0x0a])), TypeError);
+    await assert.rejects(lines(Buffer.from("short\n" + "z".repeat(100) + "\n"), 50), /longer than 50/);
+    await assert.rejects(lines(Buffer.from("z".repeat(100)), 50), /longer than 50/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

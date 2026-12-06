@@ -88,13 +88,14 @@ export function parseSequenceLine(line: string, lineNumber: number): SequenceRec
  * 逐行读一个文件:严格的 UTF-8(坏字节报错),只按 \n 分行,一行超过 maxChars 就报错——
  * 文件来自客户的桶,整份读进内存或一行不封顶都可能把 worker 撑爆
  */
-async function* fileLines(path: string, signal: AbortSignal, maxChars: number): AsyncGenerator<string> {
+export async function* readLines(path: string, signal: AbortSignal, maxChars: number): AsyncGenerator<string> {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let pending = "";
   for await (const chunk of createReadStream(path, { signal }) as AsyncIterable<Buffer>) {
     pending += decoder.decode(chunk, { stream: true });
     let start = 0;
     for (let at = pending.indexOf("\n"); at !== -1; at = pending.indexOf("\n", start)) {
+      if (at - start > maxChars) throw new Error(`a line is longer than ${maxChars} characters`);
       yield pending.slice(start, at);
       start = at + 1;
     }
@@ -102,6 +103,7 @@ async function* fileLines(path: string, signal: AbortSignal, maxChars: number): 
     if (pending.length > maxChars) throw new Error(`a line is longer than ${maxChars} characters`);
   }
   pending += decoder.decode();
+  if (pending.length > maxChars) throw new Error(`a line is longer than ${maxChars} characters`);
   if (pending) yield pending;
 }
 
@@ -253,7 +255,9 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
   // 回放的 SQL 来自客户桶里的归档:和其他恢复路径一样,没有 2026 年安全修复的 psql 不启动
   await guardArchiveTool("psql", bin, childEnv);
   throwIfInterrupted();
-  const child = spawn(bin, ["-v", "ON_ERROR_STOP=1", "-X", "-q", "-A", "-t", "-w"], {
+  // VERBOSITY=terse:只报错误的主消息。归档 SQL 在 EXECUTE 里执行,出错时 CONTEXT / QUERY 会带出整段 SQL,
+  // 挤掉真正的错误,也可能把客户的值写进报错
+  const child = spawn(bin, ["-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse", "-X", "-q", "-A", "-t", "-w"], {
     env: childEnv,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -397,6 +401,7 @@ const REPLAY_OUTPUT_LIMIT = 64 * 1024 * 1024;
 /** sequences.sql 一行的上限(一条 setval,名字最长两段各 63 字节,加引号和转义也远小于它);每批核对、设置的条数 */
 const MAX_SEQUENCE_LINE_CHARS = 64 * 1024;
 const SEQUENCE_BATCH = 5_000;
+const SEQUENCE_BATCH_CHARS = 4 * 1024 * 1024;
 
 /**
  * 归档生成的 SQL 不直接交给 psql,而是放进一个 DO 块里 EXECUTE:里面的 COMMIT / ROLLBACK / END / PREPARE TRANSACTION
@@ -406,11 +411,18 @@ const SEQUENCE_BATCH = 5_000;
  */
 function guarded(script: string): string {
   if (!script.trim()) return "";
+  // EXECUTE 先把整段解析完再逐条执行:脚本开头的 SET standard_conforming_strings 来不及影响字符串怎么解析
+  // (带反斜杠的默认值会被悄悄改写)。照脚本自己声明的值,在 DO 块之前单独设好;只认 on / off
+  const declared = [...script.matchAll(/^SET standard_conforming_strings = ([^;\n]*);$/gm)].map((match) => match[1]);
+  if (declared.some((value) => value !== "on" && value !== "off") || new Set(declared).size > 1) {
+    throw new Error("the archive SQL sets standard_conforming_strings to something other than one plain on or off");
+  }
+  const strings = declared[0] ?? "on";
   const outer = `bd${randomUUID().replace(/-/g, "")}`;
   const inner = `bd${randomUUID().replace(/-/g, "")}`;
   const quote = (tag: string) => `$${tag}$`;
   if (script.includes(quote(outer)) || script.includes(quote(inner))) throw new Error("the archive SQL contains the replay's quoting tag");
-  return `\nDO ${quote(outer)} BEGIN EXECUTE ${quote(inner)}${script}${quote(inner)}; END ${quote(outer)};\n`;
+  return `\nSET standard_conforming_strings = ${strings};\nDO ${quote(outer)} BEGIN EXECUTE ${quote(inner)}${script}${quote(inner)}; END ${quote(outer)};\n`;
 }
 
 const qualified = (schema: string, name: string) => `${quoteIdent(schema)}.${quoteIdent(name)}`;
@@ -455,14 +467,14 @@ export async function replayChain(opts: {
   psqlBin: string;
   commit: boolean;
   /**
-   * 回放目标,省略 = 演练沙箱。现在只支持演练沙箱(一次性的库,工件里的 SQL 以恢复角色执行,和今天的全量演练一样):
+   * 回放目标,必须明确写出。现在只支持演练沙箱(一次性的库,工件里的 SQL 以恢复角色执行,和今天的全量演练一样):
    * 往真实目标(托管恢复)回放要先有事务内对账、对工件语句的检查和最小权限角色(统一清单)
    */
-  target?: "sandbox";
+  target: "sandbox";
   /** 调用方的截止或取消:触发时结束 psql,服务器回滚整笔事务(工件里的 SQL 可以先把 statement_timeout 关掉) */
   signal?: AbortSignal;
 }): Promise<{ tablesLoaded: number; rowsReplayed: number }> {
-  if ((opts.target ?? "sandbox") !== "sandbox") throw new Error("incremental replay only runs into a drill sandbox for now");
+  if (opts.target !== "sandbox") throw new Error("incremental replay only runs into a drill sandbox for now; pass target: \"sandbox\"");
   // 连接串里的 host / dbname / user / options 之类不能把回放带到调用方核对过的目标以外
   assertNoHostOverride(opts.databaseUrl);
   // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
@@ -574,7 +586,10 @@ export async function replayChain(opts: {
       const target = await step("opening the replay transaction", async () => {
         // 17+ 的目标:角色或库设了非零的 transaction_timeout 时,长回放会在 pg_restore 脚本把它设回 0 之前就被杀掉;
         // 开事务前就设成 0(17 以前没有这个参数,WHERE 不成立时 set_config 不会执行)
-        await send("SELECT pg_catalog.set_config('transaction_timeout', '0', false) WHERE pg_catalog.current_setting('server_version_num')::int >= 170000;\n" +
+        // 语句超时也在开事务前关掉:归档 SQL 在一个 DO 块里执行,块一开始计时器就开了,块里的 SET 关不掉它
+        // (角色或库设了非零值时,正常的长回放会被中途杀掉);调用方的截止由它自己结束会话
+        await send("SET statement_timeout = 0;\n" +
+          "SELECT pg_catalog.set_config('transaction_timeout', '0', false) WHERE pg_catalog.current_setting('server_version_num')::int >= 170000;\n" +
           "BEGIN;\nSET LOCAL search_path = pg_catalog;\nSET client_encoding = 'UTF8';\n" +
           // 这张临时表的 OID 是开事务这一刻分配的:之后本事务建的序列 OID 都比它大,此前分配的(包括别的事务建了还没提交的)都比它小
           "CREATE TEMP TABLE pg_temp._bd_oid_floor () ON COMMIT DROP;\n");
@@ -809,12 +824,16 @@ END $bd$;
           }
         };
         let batch: SequenceRecord[] = [];
+        let batchChars = 0;
         let lineNumber = 0;
-        for await (const line of fileLines(path, signal, MAX_SEQUENCE_LINE_CHARS)) {
+        for await (const line of readLines(path, signal, MAX_SEQUENCE_LINE_CHARS)) {
           batch.push(parseSequenceLine(line, ++lineNumber));
-          if (batch.length >= SEQUENCE_BATCH) {
+          batchChars += line.length;
+          // 条数和字符数都封顶:核对查询把一批的名字都拼进去
+          if (batch.length >= SEQUENCE_BATCH || batchChars >= SEQUENCE_BATCH_CHARS) {
             await apply(batch);
             batch = [];
+            batchChars = 0;
           }
         }
         if (batch.length) await apply(batch);
