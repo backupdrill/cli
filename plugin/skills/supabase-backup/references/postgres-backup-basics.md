@@ -18,6 +18,7 @@ In the dashboard, **Connect** → **Session pooler**: port 5432, user `postgres.
 
 - `pg_dump`'s major version must be at least the server's. Supabase runs Postgres 15 to 17, so a version 17 client covers all of them. Check with `pg_dump --version`.
 - `pg_restore` must be at least as new as the `pg_dump` that wrote the archive. Archives from `pg_dump` 18 can contain SQL that Postgres 17 rejects, so stay on 17 unless the project runs something newer.
+- Use a `pg_restore` and `psql` with the 2026 security fixes: at least 14.25, 15.20, 16.16, 17.12 or 18.7 in their series, or 19+. Older ones can run code on this machine from a tampered archive. Check `pg_restore --version` before the first command that opens an archive.
 
 ## A plain backup
 
