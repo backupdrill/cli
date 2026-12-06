@@ -236,8 +236,9 @@ export interface IncrementalHooks {
   /** 主 dump 最终导入了这个快照(snapshot),还是回退成了普通导出(plain,这份全量不能入链,PRD §3.2) */
   onDumpMode?: (mode: "snapshot" | "plain") => void;
   /**
-   * 主 dump 的 pg_dump 进程退出了:这次尝试对源库的读取结束(之后还有上传、Storage 同步,不再读源库)。
+   * 主 dump 的 pg_dump 进程退出了(开了 Auth 时,Auth dump 也已经导入快照或结束):这次尝试不再需要调用方的快照。
    * 调用方据此叫停还没读完的旁路读取、放掉自己持有的快照(PRD §3.10:只在全量自己的读窗口里读)。
+   * 之后引擎还有上传、Storage 同步,也还会连源库做几条轻量的核对(结构名单、授权),这些不用调用方的快照。
    * 每次尝试都调一次;回调出错只记一句,不影响备份
    */
   onDumpReadEnd?: () => void;
@@ -275,8 +276,7 @@ export function feedTap(tap: Readable | undefined, chunk: Buffer): void {
 
 /** 通知调用方主 dump 读完了源库;回调出错只记一句(和 onDumpMode 一样接住 async 回调的失败) */
 function notifyDumpReadEnd(hooks: IncrementalHooks | undefined): void {
-  const warn = (error: unknown) =>
-    log.warn(`The incremental backup hook failed (${shortReason(error)}); the backup itself is unaffected.`);
+  const warn = (error: unknown) => warnHookFailed(error);
   try {
     Promise.resolve(hooks?.onDumpReadEnd?.() as unknown).catch(warn);
   } catch (error) {
@@ -284,10 +284,20 @@ function notifyDumpReadEnd(hooks: IncrementalHooks | undefined): void {
   }
 }
 
+/** 钩子回调出错只记一句;错误对象连转成字符串都会抛错(比如 Object.create(null))时用固定的说法,不能把错误传出去 */
+function warnHookFailed(error: unknown): void {
+  let reason: string;
+  try {
+    reason = shortReason(error);
+  } catch {
+    reason = "unreadable error";
+  }
+  log.warn(`The incremental backup hook failed (${reason}); the backup itself is unaffected.`);
+}
+
 /** 通知调用方 dump 的模式;回调出错只记一句,不能打断备份和 Auth 的收尾 */
 function notifyDumpMode(hooks: IncrementalHooks | undefined, mode: "snapshot" | "plain"): void {
-  const warn = (error: unknown) =>
-    log.warn(`The incremental backup hook failed (${shortReason(error)}); the backup itself is unaffected.`);
+  const warn = (error: unknown) => warnHookFailed(error);
   try {
     // 和 tap 一样:async 回调的失败 Promise 也要接住,否则未处理的 rejection 会让进程退出
     Promise.resolve(hooks?.onDumpMode?.(mode) as unknown).catch(warn);
@@ -677,7 +687,8 @@ async function dumpWithAuth(
       args: mainDumpArgs(config.schemas, shared.id),
       upload: (body) => writer.uploadDump(body, relationBytes),
       tap: openTap(hooks),
-      onReadEnd: () => notifyDumpReadEnd(hooks),
+      // Auth dump 也导入同一个快照:它导入了(第一个字节到了)或已经结束,调用方才可以放掉快照
+      onReadEnd: () => void authStartedP.then(() => notifyDumpReadEnd(hooks)),
       onFirstByte: () => {
         mainStarted = true;
         clearTimeout(mainStartWatchdog);
@@ -770,7 +781,7 @@ async function plainDumpAfterAuthReleased(
         args: mainDumpArgs(config.schemas),
         upload: (body) => writer.uploadDump(body, relationBytes),
         tap: openTap(hooks),
-      onReadEnd: () => notifyDumpReadEnd(hooks),
+        onReadEnd: () => notifyDumpReadEnd(hooks),
         onFirstByte: () => (started = true),
         endOnlyOnSuccess: true,
         boundedCleanup: true,

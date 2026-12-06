@@ -103,11 +103,15 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
         const mem = memoryStore();
         const modes = [];
         const taps = [];
+        let readEnds = 0;
         const manifest = await runBackup(
           { projectName: "demo", schemas: ["public"], databaseUrl: url },
-          { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", tap: (copy) => taps.push(readAll(copy).catch((e) => e)), onDumpMode: (m) => modes.push(m) } },
+          { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", tap: (copy) => taps.push(readAll(copy).catch((e) => e)),
+            onDumpMode: (m) => modes.push(m), onDumpReadEnd: () => { readEnds++; } } },
         );
         assert.deepEqual(modes, ["plain"]);
+        // 每次尝试各通知一次:导入快照失败的那次、普通重导的那次
+        assert.equal(readEnds, 2);
         assert.ok(mem.files.get("dump.pgcustom").length > 0);
         // 第一次尝试的副本带错结束,最后一次成功的那份与上传相同
         const results = await Promise.all(taps);
@@ -134,6 +138,50 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
         const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url }, { store: mem.store });
         assert.ok(mem.files.get("dump.pgcustom").length > 0);
         assert.equal(manifest.dump.format, "custom");
+      });
+
+      await t.test("onDumpReadEnd fires when pg_dump exits, even while its output pipe stays open", async () => {
+        // 包一层 pg_dump:真的 pg_dump 退出后留一个后台进程拿着标准输出 2 秒(管道还没关)
+        const dir = mkdtempSync(join(tmpdir(), "bd-incr-readend-"));
+        const wrapper = join(dir, "pg_dump");
+        writeFileSync(wrapper, `#!/bin/sh
+case "$*" in *--snapshot=*) ;; *) exec ${JSON.stringify(realPgDump)} "$@";; esac
+${JSON.stringify(realPgDump)} "$@"
+status=$?
+(sleep 2) &
+exit $status
+`, { mode: 0o700 });
+        const previous = process.env.BACKUPDRILL_PG_DUMP;
+        process.env.BACKUPDRILL_PG_DUMP = wrapper;
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          let readEndAt;
+          let outputClosedAt;
+          const store = memoryStore().store;
+          const upload = store.createSnapshot;
+          store.createSnapshot = async (name) => {
+            const writer = await upload(name);
+            const uploadDump = writer.uploadDump;
+            writer.uploadDump = (body, size) => {
+              body.once("end", () => { outputClosedAt = Date.now(); });
+              return uploadDump(body, size);
+            };
+            return writer;
+          };
+          await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url },
+            { store, incremental: { snapshotId: id, onDumpReadEnd: () => { readEndAt = Date.now(); } } });
+          assert.ok(readEndAt !== undefined && outputClosedAt !== undefined);
+          assert.ok(outputClosedAt - readEndAt >= 1000, `read end ${outputClosedAt - readEndAt} ms before the pipe closed`);
+        } finally {
+          if (previous === undefined) delete process.env.BACKUPDRILL_PG_DUMP;
+          else process.env.BACKUPDRILL_PG_DUMP = previous;
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+          rmSync(dir, { recursive: true, force: true });
+        }
       });
 
       await t.test("onDumpReadEnd fires when pg_dump exits, before the upload finishes", async () => {
@@ -180,12 +228,14 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
           await coordinator.query("rollback").catch(() => {});
           await coordinator.end();
         }
-        // 回调出错不影响备份
-        const mem = memoryStore();
-        const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url },
-          { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpReadEnd: () => { throw new Error("read end broke"); } } });
-        assert.ok(mem.files.get("dump.pgcustom").length > 0);
-        assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+        // 回调出错不影响备份,连转不成字符串的错误对象也一样
+        for (const broken of [() => { throw new Error("read end broke"); }, async () => { throw Object.create(null); }]) {
+          const mem = memoryStore();
+          const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url },
+            { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpReadEnd: broken } });
+          assert.ok(mem.files.get("dump.pgcustom").length > 0);
+          assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+        }
       });
 
       await t.test("with Auth on: the Auth dump imports the same caller snapshot", async () => {
@@ -199,10 +249,28 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
           await sql(url, "insert into auth.users (id, email) values ('55555555-5555-5555-5555-555555555555', 'late@example.test')");
           const mem = readableMemoryStore();
           const modes = [];
-          const manifest = await runBackup(
-            { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
-            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m) } },
-          );
+          // Auth 的 pg_dump 晚 1.5 秒才起步(主 dump 早就读完了):通知要等它导入快照之后才来。
+          // 收到通知就放掉快照——等得不够的话,Auth 导入快照会失败
+          const wrapDir = mkdtempSync(join(tmpdir(), "bd-incr-auth-late-"));
+          const wrapper = join(wrapDir, "pg_dump");
+          writeFileSync(wrapper, `#!/bin/sh
+case "$*" in *--table=auth.*) sleep 1.5;; esac
+exec ${JSON.stringify(realPgDump)} "$@"
+`, { mode: 0o700 });
+          const previous = process.env.BACKUPDRILL_PG_DUMP;
+          process.env.BACKUPDRILL_PG_DUMP = wrapper;
+          let manifest;
+          try {
+            manifest = await runBackup(
+              { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
+              { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m),
+                onDumpReadEnd: () => coordinator.query("rollback") } },
+            );
+          } finally {
+            if (previous === undefined) delete process.env.BACKUPDRILL_PG_DUMP;
+            else process.env.BACKUPDRILL_PG_DUMP = previous;
+            rmSync(wrapDir, { recursive: true, force: true });
+          }
           assert.deepEqual(modes, ["snapshot"]);
           assert.equal(manifest.auth.status, "included", JSON.stringify(manifest.auth));
           assert.deepEqual(manifest.auth.rows, { users: 4, identities: 4 });
