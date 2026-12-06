@@ -70,6 +70,12 @@ const READ_TARGET_PASSWORD = [
   "export PGGSSENCMODE=disable",
 ];
 
+/** 备份范围选了 auth、又没有单独 auth.dump 的快照:三种来源的开头都用这一句,只在这里改 */
+const AUTH_IN_DUMP_OPENER = `This snapshot was set to include the
+\`auth\` schema, which a new Supabase project already has, so its database can't be
+restored with the steps in this file. "Restore the database" below says what to
+send us.`;
+
 /** 新 Supabase 项目自带、而且里面已经有表的 schema:转储里带着它们的表,单事务恢复一定在建表时失败 */
 const SUPABASE_SCHEMAS_WITH_TABLES = ["auth", "storage", "realtime"];
 
@@ -117,7 +123,7 @@ function databaseListLines(writeDatabaseList = true): string[] {
  * 如实写出来,不让读者照做到失败才知道
  */
 function supabaseSchemaConflict(db: Manifest["database"]): string {
-  const conflicting = SUPABASE_SCHEMAS_WITH_TABLES.filter((name) => db.schemas.includes(name));
+  const conflicting = SUPABASE_SCHEMAS_WITH_TABLES.filter((name) => schemaSelected(db, name));
   if (!conflicting.length) return "";
   const quoted = conflicting.map((name) => `\`${name}\``);
   const names = quoted.length === 1 ? quoted[0] : `${quoted.slice(0, -1).join(", ")} and ${quoted[quoted.length - 1]}`;
@@ -190,7 +196,15 @@ function downloadGetArchives(snapshot: string, withAuth: boolean): string {
  */
 export function authMaybeInMainDump(manifest: Manifest): boolean {
   if (manifest.auth?.status === "included") return false;
-  return manifest.database.schemas.includes("auth") || manifest.auth?.reason === "schemas_include_auth";
+  return schemaSelected(manifest.database, "auth") || manifest.auth?.reason === "schemas_include_auth";
+}
+
+/**
+ * 备份范围里有没有选这个 schema。老版本的 manifest 里存的是用户写的模式:"auth"、AUTH(不加引号会折成小写)、
+ * 带双引号的 "auth" 都算;带通配符的模式这里认不出,按没选处理(手册开头另教读者用 pg_restore --list 自己查)
+ */
+function schemaSelected(db: Manifest["database"], name: string): boolean {
+  return db.schemas.some((pattern) => pattern === name || pattern === `"${name}"` || plainSchemaName(pattern) === name);
 }
 
 export function authRecoveryText(manifest: Manifest, place: RunbookPlace): AuthRecoveryText {
@@ -241,11 +255,13 @@ export function authRecoveryText(manifest: Manifest, place: RunbookPlace): AuthR
     : [];
 
   if (!auth) return { contentsLine: authLine, included: null };
-  const storagePolicies = db.schemas.includes("storage") ? "" : "Storage access policies, ";
+  const storagePolicies = schemaSelected(db, "storage") ? "" : "Storage access policies, ";
   const notCovered = `Supabase **Auth sessions and MFA factors, Auth settings (sign-in providers,
 SMTP, redirect URLs, email templates), ${storagePolicies}secret values, Edge Function
-code and most platform settings are NOT in this snapshot**. After restoring,
-reconfigure them by hand; sessions don't carry over, so users sign in again. The Auth users themselves
+code and most platform settings aren't in this snapshot**. After restoring, set the
+Auth and project settings up again in the new project, add your secrets and redeploy
+your Edge Functions from your own copies${storagePolicies ? ", and recreate the Storage access policies" : ""}. Sessions
+don't carry over, so users sign in again, and users who had MFA enroll again. The Auth users themselves
 (IDs, emails, password hashes, sign-in identities) are in this snapshot and are
 restored in step 4 below, together with the database.
 ${authNotes.length ? `\n${authNotes.join("\n")}\n` : ""}`;
@@ -464,7 +480,7 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
   // 不给会失败的步骤,只给联系方式(Storage 文件照常能恢复)
   const supportOnly = authMaybeInMainDump(manifest);
   const hasCli = source.kind !== "drive";
-  const storagePolicies = db.schemas.includes("storage") ? "" : "Storage access policies, ";
+  const storagePolicies = schemaSelected(db, "storage") ? "" : "Storage access policies, ";
 
   // 2.0 形态:凭据只经环境变量(argv 对全机器可见);写入需要键入目标 ref 确认。
   // DB-only 快照不出现 Storage 凭据与旗标——不为用不上的能力索要宽权限 key
@@ -503,12 +519,15 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
     ? auth.notCovered
     : supportOnly
     ? `Supabase **Auth settings (sign-in providers, SMTP, redirect URLs, email templates),
-${storagePolicies}secret values, Edge Function code and most platform settings are
-NOT in this snapshot**. After restoring, reconfigure them by hand.
+${storagePolicies}secret values, Edge Function code and most platform settings aren't
+in this snapshot**. After restoring, set the Auth and project settings up again in
+the new project, add your secrets and redeploy your Edge Functions from your own
+copies${storagePolicies ? ", and recreate the Storage access policies" : ""}.
 `
     : `Supabase **Auth users/sessions, ${storagePolicies}secret values, Edge Function code and
-most platform settings are NOT in this snapshot**. After restoring, reconfigure them
-by hand. ${snapshotKind}
+most platform settings aren't in this snapshot**. After restoring, set the project
+settings up again in the new project, add your secrets and redeploy your Edge
+Functions from your own copies${storagePolicies ? ", and recreate the Storage access policies" : ""}. ${snapshotKind}
 
 If a table in this snapshot has a foreign key into \`auth.users\` (a \`profiles.id\`
 that references it, for example), copy the Auth users into the new project,
@@ -644,8 +663,10 @@ machine with the same \`BACKUPDRILL_TARGET_DATABASE_URL\`:
 - \`aborted\`: the restore rolled back; fix the cause and run it again;
 - \`committed\`: if it says the grants or foreign keys after the commit may be missing, run
   \`backupdrill restore${source.kind === "download" ? ' --from-dir "<download folder>"' : ""} --finish --confirm-target <target-ref>\` with the same settings;
-- \`unknown\`, a different database, or no record on this machine: check the target
-  by hand before running the restore again.${storageResume}
+- \`unknown\`, a different database, or no record on this machine: connect to the
+  target and check whether \`auth.users\` has this snapshot's users and the restored
+  schemas have its tables; run the restore again only once you've confirmed it
+  didn't commit.${storageResume}
 
 `
     : `## ${cliHeading}
@@ -658,15 +679,14 @@ ${cliRestoreCommand}
 ${dryRunLine} (Skip the \`read\` lines to have the CLI prompt you itself; \`unset\` ${
         storage ? "both variables" : "the variable"
       } afterwards.)
-The CLI verifies the archive checksum, refuses non-empty targets, checks that rows
-referenced outside the snapshot (such as \`auth.users\`) are on the target, installs
-the extensions, restores the database in a single transaction through the same
-engine BackupDrill's restore drills use (an SQL error rolls it back and the
-extensions stay installed; if the connection drops while it commits, check the
-target before retrying), adds a foreign key whose rows point at a missing parent
-row as \`NOT VALID\` when both tables are in the restore (with a few exceptions,
-such as partitioned tables), sets the grants above and verifies table counts and
-row presence afterwards${
+The CLI checks the archive checksum, that the target is empty and that rows
+referenced outside the snapshot (such as \`auth.users\`) are on the target. It
+installs the extensions, then restores the database in one transaction with the
+engine BackupDrill's restore drills use: an SQL error rolls it back and the
+extensions stay installed (if the connection drops while it commits, check the
+target before retrying). After the commit it sets the grants above, adds foreign
+keys whose rows point at a missing parent row as \`NOT VALID\` (under the conditions
+in step 4), and checks table counts and row presence${
         storage ? ", then rebuilds buckets, uploads the Storage files back and reconciles every one against the target" : ""
       }.${storageResume}
 
@@ -675,15 +695,15 @@ row presence afterwards${
   const intro =
     source.kind === "bucket"
       ? supportOnly
-        ? "This file was written next to the snapshot it describes. This snapshot was set to include the\n\`auth\` schema, which a new Supabase project already has, so its database can't be\nrestored with the steps in this file. \"Restore the database\" below says what to\nsend us."
+        ? `This file was written next to the snapshot it describes. ${AUTH_IN_DUMP_OPENER}`
         : `This file was written next to the snapshot it describes. Even if BackupDrill (the
 service and the website) is unreachable, you can restore the database by following
 the manual steps below with standard PostgreSQL tools and the files in this bucket.`
       : source.kind === "drive"
         ? `This file sits in the same Google Drive folder as the backup it describes:
-\`${source.folderPath}\`.${
+${markdownCode(source.folderPath)}.${
             supportOnly
-              ? " This snapshot was set to include the\n\`auth\` schema, which a new Supabase project already has, so its database can't be\nrestored with the steps in this file. \"Restore the database\" below says what to\nsend us."
+              ? ` ${AUTH_IN_DUMP_OPENER}`
               : " Even if BackupDrill is unreachable, you can restore the database by\nfollowing the manual steps below with standard PostgreSQL tools and the files in\nthis folder."
           }`
         : `To get this backup, open the project in BackupDrill, find this backup and select
@@ -693,7 +713,7 @@ file of the backup is in \`files/\` under a number (its \`path\`), and
 \`backupdrill-download.json\` gives each one's original name (its \`key\`, such as
 \`${ctx.snapshot}/dump.pgcustom\`).${
             supportOnly
-              ? " This snapshot was set to include the\n\`auth\` schema, which a new Supabase project already has, so its database can't be\nrestored with the steps in this file. \"Restore the database\" below says what to\nsend us."
+              ? ` ${AUTH_IN_DUMP_OPENER}`
               : ` Once you have the download, you can follow the
 manual steps below even if BackupDrill (the service and the website) is unreachable.`
           }`;

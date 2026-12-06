@@ -184,7 +184,10 @@ test("三种目标共用一份手册:Google Drive 不给 CLI 命令、写文件�
   const bucket = renderRecoveryDoc(manifest, ctx);
   const dbOnly = { ...manifest, storage: null };
   const drive = renderRunbook(dbOnly, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "drive", folderPath: "BackupDrill/demo (1a2b)/x" } });
-  assert.ok(drive.includes("This file sits in the same Google Drive folder as the backup it describes:\n`BackupDrill/demo (1a2b)/x`"));
+  assert.ok(drive.includes("This file sits in the same Google Drive folder as the backup it describes:\n` BackupDrill/demo (1a2b)/x `"));
+  // 文件夹路径里有反引号也不会把代码格式弄断(项目名是用户起的)
+  const odd = renderRunbook(dbOnly, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "drive", folderPath: "BackupDrill/a`b (1a2b)/x" } });
+  assert.ok(odd.includes("`` BackupDrill/a`b (1a2b)/x ``"));
   assert.ok(drive.includes("- **Database dump**: `dump.pgcustom` in this folder"));
   assert.ok(drive.includes("3. Download `dump.pgcustom` from this Google Drive folder, then verify it:"));
   // 开源 CLI 读不了 Drive:不给 CLI 那一节、不给 backupdrill restore 命令,也不拿 CLI 当退路
@@ -228,30 +231,51 @@ test("备份范围选了 auth:三种目标都只给联系方式,开头不再说�
 test("CLI 那一段:演练不再写每周;--status 可能答不清时怎么办", () => {
   const doc = renderRecoveryDoc(manifest, ctx);
   assert.ok(!doc.includes("weekly drills"));
-  assert.ok(doc.includes("the same\nengine BackupDrill's restore drills use"));
+  assert.ok(doc.includes("with the\nengine BackupDrill's restore drills use"));
+  // 先提交,后授权、再补外键:说明里的顺序和 CLI 一致
+  assert.ok(doc.indexOf("After the commit it sets the grants above") > doc.indexOf("restores the database in one transaction"));
   assert.ok(doc.includes("Run the command with `--dry-run` first: it checks the archive and the target"));
 });
 
 test("带 Auth 的 CLI 段:--status 的每种回答各给下一步", () => {
-  const doc = renderRecoveryDoc(
-    {
-      ...manifest,
-      auth: {
-        status: "included",
-        dump: { key: "backupdrill/demo/s/auth.dump", format: "custom", bytes: 10, sha256: "y" },
-        rows: { users: 1, identities: 1 },
-        passwordHashes: { none: 1, portable: 0, encrypted: 0, unrecognized: 0 },
-        anonymousUsers: 0,
-        ssoUsers: 0,
-        mfaUsers: 0,
-        triggers: [],
-        policies: [],
-      },
+  const withAuth = {
+    ...manifest,
+    auth: {
+      status: "included",
+      dump: { key: "backupdrill/demo/s/auth.dump", format: "custom", bytes: 10, sha256: "y" },
+      rows: { users: 1, identities: 1 },
+      passwordHashes: { none: 1, portable: 0, encrypted: 0, unrecognized: 0 },
+      anonymousUsers: 0,
+      ssoUsers: 0,
+      mfaUsers: 0,
+      triggers: [],
+      policies: [],
     },
-    ctx
-  );
-  for (const line of ["- `in progress`: wait and check again;", "- `aborted`: the restore rolled back; fix the cause and run it again;", "- `unknown`, a different database, or no record on this machine: check the target"]) {
+  };
+  const doc = renderRecoveryDoc(withAuth, ctx);
+  for (const line of [
+    "- `in progress`: wait and check again;",
+    "- `aborted`: the restore rolled back; fix the cause and run it again;",
+    "- `unknown`, a different database, or no record on this machine: connect to the\n  target and check whether `auth.users` has this snapshot's users",
+  ]) {
     assert.ok(doc.includes(line), line);
   }
-  assert.ok(doc.includes("sessions don't carry over, so users sign in again"));
+  // committed:桶的命令照常,托管下载的要带 --from-dir
+  const committed = (from) =>
+    `- \`committed\`: if it says the grants or foreign keys after the commit may be missing, run\n  \`backupdrill restore${from} --finish --confirm-target <target-ref>\` with the same settings;`;
+  assert.ok(doc.includes(committed("")));
+  const download = renderRunbook(withAuth, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "download" } });
+  assert.ok(download.includes(committed(' --from-dir "<download folder>"')));
+  assert.ok(doc.includes("sessions don't carry over, so users sign in again") || doc.includes("Sessions\ndon't carry over, so users sign in again"));
+});
+
+test("老 manifest 里存的是模式:带引号的 \"auth\"、大写的 AUTH 也算选了 auth,没有记原因时同样只给联系方式", () => {
+  for (const pattern of ['"auth"', "AUTH"]) {
+    const doc = renderRecoveryDoc({ ...manifest, database: { ...manifest.database, schemas: ["public", pattern] } }, ctx);
+    assert.ok(doc.includes("This snapshot was set to include the\n`auth` schema"), pattern);
+    assert.doesNotMatch(doc, /--single-transaction/, pattern);
+  }
+  const storage = renderRecoveryDoc({ ...manifest, database: { ...manifest.database, schemas: ["public", '"storage"'] } }, ctx);
+  assert.ok(storage.includes("This snapshot's schema list includes `storage`."));
+  assert.doesNotMatch(storage, /Storage access policies/, "storage 在备份范围里,访问策略跟着转储走");
 });

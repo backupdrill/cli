@@ -160,7 +160,7 @@ test("RECOVERY.md: an Auth backup skipped for a non-plain schema name doesn't cl
     ),
   ]) {
     assert.match(inDump, /this snapshot has no separate `auth.dump`\. The schema list selected `auth`, so the database dump may hold them\. To check, run `pg_restore --list dump.pgcustom` and look for `TABLE DATA` entries for `auth.users` and `auth.identities`\./);
-    assert.match(inDump, /## Not covered — plan for these separately\n\nSupabase \*\*Auth settings \(sign-in providers, SMTP, redirect URLs, email templates\),\nStorage access policies, secret values, Edge Function code and most platform settings are\nNOT in this snapshot\*\*\. After restoring, reconfigure them by hand\.\n\n/);
+    assert.match(inDump, /## Not covered — plan for these separately\n\nSupabase \*\*Auth settings \(sign-in providers, SMTP, redirect URLs, email templates\),\nStorage access policies, secret values, Edge Function code and most platform settings aren't\nin this snapshot\*\*\. After restoring, set the Auth and project settings up again in\nthe new project, add your secrets and redeploy your Edge Functions from your own\ncopies, and recreate the Storage access policies\.\n\n/);
     // 主 dump 带 auth schema:新项目自带 auth,手动和 CLI 都恢复不了,只给联系方式,不给会失败的命令
     assert.match(inDump, /Email support@backupdrill\.com/);
     assert.doesNotMatch(inDump, /--single-transaction|backupdrill restore \\/);
