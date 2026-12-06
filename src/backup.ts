@@ -260,7 +260,8 @@ function openTap(hooks: IncrementalHooks | undefined): Readable | undefined {
 /** 把一块主 dump 字节交给副本;放进去之后按还没被读走的字节算积压,超限就只断开副本(最后一块也算) */
 export function feedTap(tap: Readable | undefined, chunk: Buffer): void {
   if (!tap || tap.destroyed) return;
-  tap.push(chunk);
+  // 副本拿自己的一份:调用方的消费者改了缓冲区,也改不到上传的字节(manifest 的校验和按上传的算)
+  tap.push(Buffer.from(chunk));
   if (tap.readableLength > TAP_BUFFER_LIMIT) {
     tap.destroy(new Error(`the incremental tap fell more than ${TAP_BUFFER_LIMIT} bytes behind the dump`));
   }
@@ -841,6 +842,10 @@ export async function runBackup(
     incremental?: IncrementalHooks;
   } = {}
 ): Promise<Manifest> {
+  // 增量钩子:空的或不像快照号的 id 会让主 dump 不带 --snapshot 照常成功,却被报成导入了快照。调用方的错,开工前就拒绝
+  if (opts.incremental && !/^[0-9A-F]+-[0-9A-F]+(?:-[0-9]+)?$/i.test(opts.incremental.snapshotId)) {
+    throw new Error("incremental backup hooks need the exported snapshot ID");
+  }
   // 源身份先于一切传输(评审第 12 轮):①连接串不许带 ?host=/user= 覆盖——否则
   // 快照记的 ref 与实际读取对象脱节,恢复端的同源保护随之失真;②库与 Storage
   // 跨项目 = 配置错误,全量 dump+同步之后才发现会白烧 egress 还留下半截快照前缀

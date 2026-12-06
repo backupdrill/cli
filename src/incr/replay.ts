@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -11,7 +11,7 @@ import { drainOrExit, firstPsqlError, transactionOutcome, type TargetIdentity } 
 import { MAX_COPY_HEADER, parseCopyHeader, parseCreateSchemas, parseForeignKeys, unquoteIdent } from "../dump-sql.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "../interrupt.js";
 import { isDeferrableForeignKey, notValidStatement, tableKey } from "../orphaned-foreign-keys.js";
-import { credentialSafeDbArgs, firstRestoreError, libpqChildEnv, pgRestoreOutput, quoteIdent, urlSslModeOf, withoutRestrictWrapper } from "../restore-engine.js";
+import { assertNoHostOverride, credentialSafeDbArgs, firstRestoreError, libpqChildEnv, pgRestoreOutput, quoteIdent, urlSslModeOf, withoutRestrictWrapper } from "../restore-engine.js";
 import { guardArchiveTool } from "../pgbin.js";
 import { dumpUrlFor, isSupabaseHost } from "../supabase-ca.js";
 import { deleteBucketSql } from "./bucket-sql.js";
@@ -311,7 +311,8 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     child, closed, send, psqlError, signal: controller.signal,
     // 每步等 psql 执行到标记再前进,管道里尚未执行完的 SQL 不能被误认为成功。
     // 用查询而不是 \echo 打标记:会话处于 \restrict 之下,不用任何元命令
-    barrier: () => exchange(`\nselect '${marker}';\n`),
+    // 回复带上当前事务号(没分配过就是空串):工件里的 COMMIT / ROLLBACK 把回放事务结束掉时,这里就对不上
+    barrier: () => exchange(`\nselect '${marker}' || coalesce(pg_catalog.txid_current_if_assigned()::text, '');\n`),
     query: (sql: string) => exchange(`\nselect '${marker}' || (${sql})::text;\n`),
   };
 }
@@ -368,6 +369,8 @@ async function endServerSession(databaseUrl: string, session: ServerSession, ide
 
 /** 回放读进内存的结构脚本和目录的上限(字符):归档来自客户的桶,不可信 */
 const REPLAY_OUTPUT_LIMIT = 64 * 1024 * 1024;
+/** sequences.sql 的上限:一行一条 setval(约 100 字节),16 MiB 够十几万个序列 */
+const MAX_SEQUENCE_FILE_BYTES = 16 * 1024 * 1024;
 
 const qualified = (schema: string, name: string) => `${quoteIdent(schema)}.${quoteIdent(name)}`;
 const columnList = (columns: string[]) => columns.map(quoteIdent).join(", ");
@@ -410,9 +413,17 @@ export async function replayChain(opts: {
   pgRestoreBin: string;
   psqlBin: string;
   commit: boolean;
+  /**
+   * 回放目标。现在只支持演练沙箱(一次性的库,工件里的 SQL 以恢复角色执行,和今天的全量演练一样):
+   * 往真实目标(托管恢复)回放要先有事务内对账、对工件语句的检查和最小权限角色(统一清单)
+   */
+  target: "sandbox";
   /** 调用方的截止或取消:触发时结束 psql,服务器回滚整笔事务(工件里的 SQL 可以先把 statement_timeout 关掉) */
   signal?: AbortSignal;
 }): Promise<{ tablesLoaded: number; rowsReplayed: number }> {
+  if (opts.target !== "sandbox") throw new Error("incremental replay only runs into a drill sandbox for now");
+  // 连接串里的 host / dbname / user / options 之类不能把回放带到调用方核对过的目标以外
+  assertNoHostOverride(opts.databaseUrl);
   // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
   const byteaOutput = sourceByteaOutput(opts.targetCatalog.sessionSettings);
   const catalog = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
@@ -455,11 +466,15 @@ export async function replayChain(opts: {
       // PG17 起才有 transaction_timeout;17+ 的目标上保留它(=0),角色或库设了非零值时长事务不会被中途杀掉
       return olderTarget ? withoutUnknownSettings(script) : script;
     };
-    async function step<T>(name: string, run: () => Promise<T>): Promise<T> {
+    // 开事务时的事务号:每一步结束都核对还在这笔事务里(工件里的 SQL 不能把它提交或回滚掉)
+    let openXid: string | undefined;
+    /** endsTransaction:最后的 COMMIT / ROLLBACK 这一步,事务本来就结束了,不核对事务号 */
+    async function step<T>(name: string, run: () => Promise<T>, endsTransaction = false): Promise<T> {
       try {
         throwIfInterrupted();
         const result = await run();
-        await barrier();
+        const xidNow = await barrier();
+        if (!endsTransaction && openXid !== undefined && xidNow !== openXid) throw new Error("the archive ended the replay transaction");
         return result;
       } catch (error) {
         // 调用方叫停时报它给的原因(截止、取消),不只说 psql 退出了
@@ -531,12 +546,14 @@ export async function replayChain(opts: {
           'views', array(select oid::int8 from pg_class where relkind = 'm'),
           'sequences', array(select oid::int8 from pg_class where relkind = 'S'),
           'oidFloor', 'pg_temp._bd_oid_floor'::regclass::oid::int8,
+          'xid', txid_current()::text,
           'session', json_build_object('pid', pg_backend_pid(), 'startedUs',
             (select (extract(epoch from backend_start) * 1000000)::int8::text from pg_stat_activity where pid = pg_backend_pid())))`)) as TargetIdentity & {
-          version: number; encoding: string; schemas: string[]; views: number[]; sequences: number[]; oidFloor: number;
+          version: number; encoding: string; schemas: string[]; views: number[]; sequences: number[]; oidFloor: number; xid: string;
           session: { pid: number; startedUs: string | null };
         };
         identity = { databaseOid: info.databaseOid, systemIdentifier: info.systemIdentifier };
+        openXid = info.xid;
         if (info.session.startedUs !== null) session = { pid: info.session.pid, startedUs: info.session.startedUs };
         olderTarget = info.version < 170000;
         if (Math.floor(info.version / 10000) !== Math.floor(opts.targetCatalog.serverVersionNum / 10000)) {
@@ -568,12 +585,9 @@ export async function replayChain(opts: {
           `SET bytea_output = ${literal(byteaOutput)};\n`);
       });
       // CHECK 在回放期间去掉、最后装回。定义不从目录(工件)的文本里取:直接读目标库里刚由结构快照(受 \restrict 保护)
-      // 建出来的约束,存进临时表,删和装都用服务端的动态 SQL,工件文本不进 psql。只有 pre-data 里内联的(已验证的)CHECK;
-      // 源库里 NOT VALID 的 CHECK 在 post-data 里,按归档原样以 NOT VALID 装上,不经过这里。
-      // CHECK 在回放期间去掉、最后装回。定义不从目录(工件)的文本里取:直接读目标库里刚由结构快照(受 \restrict 保护)
       // 建出来的约束,存进临时表,删和装都用服务端的动态 SQL,目录里的 CHECK 文本从不进 psql。
-      // 只处理目录里的表和 pre-data 里内联的已验证 CHECK;NOT VALID 的 CHECK 在 post-data 里,按归档原样装上。
-      // 托管恢复的目标库还有 Supabase 自己的表(auth、storage 等),范围必须限定在目录里的表。
+      // 只处理目录里的表和 pre-data 里内联的已验证 CHECK(源库里 NOT VALID 的在 post-data 里,按归档原样以 NOT VALID 装上);
+      // 目标库里还可能有别的表(托管项目里 Supabase 自己的 auth、storage 等),范围限定在目录里的表。
       await step("setting aside CHECK constraints", async () => {
         const tables = opts.targetCatalog.tables.map((table) => `${literal(qualified(table.schema, table.name))}::pg_catalog.regclass`);
         await send(`CREATE TEMP TABLE pg_temp._bd_checks ON COMMIT DROP AS
@@ -732,7 +746,8 @@ END $bd$;
       });
       await step("restoring sequences", async () => {
         const path = await opts.inputs.localPath(opts.sequencesRef, signal);
-        // 序列文件来自客户的桶:不把原文送进 psql,解析成 (序列名, bigint, bool) 后自己生成语句,格式不符就中止
+        // 序列文件来自客户的桶:先看大小再读进内存;不把原文送进 psql,解析成 (序列名, bigint, bool) 后自己生成语句,格式不符就中止
+        if ((await stat(path)).size > MAX_SEQUENCE_FILE_BYTES) throw new Error(`sequences.sql is larger than ${MAX_SEQUENCE_FILE_BYTES} bytes`);
         const records = parseSequenceFile(await readFile(path, "utf8"));
         // setval 不随回滚撤销:只许设置这次回放自己建出来的序列(pg_class 行由本事务写入),目标库原有的序列一个都不碰。
         // 回放目标必须独占(托管恢复的目标是新的空项目,演练沙箱每次一个):回放期间别的会话新建、又被工件改过目录行的序列,
@@ -765,9 +780,9 @@ END $bd$;
       if (opts.commit) {
         xid = await step("reading the replay transaction ID", () => query("select pg_current_xact_id()"));
         commitSent = true;
-        await step("committing the replay transaction", () => send("COMMIT;\n"));
+        await step("committing the replay transaction", () => send("COMMIT;\n"), true);
       } else {
-        await step("rolling back the replay transaction", () => send("ROLLBACK;\n"));
+        await step("rolling back the replay transaction", () => send("ROLLBACK;\n"), true);
       }
       psql.child.stdin.end();
       if ((await psql.closed).code !== 0) throw await psql.psqlError();

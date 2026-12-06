@@ -310,7 +310,7 @@ test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体�
     const databaseUrl = target.replace("postgres@", "postgres:replay-test@");
     await setupSource(src);
     const { sequenceNames, save, ...inputs } = await fixture(dir, src);
-    const opts = { ...inputs, databaseUrl, pgRestoreBin: pgRestore, psqlBin: psql, commit: true };
+    const opts = { ...inputs, databaseUrl, pgRestoreBin: pgRestore, psqlBin: psql, commit: true, target: "sandbox" };
     const assertEmpty = async () => assert.equal((await sql(target, `SELECT relname FROM pg_class
       WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','m','S','v')`)).trim(), "");
 
@@ -501,6 +501,22 @@ process.exitCode = restored.status;
       }
       await assertNoSideEffects();
     });
+    await t.test("恶意结构快照:结束回放事务的语句被发现,回放中止", async () => {
+      // 工件里的 COMMIT / ROLLBACK 会把回放事务结束掉,之后的语句不再在一笔事务里:每一步结束都核对事务号
+      const wrapper = join(dir, "pg-restore-commit.mjs");
+      await writeFile(wrapper, `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { encoding: "utf8", maxBuffer: 1 << 30 });
+let out = restored.stdout;
+if (args.includes("--section=pre-data")) out = out.replace(/^\\\\restrict \\S+$/m, (line) => line + "\\nCOMMIT;\\nBEGIN;");
+process.stdout.write(out);
+process.stderr.write(restored.stderr);
+process.exitCode = restored.status;
+`, { mode: 0o700 });
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper, commit: false }), /restoring pre-data: the archive ended the replay transaction/);
+      await assertNoSideEffects();
+    });
     await t.test("恶意结构快照:pg_restore 输出里夹带 \\! 元命令时被 \\restrict 拦下并中止", async () => {
       // 把元命令插在 pg_restore 自己的 \unrestrict 之前,模拟 CVE-2025-8714 那类工件:不靠我们去掉的包装行也要拦住
       const wrapper = join(dir, "pg-restore-evil.mjs");
@@ -618,7 +634,7 @@ test("计划里有按列哈希(.big)的点时,连库和下载之前就拒绝", a
   await assert.rejects(replayChain({
     plan, targetCatalog, inputs: { localPath: async (r) => { calls.push(r); throw new Error("downloaded"); } },
     schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
-    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false,
+    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox",
   }), /column-hash \(\.big\) files are not supported/);
   assert.deepEqual(calls, []);
 });
@@ -648,9 +664,23 @@ process.stdin.on("end", () => process.exit(0));
       plan: { tables: [] }, targetCatalog: { sessionSettings: JSON.stringify({ byteaOutput: "hex" }), tables: [] },
       inputs: { localPath: async () => { throw new Error("not reached"); } },
       schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
-      pgRestoreBin: "/nonexistent/pg_restore", psqlBin: fake, commit: false,
+      pgRestoreBin: "/nonexistent/pg_restore", psqlBin: fake, commit: false, target: "sandbox",
     }), /opening the replay transaction: a query reply is larger than \d+ characters/);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("回放只往演练沙箱里做,连接串里改目标的参数一律拒绝", async () => {
+  const ref = { key: "x", sha256: "a".repeat(64) };
+  const base = {
+    plan: { tables: [] }, targetCatalog: { sessionSettings: JSON.stringify({ byteaOutput: "hex" }), tables: [] },
+    inputs: { localPath: async () => { throw new Error("not reached"); } },
+    schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
+    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox",
+  };
+  await assert.rejects(replayChain({ ...base, target: "real" }), /only runs into a drill sandbox/);
+  for (const query of ["host=elsewhere", "hostaddr=10.0.0.1", "dbname=other", "user=other", "service=other", "servicefile=/tmp/x"]) {
+    await assert.rejects(replayChain({ ...base, databaseUrl: `postgresql://u:p@127.0.0.1:1/db?${query}` }), /override/, query);
   }
 });

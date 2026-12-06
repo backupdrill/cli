@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { runBackup } from "../dist/backup.js";
-import { sql, startPostgres } from "./auth-fixtures.js";
+import { SETUP, readableMemoryStore, sql, startPostgres } from "./auth-fixtures.js";
 
 const x = promisify(execFile);
 const realPgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
@@ -135,6 +135,44 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
         assert.ok(mem.files.get("dump.pgcustom").length > 0);
         assert.equal(manifest.dump.format, "custom");
       });
+
+      await t.test("with Auth on: the Auth dump imports the same caller snapshot", async () => {
+        await sql(url, SETUP);
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          // 快照之后注册的用户不在 Auth 备份里
+          await sql(url, "insert into auth.users (id, email) values ('55555555-5555-5555-5555-555555555555', 'late@example.test')");
+          const mem = readableMemoryStore();
+          const modes = [];
+          const manifest = await runBackup(
+            { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
+            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m) } },
+          );
+          assert.deepEqual(modes, ["snapshot"]);
+          assert.equal(manifest.auth.status, "included", JSON.stringify(manifest.auth));
+          assert.deepEqual(manifest.auth.rows, { users: 4, identities: 4 });
+          assert.ok(mem.files.get("auth.dump").length > 0);
+        } finally {
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+        }
+      });
+
+      await t.test("with Auth on: a snapshot that cannot be imported leaves Auth out and the main dump plain", async () => {
+        const mem = readableMemoryStore();
+        const modes = [];
+        const manifest = await runBackup(
+          { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
+          { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpMode: (m) => modes.push(m) } },
+        );
+        assert.deepEqual(modes, ["plain"]);
+        assert.ok(mem.files.get("dump.pgcustom").length > 0);
+        assert.notEqual(manifest.auth.status, "included", JSON.stringify(manifest.auth));
+        assert.equal(manifest.auth.reason, "snapshot_unavailable");
+      });
     } finally {
       for (const id of ids) await x("docker", ["rm", "-f", id]).catch(() => {});
     }
@@ -172,6 +210,21 @@ test("a tap that falls behind is cut off on its own; the dump keeps flowing", as
   drained.read(TAP_BUFFER_LIMIT);
   feedTap(drained, Buffer.alloc(1024));
   assert.ok(!drained.destroyed);
+});
+
+test("the tap gets its own bytes, and a malformed snapshot ID is refused before any work", async () => {
+  const { feedTap } = await import("../dist/backup.js");
+  const tap = new Readable({ read() {} });
+  const chunk = Buffer.from("dump bytes");
+  feedTap(tap, chunk);
+  tap.read().fill(0); // 消费者就地改了它读到的缓冲区
+  assert.equal(chunk.toString(), "dump bytes", "the uploaded bytes are not the tap's");
+  for (const snapshotId of ["", "not a snapshot", "00000003-0000000F-1; drop"]) {
+    await assert.rejects(
+      runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: "postgresql://u:p@127.0.0.1:1/db" }, { incremental: { snapshotId } }),
+      /exported snapshot ID/,
+    );
+  }
 });
 
 test("pgDumpConnection refuses URLs that would point pg_dump somewhere else", async () => {
