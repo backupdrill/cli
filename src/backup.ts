@@ -253,18 +253,29 @@ export const TAP_BUFFER_LIMIT = 64 * 1024 * 1024;
 
 /** 给一次主 dump 尝试开一个副本流;没有钩子时返回 undefined */
 function openTap(hooks: IncrementalHooks | undefined): Readable | undefined {
-  if (!hooks?.tap) return undefined;
-  // 只有可读端的缓冲:积压就是还没被读走的字节数,每个字节只算一次(PassThrough 的两端缓冲会把同一块算两次)
-  const copy = new Readable({ read() {} });
-  // 副本那一侧出错不能连累备份本身:错误只交给调用方自己的消费者
-  copy.on("error", () => {});
-  const fail = (error: unknown) => copy.destroy(error instanceof Error ? error : new Error(String(error)));
-  try {
-    // 类型是 void,但调用方传 async 函数 TS 也放行:返回的失败 Promise 必须在这里接住
-    Promise.resolve(hooks.tap(copy) as unknown).catch(fail);
-  } catch (error) {
-    fail(error);
-  }
+  let copy: Readable | undefined;
+  callHook(() => {
+    // 没有 tap 就不建副本;有 getter 时只读一次,再把 hooks 作为 this 调用
+    const tap = hooks?.tap;
+    if (!tap) return;
+    // 只有可读端的缓冲:积压就是还没被读走的字节数,每个字节只算一次(PassThrough 的两端缓冲会把同一块算两次)
+    copy = new Readable({ read() {} });
+    // 副本那一侧出错不能连累备份本身:错误只交给调用方自己的消费者
+    copy.on("error", () => {});
+    return Reflect.apply(tap, hooks, [copy]);
+  }, (error) => {
+    if (!copy) {
+      warnHookFailed(error);
+      return;
+    }
+    let failure: Error;
+    try {
+      failure = error instanceof Error ? error : new Error(String(error));
+    } catch {
+      failure = new Error(undefined, { cause: error });
+    }
+    copy.destroy(failure);
+  });
   return copy;
 }
 
@@ -278,20 +289,19 @@ export function feedTap(tap: Readable | undefined, chunk: Buffer): void {
   }
 }
 
-/** 调一个钩子回调;出错只记一句(和 onDumpMode 一样接住 async 回调的失败) */
-function callHook(run: (() => unknown) | undefined): void {
-  if (!run) return;
+/** 在同一处接住钩子 getter、同步回调和 async 回调的错误,以免打断备份 */
+function callHook(run: () => unknown, onError = warnHookFailed): void {
   try {
-    Promise.resolve(run()).catch((error: unknown) => warnHookFailed(error));
+    Promise.resolve(run()).catch(onError);
   } catch (error) {
-    warnHookFailed(error);
+    onError(error);
   }
 }
 
 /** 主 pg_dump 退出:通知读完了;没有别的进程还要用调用方的快照时,同时通知可以放掉快照 */
 function notifyDumpReadEnd(hooks: IncrementalHooks | undefined, releasable: Promise<void> = Promise.resolve()): void {
-  callHook(hooks?.onDumpReadEnd);
-  void releasable.then(() => callHook(hooks?.onSnapshotReleasable));
+  callHook(() => hooks?.onDumpReadEnd?.());
+  void releasable.then(() => callHook(() => hooks?.onSnapshotReleasable?.()));
 }
 
 /** 钩子回调出错只记一句;错误对象连转成字符串都会抛错(比如 Object.create(null))时用固定的说法,不能把错误传出去 */
@@ -307,13 +317,7 @@ function warnHookFailed(error: unknown): void {
 
 /** 通知调用方 dump 的模式;回调出错只记一句,不能打断备份和 Auth 的收尾 */
 function notifyDumpMode(hooks: IncrementalHooks | undefined, mode: "snapshot" | "plain"): void {
-  const warn = (error: unknown) => warnHookFailed(error);
-  try {
-    // 和 tap 一样:async 回调的失败 Promise 也要接住,否则未处理的 rejection 会让进程退出
-    Promise.resolve(hooks?.onDumpMode?.(mode) as unknown).catch(warn);
-  } catch (error) {
-    warn(error);
-  }
+  callHook(() => hooks?.onDumpMode?.(mode));
 }
 
 /**
