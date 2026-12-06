@@ -348,6 +348,17 @@ test("an included Auth section is checked as strictly as in v2", () => {
   const badPolicy = manifest();
   badPolicy.auth.policies[0].functionSchemas = [""];
   assertMalformed(parseIncrementalManifest, badPolicy, "auth.policies[0].functionSchemas[0]");
+  // MFA 人数:null(没法数)或非负整数都行,别的值拒绝
+  for (const count of [0, 3]) {
+    const counted = manifest();
+    counted.auth.mfaUsers = count;
+    assert.equal(parseIncrementalManifest(JSON.stringify(counted)).auth.mfaUsers, count);
+  }
+  for (const count of [-1, 1.5, "3"]) {
+    const bad = manifest();
+    bad.auth.mfaUsers = count;
+    assertMalformed(parseIncrementalManifest, bad, "auth.mfaUsers");
+  }
   // 其他状态照旧宽松:读端当作没有 Auth
   assert.equal(parseIncrementalManifest(JSON.stringify({ ...manifest(), auth: { status: "skipped", reason: "future-reason" } })).auth.status, "skipped");
 });

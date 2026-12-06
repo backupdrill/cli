@@ -482,15 +482,21 @@ test("the base catalog comes from the chain, must be the base's own, and must ag
   await refusal(consistent.plan(), "parent_mismatch", "not the base's catalog");
 });
 
-test("a v3 Storage location inside the project plans; one outside the project is refused", async () => {
-  const inside = makeChain(3, { changeManifest: (m, i) => {
-    if (i === 2) m.storage = { location: { base: `${root}/point-2` }, fileCount: 0, totalBytes: 0, files: [] };
-  } });
-  assert.equal((await inside.plan()).chain.length, 3);
-  const chain = makeChain(3, { changeManifest: (m, i) => {
-    if (i === 2) m.storage = { location: { base: "example/other/point-2" }, fileCount: 0, totalBytes: 0, files: [] };
-  } });
-  await refusal(chain.plan(), "parent_mismatch", "storage outside the trusted project");
+test("a v3 Storage location must be the target point's own directory", async () => {
+  const storageAt = (base) => (m, i) => {
+    if (i === 2) m.storage = { location: { base }, fileCount: 0, totalBytes: 0, files: [] };
+  };
+  // 目标点自己的发布目录
+  assert.equal((await makeChain(3, { changeManifest: storageAt(`${root}/point-2`) }).plan()).chain.length, 3);
+  // staging 里的目标:它已提交的 staging 目录,或它将来的发布目录
+  const staged = "2026-01-02T00-00-00-000Z";
+  for (const base of [`${root}/.incr/staging/${staged}-attempt-1/${staged}`, `${root}/${staged}`]) {
+    assert.equal((await makeChain(3, { staging: true, changeManifest: storageAt(base) }).plan()).chain.length, 3, base);
+  }
+  // 同一项目里别的点、项目目录本身、别的项目:都拒绝
+  for (const base of [`${root}/point-1`, root, `${root}/point-2/storage`, "example/other/point-2"]) {
+    await refusal(makeChain(3, { changeManifest: storageAt(base) }).plan(), "parent_mismatch", "storage is not in the target point's own directory");
+  }
 });
 
 test("a published point under a prefix that contains .incr/staging is not mistaken for a staged one", async () => {
