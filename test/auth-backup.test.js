@@ -164,7 +164,6 @@ test("RECOVERY.md: an Auth backup skipped for a non-plain schema name doesn't cl
     // 主 dump 带 auth schema:步骤照给,第 4 步开头如实说新项目自带 auth、撞表就回滚、CLI 会停,给联系方式
     assert.match(inDump, /This snapshot's schema list includes `auth`\. A new Supabase project already\n   has that schema, with tables of its own: if the dump creates any of those\n   tables again, the restore rolls back there\./);
     assert.match(inDump, /email\n   support@backupdrill\.com with the project name and the snapshot time\./);
-    assert.match(inDump, /`backupdrill restore` doesn't restore such a snapshot either/);
     assert.doesNotMatch(inDump, /backupdrill restore \\/, "CLI 命令照做必然被空目标检查拦下,不给");
     assert.doesNotMatch(inDump, /Auth users\/sessions/);
     assert.doesNotMatch(inDump, /the database dump contains/);

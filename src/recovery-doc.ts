@@ -132,13 +132,7 @@ function supabaseSchemaConflict(manifest: Manifest): string {
   return `   This snapshot's schema list includes ${names}. A new Supabase project already
    has ${conflicting.length === 1 ? "that schema" : "those schemas"}, with tables of its own: if the dump creates any of those
    tables again, the restore rolls back there. If that happens, email
-   support@backupdrill.com with the project name and the snapshot time.${
-     conflicting.includes("auth")
-       ? `
-   \`backupdrill restore\` doesn't restore such a snapshot either: it stops because the
-   new project's \`auth\` schema isn't empty.`
-       : ""
-   }
+   support@backupdrill.com with the project name and the snapshot time.
 
 `;
 }
