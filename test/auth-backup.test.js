@@ -441,7 +441,8 @@ test(
         const bad = await x("bash", ["-c", asWritten(generateBlock, targetUrl)], { cwd: broken }).catch((e) => e);
         assert.equal(/restore\.sql is complete/.test(bad.stdout ?? ""), false, "a failed generation must not say complete");
         assert.equal(existsSync(join(broken, "restore.sql")), false, "a failed generation leaves no restore.sql");
-        const generated = await x("bash", ["-c", asWritten(generateBlock, targetUrl)], { cwd: dir });
+        // 先把 umask 放宽成常见的 022:文件仍是 0600 才说明是手册里的 umask 077 起的作用,不是继承了测试进程的设置
+        const generated = await x("bash", ["-c", `umask 022\n${asWritten(generateBlock, targetUrl)}`], { cwd: dir });
         assert.match(generated.stdout, /restore\.sql is complete/);
         // restore.sql 里有密码哈希和数据:只有自己能读,不随系统默认 umask 变成 0644
         assert.equal(statSync(join(dir, "restore.sql")).mode & 0o777, 0o600);
