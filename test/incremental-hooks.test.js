@@ -249,28 +249,41 @@ exit $status
           await sql(url, "insert into auth.users (id, email) values ('55555555-5555-5555-5555-555555555555', 'late@example.test')");
           const mem = readableMemoryStore();
           const modes = [];
-          // Auth 的 pg_dump 晚 1.5 秒才起步(主 dump 早就读完了):通知要等它导入快照之后才来。
-          // 收到通知就放掉快照——等得不够的话,Auth 导入快照会失败
+          // Auth 的 pg_dump 等测试放行才起步:主 dump 读完的通知要先到(不等 Auth),
+          // "可以放掉快照"的通知要等 Auth 导入快照之后才到;收到它就放掉快照,Auth 照样备上
           const wrapDir = mkdtempSync(join(tmpdir(), "bd-incr-auth-late-"));
+          const gate = join(wrapDir, "go");
           const wrapper = join(wrapDir, "pg_dump");
           writeFileSync(wrapper, `#!/bin/sh
-case "$*" in *--table=auth.*) sleep 1.5;; esac
+case "$*" in *--table=auth.*) while [ ! -e ${JSON.stringify(gate)} ]; do sleep 0.05; done;; esac
 exec ${JSON.stringify(realPgDump)} "$@"
 `, { mode: 0o700 });
           const previous = process.env.BACKUPDRILL_PG_DUMP;
           process.env.BACKUPDRILL_PG_DUMP = wrapper;
+          const events = [];
+          let released;
           let manifest;
           try {
             manifest = await runBackup(
               { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
               { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m),
-                onDumpReadEnd: () => coordinator.query("rollback") } },
+                onDumpReadEnd: () => {
+                  events.push("read end");
+                  // 主 dump 读完时 Auth 还没起步:这时还不能放快照;放行 Auth
+                  writeFileSync(gate, "");
+                },
+                onSnapshotReleasable: () => {
+                  events.push("releasable");
+                  released = coordinator.query("rollback");
+                } } },
             );
           } finally {
             if (previous === undefined) delete process.env.BACKUPDRILL_PG_DUMP;
             else process.env.BACKUPDRILL_PG_DUMP = previous;
             rmSync(wrapDir, { recursive: true, force: true });
           }
+          assert.deepEqual(events, ["read end", "releasable"]);
+          await released; // 快照确实在备份过程中放掉了
           assert.deepEqual(modes, ["snapshot"]);
           assert.equal(manifest.auth.status, "included", JSON.stringify(manifest.auth));
           assert.deepEqual(manifest.auth.rows, { users: 4, identities: 4 });

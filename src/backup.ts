@@ -236,12 +236,16 @@ export interface IncrementalHooks {
   /** 主 dump 最终导入了这个快照(snapshot),还是回退成了普通导出(plain,这份全量不能入链,PRD §3.2) */
   onDumpMode?: (mode: "snapshot" | "plain") => void;
   /**
-   * 主 dump 的 pg_dump 进程退出了(开了 Auth 时,Auth dump 也已经导入快照或结束):这次尝试不再需要调用方的快照。
-   * 调用方据此叫停还没读完的旁路读取、放掉自己持有的快照(PRD §3.10:只在全量自己的读窗口里读)。
-   * 之后引擎还有上传、Storage 同步,也还会连源库做几条轻量的核对(结构名单、授权),这些不用调用方的快照。
-   * 每次尝试都调一次;回调出错只记一句,不影响备份
+   * 主 dump 的 pg_dump 进程退出了:全量对源库的整表读取结束。调用方据此叫停还没读完的旁路读取
+   * (PRD §3.10:只在全量自己的读窗口里读)。之后引擎还有上传、Storage 同步,也还会连源库做几条轻量的核对
+   * (结构名单、授权)。每次尝试都调一次;回调出错只记一句,不影响备份
    */
   onDumpReadEnd?: () => void;
+  /**
+   * 引擎不再需要调用方的快照了:主 pg_dump 已退出,开了 Auth 时 Auth dump 也已导入快照或结束。
+   * 调用方这时才可以放掉自己持有的快照(早放会让还没起步的 Auth dump 导入失败)。每次尝试都调一次;回调出错只记一句
+   */
+  onSnapshotReleasable?: () => void;
 }
 
 /** 副本流最多积压这么多字节;调用方的解析掉队时宁可丢掉副本,也不能让 worker 内存跟着整份 dump 涨 */
@@ -274,14 +278,20 @@ export function feedTap(tap: Readable | undefined, chunk: Buffer): void {
   }
 }
 
-/** 通知调用方主 dump 读完了源库;回调出错只记一句(和 onDumpMode 一样接住 async 回调的失败) */
-function notifyDumpReadEnd(hooks: IncrementalHooks | undefined): void {
-  const warn = (error: unknown) => warnHookFailed(error);
+/** 调一个钩子回调;出错只记一句(和 onDumpMode 一样接住 async 回调的失败) */
+function callHook(run: (() => unknown) | undefined): void {
+  if (!run) return;
   try {
-    Promise.resolve(hooks?.onDumpReadEnd?.() as unknown).catch(warn);
+    Promise.resolve(run()).catch((error: unknown) => warnHookFailed(error));
   } catch (error) {
-    warn(error);
+    warnHookFailed(error);
   }
+}
+
+/** 主 pg_dump 退出:通知读完了;没有别的进程还要用调用方的快照时,同时通知可以放掉快照 */
+function notifyDumpReadEnd(hooks: IncrementalHooks | undefined, releasable: Promise<void> = Promise.resolve()): void {
+  callHook(hooks?.onDumpReadEnd);
+  void releasable.then(() => callHook(hooks?.onSnapshotReleasable));
 }
 
 /** 钩子回调出错只记一句;错误对象连转成字符串都会抛错(比如 Object.create(null))时用固定的说法,不能把错误传出去 */
@@ -687,8 +697,8 @@ async function dumpWithAuth(
       args: mainDumpArgs(config.schemas, shared.id),
       upload: (body) => writer.uploadDump(body, relationBytes),
       tap: openTap(hooks),
-      // Auth dump 也导入同一个快照:它导入了(第一个字节到了)或已经结束,调用方才可以放掉快照
-      onReadEnd: () => void authStartedP.then(() => notifyDumpReadEnd(hooks)),
+      // 读完的通知立刻发;Auth dump 也导入同一个快照:它导入了(第一个字节到了)或已经结束,才通知可以放掉快照
+      onReadEnd: () => notifyDumpReadEnd(hooks, authStartedP),
       onFirstByte: () => {
         mainStarted = true;
         clearTimeout(mainStartWatchdog);
