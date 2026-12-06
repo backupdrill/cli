@@ -829,7 +829,9 @@ ${
     : "  - no extensions recorded"
 }
 - **Storage files**: ${
-    storage
+    source.kind === "drive"
+      ? "none. Google Drive backups contain the database only."
+      : storage
       ? storage.partial
         ? `copied ${storage.partial.copied} of ${storage.partial.total} files (${mb(storage.totalBytes)} MB) to ${storageLocation}. ` +
           `See manifest.json for file checksums and \`storage.partial\` for skip counts by reason`

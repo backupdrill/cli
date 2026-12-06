@@ -295,3 +295,27 @@ test("schema 名单:2.12.1 之前是模式(\"auth\"、AUTH 都算 auth),之后�
   assert.ok(wildcard.includes("look for `POLICY` entries on `storage.objects`"));
   assert.doesNotMatch(wildcard, /Storage access policies, secret values/);
 });
+test("renderRunbook:带 Auth 的快照在 Google Drive 里写文件夹里的文件名,单事务脚本和桶的同一份", async () => {
+  const { renderRunbook, authRecoveryText } = await import("../dist/recovery-doc.js");
+  const withAuth = {
+    ...manifest,
+    storage: null,
+    auth: {
+      status: "included",
+      dump: { key: "backupdrill/demo/s/auth.dump", format: "custom", bytes: 10, sha256: "y" },
+      rows: { users: 1, identities: 1 },
+      passwordHashes: { none: 1, portable: 0, encrypted: 0, unrecognized: 0 },
+      anonymousUsers: 0,
+      ssoUsers: 0,
+      mfaUsers: 0,
+      triggers: [],
+      policies: [],
+    },
+  };
+  const drive = renderRunbook(withAuth, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "drive", folderPath: "f" } });
+  const folder = authRecoveryText(withAuth, { kind: "folder", name: "Google Drive folder" });
+  assert.ok(drive.includes(folder.included.restoreSteps));
+  assert.ok(drive.includes("3. Download `dump.pgcustom` and `auth.dump` from this\n   Google Drive folder"));
+  assert.doesNotMatch(drive, /backupdrill restore/);
+});
+
