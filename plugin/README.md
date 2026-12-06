@@ -13,7 +13,7 @@ The agent runs every command as `npx -y backupdrill@2.14.1`, so the CLI version 
 
 - A shell the agent can use, such as Claude Code. In a chat with no terminal, the agent can explain the commands but not run them.
 - Node.js 20 or newer.
-- `pg_dump` and `pg_restore` version 17, which handle Supabase's Postgres 15 to 17. On macOS: `brew install libpq@17` (plain `libpq` is now 18, whose dumps can contain SQL that Postgres 17 rejects).
+- `pg_dump` and `pg_restore` version 17, at least 17.12, which handle Supabase's Postgres 15 to 17. On macOS: `brew install libpq@17` (plain `libpq` is now 18, whose dumps can contain SQL that Postgres 17 rejects).
 - Docker, for `drill`.
 - A bucket on AWS S3, Cloudflare R2 or Backblaze B2, with a key that can list, read and write objects in it.
 
