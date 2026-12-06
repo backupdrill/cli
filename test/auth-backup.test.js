@@ -404,6 +404,8 @@ test(
         const restoreBlock = blocks.find((b) => b.includes("psql -X --single-transaction -v ON_ERROR_STOP=1"));
         assert.ok(certBlock && generateBlock && restoreBlock, step4);
         assert.ok(step4.indexOf(certBlock) < step4.indexOf(generateBlock), "证书在第一个连目标的块之前");
+        assert.doesNotMatch(generateBlock, /(?<!\/)database\.list/, "Auth 流程只用临时目录里的清单,不碰当前目录的 database.list");
+        assert.ok(generateBlock.includes('-L "$work/database.list"'));
         // 目标 = 一个新项目:平台建好的空 auth 两张表,public 是空的
         await sql(admin, "create database target");
         const targetUrl = `postgresql://postgres:pw@127.0.0.1:${port}/target`;

@@ -99,7 +99,7 @@ function databaseListLines(writeDatabaseList = true): string[] {
   return [
     "  work=$(mktemp -d backupdrill-restore.XXXXXX)",
     "  trap 'rm -rf \"$work\"' EXIT",
-    "  rm -f database.list",
+    ...(writeDatabaseList ? ["  rm -f database.list"] : []),
     ...READ_TARGET_PASSWORD.map((line) => `  ${line}`),
     '  pg_restore -l dump.pgcustom > "$work/full.list"',
     "  schema_entry='^[0-9]+; [0-9]+ [0-9]+ SCHEMA - '",
@@ -428,8 +428,10 @@ never have one. If PostgreSQL rejects \`NOT VALID\` on a partitioned table, leav
 that key out until every row points to an existing user.
 The CLI command under "Easiest path" below, run with \`--dry-run\` added (it needs
 \`--database\` and the target connection string), checks those keys against the
-new project: for each key PostgreSQL would check, it reports how many rows point
-at users the new project doesn't have, and it names any check it couldn't finish.
+new project: look for \`references outside the backup\` in its output. It reports
+missing \`auth.users\` references for the keys PostgreSQL checks during the
+restore, with row counts where it has them, and warns about checks it couldn't
+complete.
 Triggers on \`auth.users\` aren't in this snapshot either; recreate them afterwards.
 `
 }`;

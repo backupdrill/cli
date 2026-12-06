@@ -164,6 +164,7 @@ test("手册:只备 public 时写明先搬 auth.users;转储自带 auth 时不�
   // 预检要带 --database 才查数据库:指向带 --database 的那条 CLI 命令,不再写一条不带的
   assert.ok(doc.includes("run with `--dry-run` added (it needs\n`--database` and the target connection string)"));
   assert.doesNotMatch(doc, /backupdrill restore --dry-run/);
+  assert.ok(doc.includes("look for `references outside the backup` in its output"), "指给读者 dry-run 输出里该看哪一行");
   // 只认 auth.users 本身(带不带引号都认),不会连 auth.users_archive 一起找出来;-B1 带出表名
   assert.ok(doc.includes(`pg_restore --section=post-data -f - dump.pgcustom | grep -B1 -E 'REFERENCES "?auth"?\\."?users"?\\('`));
   // 旧项目和用户都没了:删掉对应的 FK CONSTRAINT 行也能把数据恢复出来

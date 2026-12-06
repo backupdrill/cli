@@ -365,7 +365,7 @@ A drill of such a snapshot can't catch this. Its sandbox has no `auth.users` at 
 ✗ references outside the backup: public.profiles → auth.users (profiles_id_fkey): 200 of 200 row(s) point at auth.users rows the target doesn't have
 ```
 
-While that check fails, no snapshot data is written. Copy the users into the new project first, then run the restore. While the old project is still reachable, the Postgres tools can do it. Use the Session pooler string of each project, save `supabase-ca.crt` as shown under the manual restore above. When the terminal pauses, type the old project's database password and press Enter, then the new project's (nothing shows while you type, and the passwords stay out of your shell history):
+While that check fails, no snapshot data is written. Copy the users into the new project first, then run the restore. While the old project is still reachable, the Postgres tools can do it. Use the Session pooler string of each project and save `supabase-ca.crt` as shown under the manual restore above. When the terminal pauses, type the old project's database password and press Enter, then the new project's (nothing shows while you type, and the passwords stay out of your shell history):
 
 ```bash
 read -rs OLD_PW; read -rs NEW_PW
