@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { deleteBucketSql, parseCatalog, parseDigests, planRestore, replayChain } from "../dist/lib.js";
 import { MAX_COPY_HEADER } from "../dist/dump-sql.js";
-import { addedConstraints, extractCopyBlocks, parseConstraintComment, parseSequenceFile, parseTocLine, reconcileSql, ReplayError, sequenceGuardSql } from "../dist/incr/replay.js";
+import { addedConstraints, commentTarget, createdObjects, extractCopyBlocks, parseConstraintComment, parseSequenceFile, parseTocLine, reconcileSql, sequenceGuardSql } from "../dist/incr/replay.js";
 import { pgRestoreOutput, quoteIdent } from "../dist/restore-engine.js";
 
 test("删除桶 SQL 与 worker 的文本契约一致", () => {
@@ -38,6 +38,29 @@ test("TOC 区分数据、主键候选、外键和独立 CHECK,保留含空格的
   for (const [line, id, oid, type, description] of entries) {
     assert.deepEqual(parseTocLine(line), { line, id, oid, type, description });
   }
+});
+
+test("跳过的索引、触发器、策略、规则都认得出,它们的注释跟着跳过", () => {
+  const created = createdObjects([
+    "CREATE INDEX profiles_auth_idx ON public.profiles USING btree (auth.valid((handle)::text));",
+    'CREATE UNIQUE INDEX "Odd idx" ON ONLY "My Schema".t USING btree (x);',
+    "CREATE TRIGGER audit AFTER INSERT OR UPDATE ON public.profiles FOR EACH ROW EXECUTE FUNCTION auth.audit();",
+    'CREATE POLICY "owner only" ON public.profiles TO authenticated USING ((auth.uid() = id));',
+    "CREATE RULE keep AS\n    ON DELETE TO public.profiles DO INSTEAD NOTHING;",
+  ].join("\n"));
+  assert.deepEqual(created, [
+    "index\0public\0profiles_auth_idx", "index\0My Schema\0Odd idx",
+    "trigger\0public\0profiles\0audit", "policy\0public\0profiles\0owner only", "rule\0public\0profiles\0keep",
+  ]);
+  for (const [comment, target] of [
+    ["COMMENT ON INDEX public.profiles_auth_idx IS 'x';\n", "index\0public\0profiles_auth_idx"],
+    ["COMMENT ON TRIGGER audit ON public.profiles IS 'x';\n", "trigger\0public\0profiles\0audit"],
+    ['COMMENT ON POLICY "owner only" ON public.profiles IS NULL;\n', "policy\0public\0profiles\0owner only"],
+    ["COMMENT ON RULE keep ON public.profiles IS E'a\\nb';\n", "rule\0public\0profiles\0keep"],
+    ["COMMENT ON CONSTRAINT c ON public.profiles IS 'x';\n", "table\0public\0profiles\0c"],
+    ["COMMENT ON INDEX public.i IS 'x';\nSELECT 1;", null],
+    ["COMMENT ON TABLE public.profiles IS 'x';\n", null],
+  ]) assert.equal(commentTarget(comment), target, comment);
 });
 
 test("跳过的 post-data 条目里加的表约束(外键、CHECK、唯一)都认得出,约束注释跟着跳过", () => {
@@ -335,7 +358,9 @@ async function fixture(dir, url) {
   const manifest = {
     schemaVersion: 3, kind: "incremental", database: {
       schemas: ["public"], tableCount: tables.length, grants: [],
-      extensions: ["citext", "ltree"].map((name) => ({ name, version: "1.0", schema: "extensions" })),
+      // 和 worker 写端一样记源库装着的版本
+      extensions: JSON.parse(await sql(url, `SELECT json_agg(json_build_object('name', extname, 'version', extversion, 'schema', 'extensions')
+        ORDER BY extname) FROM pg_extension WHERE extname IN ('citext', 'ltree')`)),
     },
     chain: { chainId, depth: 1, cursor: "20", snapshotXmax: "21", source, namespace, hashVersion: 1,
       formats: { digests: "decimal-string-v1" }, parent: { ...base, cursor: "10" }, base: { ...base, catalog: baseCatalogRef },
@@ -414,7 +439,7 @@ test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体�
     await setupSource(src);
     const { reconcile, sequenceNames, save, dumpSchema, ...inputs } = await fixture(dir, src);
     const opts = { ...inputs, databaseUrl, pgRestoreBin: pgRestore, psqlBin: psql, commit: true, target: "sandbox" };
-    const replayResult = { tablesLoaded: 9, rowsReplayed: 12, expectedSkips: 2, unavailableExtensions: [], reconciled: false };
+    const replayResult = { tablesLoaded: 9, rowsReplayed: 12, expectedSkips: 2, unavailableExtensions: [], extensionsAtOtherVersions: [], reconciled: false };
     const assertEmpty = async () => assert.equal((await sql(target, `SELECT relname FROM pg_class
       WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','m','S','v')`)).trim(), "");
 
@@ -741,6 +766,18 @@ process.exitCode = restored.status;
       }
       await assertNoSideEffects();
     });
+    await t.test("调用 auth 函数的表达式索引在沙箱里按预期缺席跳过,它的注释跟着跳过", async () => {
+      await sql(src, `CREATE FUNCTION auth.valid(value text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+        CREATE INDEX profiles_auth_idx ON public.profiles (auth.valid(handle::text));
+        COMMENT ON INDEX public.profiles_auth_idx IS 'checked by auth';`);
+      try {
+        const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-index-comment.pgcustom`);
+        assert.deepEqual(await replayChain({ ...opts, schemaRef, commit: false }), { ...replayResult, expectedSkips: replayResult.expectedSkips + 2 });
+        await assertEmpty();
+      } finally {
+        await sql(src, "DROP INDEX public.profiles_auth_idx; DROP FUNCTION auth.valid(text);");
+      }
+    });
     await t.test("调用 auth 函数的域约束在沙箱里按预期缺席跳过,它的约束注释跟着跳过", async () => {
       await sql(src, `CREATE FUNCTION auth.valid(value text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
         CREATE DOMAIN public.handle AS text;
@@ -794,15 +831,20 @@ process.exitCode = restored.status;
       assert.deepEqual(await replayChain({ ...opts, database, commit: false }),
         { ...replayResult, unavailableExtensions: [missing.name] });
       await assertEmpty();
+      // 沙箱没有源库记的那个版本:退回默认版本装上,并记下来
+      const otherVersion = { ...opts.database, extensions: opts.database.extensions.map((e) => (e.name === "citext" ? { ...e, version: "0.0.1" } : e)) };
+      assert.deepEqual(await replayChain({ ...opts, database: otherVersion, commit: false }),
+        { ...replayResult, extensionsAtOtherVersions: ["citext"] });
+      await assertEmpty();
     });
     await t.test("扩展装不上、之后又失败时,报错带上装不上的扩展名单", async () => {
       const missing = { name: "missing_extension", schema: "unused extensions" };
       const database = { ...opts.database, extensions: [missing, ...opts.database.extensions] };
       const bad = structuredClone(reconcile);
       Object.values(Object.values(bad.tables)[0].buckets)[0].pk1 += 1n;
+      // 名单挂在原错误上当诊断信息,错误本身(这里是对账不符)不变
       await assert.rejects(replayChain({ ...opts, database, reconcile: bad, commit: false }), (error) =>
-        error instanceof ReplayError && JSON.stringify(error.unavailableExtensions) === JSON.stringify([missing.name]) &&
-        /bucket\(s\) differ \(the drill sandbox could not install: missing_extension\)$/.test(error.message));
+        JSON.stringify(error.unavailableExtensions) === JSON.stringify([missing.name]) && /1 bucket\(s\) differ$/.test(error.message));
       await assertEmpty();
     });
     await t.test("桶摘要不符时回滚 commit=true 的回放", async () => {

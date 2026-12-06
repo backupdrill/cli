@@ -25,18 +25,11 @@ export interface ReplayInputs {
   localPath(ref: { key: string; sha256: string | null }, signal?: AbortSignal): Promise<string>;
 }
 
-/** 回放失败,且沙箱里有扩展没装上(名单也在消息里):调用方据此把失败归到沙箱缺扩展 */
-export class ReplayError extends Error {
-  constructor(message: string, readonly unavailableExtensions: string[], options?: ErrorOptions) {
-    super(message, options);
-  }
-}
-
 export interface ReplayDatabase {
   /** 目标点 manifest 的 database.schemas,供沙箱判断哪些托管对象允许缺席 */
   schemas: string[];
   /** 目标点 manifest 的 database.extensions,供沙箱预装扩展 */
-  extensions: Array<Pick<ExtensionInfo, "name" | "schema">>;
+  extensions: Array<Pick<ExtensionInfo, "name" | "schema"> & { version?: string }>;
 }
 
 interface TocEntry {
@@ -530,6 +523,46 @@ export function addedConstraints(script: string): string[] {
 }
 
 /** 约束注释所属的对象:表约束(on: "table")或域约束(on: "domain") */
+const CREATED_INDEX = new RegExp(String.raw`^CREATE (?:UNIQUE )?INDEX (${IDENT}) ON (?:ONLY )?(${IDENT})\.(${IDENT}) `, "gm");
+const CREATED_ON_TABLE = new RegExp(
+  String.raw`^CREATE (?:(CONSTRAINT )?TRIGGER (${IDENT}) [^;]*? ON (${IDENT})\.(${IDENT}) |POLICY (${IDENT}) ON (${IDENT})\.(${IDENT})|RULE (${IDENT}) AS\n    ON [A-Z]+ TO (${IDENT})\.(${IDENT}))`, "gm",
+);
+
+/**
+ * 一条 post-data 条目建的对象(索引、触发器、策略、规则、表约束、域约束),写成和注释目标同一种键:
+ * 这条条目在沙箱里按预期缺席跳过时,它们的注释也跟着跳过(注释在 post-data 和约束注释里都可能出现)
+ */
+export function createdObjects(script: string): string[] {
+  const u = unquoteIdent;
+  return [
+    ...addedConstraints(script),
+    ...[...script.matchAll(CREATED_INDEX)].map(([, name, schema]) => ["index", u(schema), u(name)].join("\0")),
+    ...[...script.matchAll(CREATED_ON_TABLE)].map((m) => {
+      if (m[2]) return ["trigger", u(m[3]), u(m[4]), u(m[2])].join("\0");
+      if (m[5]) return ["policy", u(m[6]), u(m[7]), u(m[5])].join("\0");
+      return ["rule", u(m[9]), u(m[10]), u(m[8])].join("\0");
+    }),
+  ];
+}
+
+const LITERAL = String.raw`(?:'[^']*(?:''[^']*)*'|E'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*'|NULL)`;
+const COMMENT_TAIL = String.raw` IS ${LITERAL};(?:\n(?:--[^\r\n]*)?)*$`;
+const OBJECT_COMMENT = new RegExp(String.raw`^COMMENT ON (?:INDEX (${IDENT})\.(${IDENT})|(TRIGGER|POLICY|RULE) (${IDENT}) ON (${IDENT})\.(${IDENT}))` + COMMENT_TAIL);
+
+/** 一条只含一个对象注释的归档脚本注释的是哪个对象(和 createdObjects 同一种键);认不出就是 null,照常严格执行 */
+export function commentTarget(script: string): string | null {
+  const lines = script.split("\n");
+  const start = lines.findIndex((line) => line.includes("\r") || !isPrologueLine(line));
+  if (start === -1) return null;
+  const constraint = parseConstraintComment(script);
+  if (constraint) return constraintKey(constraint.on, constraint.schema, constraint.name, constraint.constraint);
+  const m = OBJECT_COMMENT.exec(lines.slice(start).join("\n"));
+  if (!m) return null;
+  const u = unquoteIdent;
+  if (m[1]) return ["index", u(m[1]), u(m[2])].join("\0");
+  return [m[3].toLowerCase(), u(m[5]), u(m[6]), u(m[4])].join("\0");
+}
+
 export function parseConstraintComment(script: string): { on: "table" | "domain"; schema: string; name: string; constraint: string } | null {
   // 单条归档脚本的正文必须只有这条 COMMENT,否则不能根据一个匹配的行跳过整条目。
   const lines = script.split("\n");
@@ -548,9 +581,10 @@ function validateReplayDatabase(database: ReplayDatabase): void {
   }
   const extensionName = (value: unknown) => name(value) && Buffer.byteLength(value, "utf8") <= MAX_IDENTIFIER_BYTES;
   if (!Array.isArray(database.extensions) || !Array.from(database.extensions).every(
-    (extension) => extensionName(extension?.name) && extensionName(extension?.schema),
+    (extension) => extensionName(extension?.name) && extensionName(extension?.schema) &&
+      (extension.version === undefined || (name(extension.version) && extension.version.length <= 64)),
   )) {
-    throw new Error(`database.extensions must contain nonempty names and schemas of at most ${MAX_IDENTIFIER_BYTES} bytes`);
+    throw new Error(`database.extensions must contain nonempty names and schemas of at most ${MAX_IDENTIFIER_BYTES} bytes, and short versions`);
   }
 }
 
@@ -593,8 +627,12 @@ export function reconcileSql(table: Pick<CatalogTable, "schema" | "name" | "pkCo
       pg_catalog.sum(${hash(1)}::pg_catalog.numeric)::pg_catalog.text as pk1,
       pg_catalog.sum(${hash(3)}::pg_catalog.numeric)::pg_catalog.text as pk2
     from only ${qualified(table.schema, table.name)} t group by ${bucket}
+    limit ${MAX_RECONCILE_BUCKETS + 1}
   ) sums`;
 }
+
+/** 写端一张表最多 65,536 个删除桶(int_shift20 的上限,md5 是 4,096):回放出来的桶比这还多,不必聚合完就知道对不上 */
+export const MAX_RECONCILE_BUCKETS = 65_536;
 
 /**
  * 序列核对:sequencesRegclasses 里有几条不是这次回放建的(目录行不由本事务写入、OID 不大于开事务时的下限、或者是开事务时就有的)。
@@ -618,6 +656,7 @@ async function reconcileTables(
     let actualRows = 0n;
     if (table.pkColumns?.length) {
       const buckets = JSON.parse(await query(reconcileSql(table))) as Array<[string, string, string, string]>;
+      if (buckets.length > MAX_RECONCILE_BUCKETS) return `${context}: more than ${MAX_RECONCILE_BUCKETS} buckets`;
       const expected = new Map(Object.entries(reconcile.tables[String(table.oid)].buckets));
       let differences = 0;
       for (const [b, n, pk1, pk2] of buckets) {
@@ -684,6 +723,8 @@ export async function replayChain(opts: {
   expectedSkips: number;
   /** 沙箱未能安装的扩展名 */
   unavailableExtensions: string[];
+  /** 沙箱里没有源库记的那个版本、装成了默认版本的扩展 */
+  extensionsAtOtherVersions: string[];
   /** 提供 reconcile 且对账通过时为 true */
   reconciled: boolean;
 }> {
@@ -826,7 +867,10 @@ export async function replayChain(opts: {
       }
     }
 
-    const result = { tablesLoaded: 0, rowsReplayed: 0, expectedSkips: 0, unavailableExtensions: [] as string[], reconciled: false };
+    const result = {
+      tablesLoaded: 0, rowsReplayed: 0, expectedSkips: 0, unavailableExtensions: [] as string[], extensionsAtOtherVersions: [] as string[],
+      reconciled: false,
+    };
     let xid: string | undefined;
     let identity: TargetIdentity | undefined;
     let session: ServerSession | undefined;
@@ -868,19 +912,32 @@ export async function replayChain(opts: {
       });
       await step("preparing the drill sandbox", async () => {
         if (database.extensions.length) {
-          await send("CREATE TEMP TABLE pg_temp._bd_unavailable_extensions (ordinal integer, name text) ON COMMIT DROP;\n");
-          for (const [ordinal, { name, schema }] of database.extensions.entries()) {
+          await send("CREATE TEMP TABLE pg_temp._bd_extensions (ordinal integer, name text, outcome text) ON COMMIT DROP;\n");
+          for (const [ordinal, { name, schema, version }] of database.extensions.entries()) {
             // 扩展各用一个子事务,装不上时外层回放仍可继续。标识符由服务端引用,manifest 里的值只作为字面量传入。
+            // 先按源库记的版本装;沙箱没有这个版本时退回默认版本并记下(全量演练也是按名字装默认版本,
+            // 版本差异真影响数据时,调用方的逐行核对会对不上)
+            const exact = version === undefined ? "" : `
+              BEGIN
+                EXECUTE pg_catalog.format('CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I VERSION %L CASCADE', ${literal(name)}, ${literal(schema)}, ${literal(version)});
+                RETURN;
+              EXCEPTION WHEN others THEN
+                INSERT INTO pg_temp._bd_extensions VALUES (${ordinal}, ${literal(name)}, 'other version');
+              END;`;
             await send(`DO ${literal(`BEGIN
-              EXECUTE pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', ${literal(schema)});
+              EXECUTE pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', ${literal(schema)});${exact}
               EXECUTE pg_catalog.format('CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I CASCADE', ${literal(name)}, ${literal(schema)});
             EXCEPTION WHEN others THEN
-              INSERT INTO pg_temp._bd_unavailable_extensions VALUES (${ordinal}, ${literal(name)});
+              INSERT INTO pg_temp._bd_extensions VALUES (${ordinal}, ${literal(name)}, 'unavailable');
             END;`)};\n`);
           }
-          result.unavailableExtensions = JSON.parse(await query(
-            "select coalesce(json_agg(name order by ordinal), '[]') from pg_temp._bd_unavailable_extensions",
-          )) as string[];
+          const outcomes = JSON.parse(await query(
+            "select coalesce(pg_catalog.json_agg(pg_catalog.json_build_array(name, outcome) order by ordinal), '[]') from pg_temp._bd_extensions",
+          )) as Array<[string, string]>;
+          result.unavailableExtensions = outcomes.filter(([, outcome]) => outcome === "unavailable").map(([name]) => name);
+          // 装不上的那条前面也可能记过"别的版本",以装不上为准
+          result.extensionsAtOtherVersions = outcomes
+            .filter(([name, outcome]) => outcome === "other version" && !result.unavailableExtensions.includes(name)).map(([name]) => name);
         }
         await send(sandboxShimSql({ authFunctions: !database.schemas.includes("auth") }) + "\n");
       });
@@ -1028,8 +1085,9 @@ END $bd$;
         }
       }
 
-      // 沙箱里按预期缺席跳过的表约束(外键、CHECK、唯一……):它们的约束注释也跟着跳过
-      const skippedConstraints = new Set<string>();
+      // 沙箱里按预期缺席跳过的 post-data 对象(约束、索引、触发器、策略、规则):它们的注释也跟着跳过
+      const skippedObjects = new Set<string>();
+      const postComments: TocEntry[] = [];
       const foreignKeys = await step("restoring remaining post-data", async () => {
         const entries = schema.post.filter((entry) => entry.type === "FK CONSTRAINT");
         const defs = parseForeignKeys(await ddl(schema.path, entries));
@@ -1041,12 +1099,17 @@ END $bd$;
           return true;
         }) : [];
         await send("CREATE TEMP TABLE pg_temp._bd_post_skips (entry_id integer, state text, message text) ON COMMIT DROP;\n");
-        const constraintsOf = new Map<number, string[]>();
+        const objectsOf = new Map<number, string[]>();
         // 一条失败会中止同一个 EXECUTE 里的剩余语句,所以像全量演练的 pg_restore 一样逐条目继续。
+        // 注释放到最后:注释的对象可能在沙箱里按预期缺席跳过了,要等知道跳过了哪些再执行
         for (const entry of schema.post) {
           if (removed.has(entry.id)) continue;
+          if (entry.type === "COMMENT") {
+            postComments.push(entry);
+            continue;
+          }
           const script = await ddl(schema.path, [entry], ["--section=post-data"]);
-          if (entry.type.endsWith("CONSTRAINT")) constraintsOf.set(entry.id, addedConstraints(script));
+          objectsOf.set(entry.id, createdObjects(script));
           await send(guarded(script, entry.id));
         }
         const skips = JSON.parse(await query(
@@ -1056,7 +1119,7 @@ END $bd$;
         for (const [id, message] of skips) {
           if (!allowed.test(message)) throw new Error(`post-data: ${message.slice(0, 500)}`);
           result.expectedSkips++;
-          for (const key of constraintsOf.get(id) ?? []) skippedConstraints.add(key);
+          for (const key of objectsOf.get(id) ?? []) skippedObjects.add(key);
         }
         return deferred;
       });
@@ -1076,11 +1139,11 @@ END $bd$;
   END LOOP;
 END $bd$;
 `));
-      await step("restoring constraint comments", async () => {
-        for (const entry of constraintComments) {
+      await step("restoring comments on constraints and other post-data objects", async () => {
+        for (const entry of [...postComments, ...constraintComments]) {
           const script = await ddl(schema.path, [entry]);
-          const comment = parseConstraintComment(script);
-          if (comment && skippedConstraints.has(constraintKey(comment.on, comment.schema, comment.name, comment.constraint))) {
+          const target = commentTarget(script);
+          if (target !== null && skippedObjects.has(target)) {
             result.expectedSkips++;
             continue;
           }
@@ -1153,10 +1216,10 @@ END $bd$;
         if (outcome === "committed") return result;
         if (outcome === "unknown") throw new Error(`commit outcome is unknown for replay transaction ${xid}: ${(error as Error).message}`);
       }
-      // 沙箱装不上的扩展要随失败一起交给调用方:全量演练靠这份名单把失败归到"沙箱缺扩展",而不是备份坏了
-      if (result.unavailableExtensions.length && error instanceof Error) {
-        throw new ReplayError(`${error.message} (the drill sandbox could not install: ${result.unavailableExtensions.join(", ")})`,
-          result.unavailableExtensions, { cause: error });
+      // 沙箱装不上、或只装上了别的版本的扩展,随失败一起交给调用方当诊断信息(挂在原错误上,不改错误本身):
+      // 失败是不是因为它,要调用方结合别的证据判断,这里不替它下结论
+      if (error instanceof Error && (result.unavailableExtensions.length || result.extensionsAtOtherVersions.length)) {
+        Object.assign(error, { unavailableExtensions: result.unavailableExtensions, extensionsAtOtherVersions: result.extensionsAtOtherVersions });
       }
       throw error;
     }
