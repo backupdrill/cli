@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { runBackup } from "../dist/backup.js";
+import { log } from "../dist/log.js";
 import { SETUP, readableMemoryStore, sql, startPostgres } from "./auth-fixtures.js";
 
 const x = promisify(execFile);
@@ -24,6 +25,22 @@ async function available(cmd, args) {
   }
 }
 const canRun = (await available("docker", ["version"])) && (await available(realPgDump, ["--version"]));
+
+function usePgDumpWrapper(t, prefix, script) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const wrapper = join(dir, "pg_dump");
+  writeFileSync(wrapper, `#!/bin/sh\n${script}`, { mode: 0o700 });
+  for (const [key, value] of Object.entries({ BACKUPDRILL_PG_DUMP: wrapper, BACKUPDRILL_TEST_REAL_PG_DUMP: realPgDump })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  return dir;
+}
 
 function memoryStore() {
   const files = new Map();
@@ -75,17 +92,26 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
           const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
           await sql(url, "insert into public.items values (1001, 'after the snapshot')");
           const mem = memoryStore();
-          let tapped;
-          const modes = [];
+          class Hooks {
+            modes = [];
+            events = [];
+            constructor(snapshotId) { this.snapshotId = snapshotId; }
+            tap(copy) { this.tapped = readAll(copy); }
+            onDumpMode(mode) { this.modes.push(mode); }
+            onDumpReadEnd() { this.events.push("read end"); }
+            onSnapshotReleasable() { this.events.push("releasable"); }
+          }
+          const incremental = new Hooks(id);
           const manifest = await runBackup(
             { projectName: "demo", schemas: ["public"], databaseUrl: url },
-            { store: mem.store, incremental: { snapshotId: id, tap: (copy) => { tapped = readAll(copy); }, onDumpMode: (m) => modes.push(m) } },
+            { store: mem.store, incremental },
           );
           const dump = mem.files.get("dump.pgcustom");
-          const copy = await tapped;
+          const copy = await incremental.tapped;
           assert.ok(copy.equals(dump), "the tap carries the same bytes as the upload");
           assert.equal(createHash("sha256").update(copy).digest("hex"), manifest.dump.sha256);
-          assert.deepEqual(modes, ["snapshot"]);
+          assert.deepEqual(incremental.modes, ["snapshot"]);
+          assert.deepEqual(incremental.events, ["read end", "releasable"]);
           const dir = mkdtempSync(join(tmpdir(), "bd-incr-hooks-"));
           const file = join(dir, "dump.pgcustom");
           writeFileSync(file, dump);
@@ -93,6 +119,30 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
           rmSync(dir, { recursive: true, force: true });
           assert.ok(String(stdout).includes("v1000"), "the dump has the rows that existed at the snapshot");
           assert.ok(!String(stdout).includes("after the snapshot"), "the row inserted after the snapshot must not be in the dump");
+        } finally {
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+        }
+      });
+
+      await t.test("a throwing hook getter warns once and the backup still completes", async (t) => {
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          const warn = t.mock.method(log, "warn", () => {});
+          for (const hook of ["tap", "onDumpMode", "onDumpReadEnd", "onSnapshotReleasable"]) {
+            const mem = memoryStore();
+            const manifest = await runBackup(
+              { projectName: "demo", schemas: ["public"], databaseUrl: url },
+              { store: mem.store, incremental: { snapshotId: id, get [hook]() { throw new Error(`${hook} getter broke`); } } },
+            );
+            assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+            assert.equal(warn.mock.callCount(), 1, hook);
+            assert.match(warn.mock.calls[0].arguments[0], new RegExp(`${hook} getter broke`));
+            warn.mock.resetCalls();
+          }
         } finally {
           await coordinator.query("rollback").catch(() => {});
           await coordinator.end();
@@ -140,19 +190,14 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
         assert.equal(manifest.dump.format, "custom");
       });
 
-      await t.test("onDumpReadEnd fires when pg_dump exits, even while its output pipe stays open", async () => {
+      await t.test("onDumpReadEnd fires when pg_dump exits, even while its output pipe stays open", async (t) => {
         // 包一层 pg_dump:真的 pg_dump 退出后留一个后台进程拿着标准输出 2 秒(管道还没关)
-        const dir = mkdtempSync(join(tmpdir(), "bd-incr-readend-"));
-        const wrapper = join(dir, "pg_dump");
-        writeFileSync(wrapper, `#!/bin/sh
-case "$*" in *--snapshot=*) ;; *) exec ${JSON.stringify(realPgDump)} "$@";; esac
-${JSON.stringify(realPgDump)} "$@"
+        usePgDumpWrapper(t, "bd-incr-readend-", `case "$*" in *--snapshot=*) ;; *) exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@";; esac
+"$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
 status=$?
 (sleep 2) &
 exit $status
-`, { mode: 0o700 });
-        const previous = process.env.BACKUPDRILL_PG_DUMP;
-        process.env.BACKUPDRILL_PG_DUMP = wrapper;
+`);
         const coordinator = new pg.Client({ connectionString: url });
         await coordinator.connect();
         try {
@@ -176,11 +221,8 @@ exit $status
           assert.ok(readEndAt !== undefined && outputClosedAt !== undefined);
           assert.ok(outputClosedAt - readEndAt >= 1000, `read end ${outputClosedAt - readEndAt} ms before the pipe closed`);
         } finally {
-          if (previous === undefined) delete process.env.BACKUPDRILL_PG_DUMP;
-          else process.env.BACKUPDRILL_PG_DUMP = previous;
           await coordinator.query("rollback").catch(() => {});
           await coordinator.end();
-          rmSync(dir, { recursive: true, force: true });
         }
       });
 
@@ -238,7 +280,7 @@ exit $status
         }
       });
 
-      await t.test("with Auth on: the Auth dump imports the same caller snapshot", async () => {
+      await t.test("with Auth on: the Auth dump imports the same caller snapshot", async (t) => {
         await sql(url, SETUP);
         const coordinator = new pg.Client({ connectionString: url });
         await coordinator.connect();
@@ -249,41 +291,65 @@ exit $status
           await sql(url, "insert into auth.users (id, email) values ('55555555-5555-5555-5555-555555555555', 'late@example.test')");
           const mem = readableMemoryStore();
           const modes = [];
+          let markAuthBuffered;
+          const authBuffered = new Promise((resolve) => { markAuthBuffered = resolve; });
+          let finishAuthUpload;
+          const authUploadAllowed = new Promise((resolve) => { finishAuthUpload = resolve; });
+          const writer = await mem.store.createSnapshot();
+          mem.store.createSnapshot = async () => writer;
+          writer.uploadAuthDump = (body) => ({
+            done: (async () => {
+              const dump = await readAll(body);
+              markAuthBuffered();
+              // Auth 已经读完源库,持有快照的事务不该因为上传还没完成而继续开着
+              await authUploadAllowed;
+              mem.files.set("auth.dump", dump);
+            })(),
+            abort: async () => {},
+          });
           // Auth 的 pg_dump 等测试放行才起步:主 dump 读完的通知要先到(不等 Auth),
           // "可以放掉快照"的通知要等 Auth 导入快照之后才到;收到它就放掉快照,Auth 照样备上
-          const wrapDir = mkdtempSync(join(tmpdir(), "bd-incr-auth-late-"));
+          const wrapDir = usePgDumpWrapper(t, "bd-incr-auth-late-$`-", `gate="$(dirname "$0")/go"
+case "$*" in *--table=auth.*) while [ ! -e "$gate" ]; do sleep 0.05; done;; esac
+exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
+`);
           const gate = join(wrapDir, "go");
-          const wrapper = join(wrapDir, "pg_dump");
-          writeFileSync(wrapper, `#!/bin/sh
-case "$*" in *--table=auth.*) while [ ! -e ${JSON.stringify(gate)} ]; do sleep 0.05; done;; esac
-exec ${JSON.stringify(realPgDump)} "$@"
-`, { mode: 0o700 });
-          const previous = process.env.BACKUPDRILL_PG_DUMP;
-          process.env.BACKUPDRILL_PG_DUMP = wrapper;
           const events = [];
-          let released;
-          let manifest;
+          let markReleased;
+          const released = new Promise((resolve) => { markReleased = resolve; });
+          const backup = runBackup(
+            { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
+            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m),
+              onDumpReadEnd: () => {
+                events.push("read end");
+                // 主 dump 读完时 Auth 还没起步:这时还不能放快照;放行 Auth
+                writeFileSync(gate, "");
+              },
+              onSnapshotReleasable: () => {
+                events.push("releasable");
+                markReleased(coordinator.query("rollback"));
+              } } },
+          );
+          let deadline;
           try {
-            manifest = await runBackup(
-              { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
-              { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m),
-                onDumpReadEnd: () => {
-                  events.push("read end");
-                  // 主 dump 读完时 Auth 还没起步:这时还不能放快照;放行 Auth
-                  writeFileSync(gate, "");
-                },
-                onSnapshotReleasable: () => {
-                  events.push("releasable");
-                  released = coordinator.query("rollback");
-                } } },
-            );
+            await Promise.race([
+              Promise.all([authBuffered, released]),
+              backup.then(() => assert.fail("the backup finished while the Auth upload was blocked")),
+              new Promise((_, reject) => {
+                deadline = setTimeout(() => reject(new Error("the snapshot wasn't released while the Auth upload was blocked")), 30_000);
+              }),
+            ]);
+            assert.deepEqual(events, ["read end", "releasable"]);
+            assert.ok(!mem.files.has("auth.dump"));
           } finally {
-            if (previous === undefined) delete process.env.BACKUPDRILL_PG_DUMP;
-            else process.env.BACKUPDRILL_PG_DUMP = previous;
-            rmSync(wrapDir, { recursive: true, force: true });
+            clearTimeout(deadline);
+            // 断言失败也放行两边,让备份收尾后再关数据库连接
+            finishAuthUpload();
+            writeFileSync(gate, "");
+            await backup.catch(() => {});
           }
+          const manifest = await backup;
           assert.deepEqual(events, ["read end", "releasable"]);
-          await released; // 快照确实在备份过程中放掉了
           assert.deepEqual(modes, ["snapshot"]);
           assert.equal(manifest.auth.status, "included", JSON.stringify(manifest.auth));
           assert.deepEqual(manifest.auth.rows, { users: 4, identities: 4 });
@@ -316,6 +382,46 @@ exec ${JSON.stringify(realPgDump)} "$@"
         assert.ok(mem.files.get("dump.pgcustom").length > 0);
         assert.notEqual(manifest.auth.status, "included", JSON.stringify(manifest.auth));
         assert.equal(manifest.auth.reason, "snapshot_unavailable");
+      });
+
+      await t.test("with Auth on: another failure before the first main dump byte also falls back to plain", async (t) => {
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          // 只让第一次主 dump 在启动时失败:快照本身有效,第二次应走普通导出
+          usePgDumpWrapper(t, "bd-incr-auth-fallback-", `failed="$(dirname "$0")/failed"
+for arg do
+  if [ "$arg" = "--schema=public" ] && [ ! -e "$failed" ]; then
+    : > "$failed" || exit 2
+    echo "test dump failed before writing" >&2
+    exit 1
+  fi
+done
+exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
+`);
+          const mem = readableMemoryStore();
+          const writer = await mem.store.createSnapshot();
+          mem.store.createSnapshot = async () => writer;
+          const authUpload = t.mock.method(writer, "uploadAuthDump");
+          const modes = [];
+          const events = [];
+          const manifest = await runBackup(
+            { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
+            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m),
+              onDumpReadEnd: () => events.push("read end"), onSnapshotReleasable: () => events.push("releasable") } },
+          );
+          assert.equal(authUpload.mock.callCount(), 1);
+          assert.ok(mem.files.get("dump.pgcustom").length > 0);
+          assert.equal(manifest.auth.reason, "snapshot_unavailable");
+          assert.deepEqual(modes, ["plain"]);
+          // 失败和重导都是一次主 dump 尝试,两次都先通知读完,再通知可以放快照
+          assert.deepEqual(events, ["read end", "releasable", "read end", "releasable"]);
+        } finally {
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+        }
       });
     } finally {
       for (const id of ids) await x("docker", ["rm", "-f", id]).catch(() => {});
