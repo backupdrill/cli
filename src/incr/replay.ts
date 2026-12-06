@@ -131,12 +131,10 @@ const EMPTY = Buffer.alloc(0);
 const LF = 10;
 type Write = (chunk: Buffer) => Promise<void>;
 
-async function copyPayload(source: AsyncIterable<Buffer>, write: Write, archive: boolean): Promise<void> {
+async function copyPayload(source: AsyncIterable<Buffer>, write: Write, archive: boolean): Promise<Buffer> {
   let atLineStart = true;
   let prefix: Buffer = EMPTY;
-  let ended = false;
   for await (const chunk of source) {
-    if (ended) continue;
     const data = prefix.length ? Buffer.concat([prefix, chunk]) : chunk;
     prefix = EMPTY;
     const startsLine = (at: number) => at === 0 ? atLineStart : data[at - 1] === LF;
@@ -144,10 +142,10 @@ async function copyPayload(source: AsyncIterable<Buffer>, write: Write, archive:
     for (let at = data.indexOf(COPY_END); at !== -1; at = data.indexOf(COPY_END, at + COPY_END.length)) {
       if (!startsLine(at)) continue;
       if (!archive) throw new Error("unexpected COPY terminator in artifact");
-      ended = true;
       end = at;
       break;
     }
+    const ended = end !== data.length;
     // 行可以很大,块尾只有不完整的结束标记需要留下。COPY 数据的换行和转义按字节原样转发。
     if (!ended) {
       let tail = 0;
@@ -165,49 +163,78 @@ async function copyPayload(source: AsyncIterable<Buffer>, write: Write, archive:
       await write(rows);
       atLineStart = rows[end - 1] === LF;
     }
+    if (ended) return data.subarray(end + COPY_END.length);
   }
-  if (archive && !ended) throw new Error("missing COPY terminator in pg_restore output");
-  if (!archive && (prefix.length || !atLineStart)) throw new Error("unterminated COPY data row");
+  if (archive) throw new Error("missing COPY terminator in pg_restore output");
+  if (prefix.length || !atLineStart) throw new Error("unterminated COPY data row");
+  return EMPTY;
 }
 
-export async function extractCopyData(
+export async function extractCopyBlocks(
   source: AsyncIterable<Buffer>,
   start: (header: NonNullable<ReturnType<typeof parseCopyHeader>>) => Promise<void>,
   write: Write,
-): Promise<void> {
-  async function* afterHeader() {
-    let pending: Buffer = EMPTY;
-    let header = "";
-    let inData = false;
-    for await (const chunk of source) {
-      if (inData) {
-        yield chunk;
-        continue;
+  end: () => Promise<void>,
+): Promise<number> {
+  const iterator = source[Symbol.asyncIterator]();
+  let exhausted = false;
+  // 头和数据共用一个迭代器,结束一块 COPY 时只停这一轮读取,后面的字节还要交还给读头的循环。
+  async function* readChunks(first: Buffer = EMPTY) {
+    if (first.length) yield first;
+    for (;;) {
+      const next = await iterator.next();
+      if (next.done) {
+        exhausted = true;
+        return;
       }
-      const data = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      yield next.value;
+    }
+  }
+
+  let pending: Buffer = EMPTY;
+  let header = "";
+  let blocks = 0;
+  let trailingData = false;
+  try {
+    for await (const chunk of readChunks()) {
+      let data = pending.length ? Buffer.concat([pending, chunk]) : chunk;
       let at = 0;
-      for (let end = data.indexOf(LF); end !== -1; end = data.indexOf(LF, at)) {
-        const line = data.toString("utf8", at, end);
-        at = end + 1;
-        if (!header && !line.startsWith("COPY ")) continue;
+      for (let newline = data.indexOf(LF); newline !== -1; newline = data.indexOf(LF, at)) {
+        const line = data.toString("utf8", at, newline);
+        at = newline + 1;
+        if (!header && !line.startsWith("COPY ")) {
+          // 块间照旧跳过非 COPY 行。读到末尾时,只有 pg_restore 的正常脚本收尾可以忽略。
+          if (blocks && !isPrologueLine(line)) trailingData = true;
+          continue;
+        }
         header += line;
         if (header.length > MAX_COPY_HEADER) throw new Error("COPY header is too long");
         if (header.endsWith(" FROM stdin;") && (header.split('"').length - 1) % 2 === 0) {
           const parsed = parseCopyHeader(header);
           if (!parsed) throw new Error("invalid COPY header in pg_restore output");
           await start(parsed);
-          inData = true;
-          if (at < data.length) yield data.subarray(at);
-          break;
+          data = await copyPayload(readChunks(data.subarray(at)), write, true);
+          await end();
+          blocks++;
+          at = 0;
+          header = "";
+          trailingData = false;
+        } else {
+          header += "\n";
         }
-        header += "\n";
       }
-      pending = inData ? EMPTY : data.subarray(at);
-      if (pending.length > MAX_COPY_HEADER) throw new Error("COPY header is too long");
+      pending = data.subarray(at);
+      if (header.length + pending.length > MAX_COPY_HEADER) throw new Error("COPY header is too long");
     }
-    if (!inData) throw new Error("missing COPY header in pg_restore output");
+  } finally {
+    if (!exhausted) await iterator.return?.();
   }
-  await copyPayload(afterHeader(), write, true);
+  const lastLine = pending.toString("utf8");
+  if (header || lastLine.startsWith("COPY ")) throw new Error("incomplete COPY header in pg_restore output");
+  if (trailingData || (blocks && !isPrologueLine(lastLine))) {
+    throw new Error("unexpected data after the last COPY block in pg_restore output");
+  }
+  return blocks;
 }
 
 function childResult(child: ChildProcess) {
@@ -575,8 +602,32 @@ export async function replayChain(opts: {
       await send(COPY_END);
     }
 
-    async function baselineCopy(path: string, entry: TocEntry, start: Extract<PlannedTable["start"], { kind: "base" }>, target: string): Promise<void> {
-      await listFile([entry]);
+    type BaselineTable = { oid: number; start: Extract<PlannedTable["start"], { kind: "base" }>; relation: string };
+    /** onTable:开始装某张表时给出它的名字,装完给 undefined(表与表之间、全部装完后的报错不归到某一张表) */
+    async function baselineCopy(tables: BaselineTable[], onTable: (relation: string | undefined) => void): Promise<void> {
+      const path = await opts.inputs.localPath(opts.baseDumpRef, signal);
+      const byOid = new Map<number, TocEntry[]>();
+      // pg_restore -l 按归档里的顺序列条目(dump 编号不代表这个顺序)
+      const listing = await list(path);
+      for (const entry of listing) {
+        if (entry.type !== "TABLE DATA") continue;
+        const candidates = byOid.get(entry.oid) ?? [];
+        candidates.push(entry);
+        byOid.set(entry.oid, candidates);
+      }
+      const remaining = new Map<string, BaselineTable>();
+      const wanted = new Set(tables.map((table) => {
+        const { oid, start } = table;
+        const entries = byOid.get(oid);
+        if (entries?.length !== 1) throw new Error(`expected one TABLE DATA entry for ${qualified(start.baseSchema, start.baseName)} (OID ${oid})`);
+        // TABLE DATA 带表 OID,COPY 头再核对基线的旧表名,目标用当前名字,因此改名也能回放。
+        remaining.set(tableKey({ schema: start.baseSchema, name: start.baseName }), table);
+        return entries[0];
+      }));
+      // 流式上传的基线归档没有数据偏移,逐表起 pg_restore 会反复顺序读同一份归档。清单按 pg_restore -l 列出的原顺序写:
+      // pg_restore 按清单顺序输出,顺序和归档不同时它得跳过后面还要的数据块再回头找,读一遍就做不到
+      const selected = listing.filter((entry) => wanted.has(entry));
+      await listFile(selected);
       const env = libpqChildEnv();
       // 基线归档来自客户的桶:没有安全修复的 pg_restore 不启动(和 pgRestoreOutput 同一道检查)
       await guardArchiveTool("pg_restore", opts.pgRestoreBin, env);
@@ -585,28 +636,36 @@ export async function replayChain(opts: {
         stdio: ["ignore", "pipe", "pipe"], env,
       });
       const result = childResult(gen);
-      const stop = () => { gen.kill("SIGTERM"); };
+      let stopped = false;
+      const stop = () => { if (!stopped) stopped = gen.kill("SIGTERM"); };
       if (signal.aborted) stop();
       signal.addEventListener("abort", stop, { once: true });
-      let aborted = false;
       try {
-        await extractCopyData(gen.stdout, async ({ table, columns }) => {
-          if (table.schema !== start.baseSchema || table.name !== start.baseName) {
-            throw new Error(`unexpected baseline COPY table ${qualified(table.schema, table.name)}`);
-          }
-          await send(copyFrom(target, columns));
-        }, send);
+        await extractCopyBlocks(gen.stdout, async ({ table, columns }) => {
+          const key = tableKey(table);
+          const target = remaining.get(key);
+          if (!target) throw new Error(`unexpected baseline COPY table ${qualified(table.schema, table.name)}`);
+          remaining.delete(key);
+          onTable(target.relation);
+          await send(copyFrom(target.relation, columns));
+        }, send, async () => {
+          await send(COPY_END);
+          // psql 异步执行 COPY,确认这一张装完再换表,出错时才知道是哪一张;顺带核对还在回放事务里(和逐表一步时一样)
+          if ((await barrier()) !== openXid) throw new Error("the archive ended the replay transaction");
+          onTable(undefined);
+          tablesLoaded++;
+        });
+        const missing = remaining.values().next().value;
+        if (missing) throw new Error(`the baseline archive had no data for ${qualified(missing.start.baseSchema, missing.start.baseName)}`);
       } catch (error) {
-        aborted = !gen.stdout.readableEnded;
-        if (aborted) stop();
+        if (!gen.stdout.readableEnded) stop();
         throw error;
       } finally {
-        signal.removeEventListener("abort", stop);
         const { code, stderr, spawnError } = await result;
+        signal.removeEventListener("abort", stop);
         if (spawnError) throw new Error(`pg_restore failed to start (${spawnError})`);
-        if (code !== 0 && !aborted) throw new Error(`pg_restore exited (${code ?? "signal"}): ${firstRestoreError(stderr)}`);
+        if (code !== 0 && !stopped) throw new Error(`pg_restore exited (${code ?? "signal"}): ${firstRestoreError(stderr)}`);
       }
-      await send(COPY_END);
     }
 
     let tablesLoaded = 0;
@@ -726,33 +785,27 @@ END $bd$;
         await send(guarded(await ddl(schema.path, selected)));
       });
 
-      let base: { path: string; byOid: Map<number, TocEntry[]> } | undefined;
+      const baselineTables: BaselineTable[] = [];
       for (const { oid, start } of opts.plan.tables) {
         const table = catalog.get(oid);
         if (!table) throw new Error(`loading starting image: OID ${oid} is missing from the target catalog`);
         const relation = qualified(table.schema, table.name);
-        await step(`loading ${start.kind} image at ${start.point} for ${relation}`, async () => {
-          if (start.kind === "full") {
-            await gzipCopy(start.file, relation, start.file.columns);
-            return;
-          }
-          if (!base) {
-            const path = await opts.inputs.localPath(opts.baseDumpRef, signal);
-            const byOid = new Map<number, TocEntry[]>();
-            for (const entry of await list(path)) {
-              if (entry.type !== "TABLE DATA") continue;
-              const candidates = byOid.get(entry.oid) ?? [];
-              candidates.push(entry);
-              byOid.set(entry.oid, candidates);
-            }
-            base = { path, byOid };
-          }
-          // TABLE DATA 带表 OID,COPY 头再核对基线的旧表名,目标用当前名字,因此改名也能回放。
-          const entries = base.byOid.get(oid);
-          if (entries?.length !== 1) throw new Error(`expected one TABLE DATA entry for ${qualified(start.baseSchema, start.baseName)} (OID ${oid})`);
-          await baselineCopy(base.path, entries[0], start, relation);
-        });
+        if (start.kind === "base") {
+          baselineTables.push({ oid, start, relation });
+          continue;
+        }
+        await step(`loading ${start.kind} image at ${start.point} for ${relation}`, () => gzipCopy(start.file, relation, start.file.columns));
         tablesLoaded++;
+      }
+      if (baselineTables.length) {
+        const name = `loading baseline images for ${baselineTables.length} tables`;
+        let loadingRelation: string | undefined;
+        try {
+          await step(name, () => baselineCopy(baselineTables, (relation) => { loadingRelation = relation; }));
+        } catch (error) {
+          if (!loadingRelation || !(error instanceof Error)) throw error;
+          throw new Error(error.message.replace(`${name}: `, () => `loading baseline image for ${loadingRelation}: `), { cause: error });
+        }
       }
 
       for (const planned of opts.plan.tables) {

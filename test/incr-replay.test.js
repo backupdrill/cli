@@ -10,7 +10,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { deleteBucketSql, parseCatalog, planRestore, replayChain } from "../dist/lib.js";
-import { extractCopyData, parseSequenceFile, parseTocLine } from "../dist/incr/replay.js";
+import { MAX_COPY_HEADER } from "../dist/dump-sql.js";
+import { extractCopyBlocks, parseSequenceFile, parseTocLine } from "../dist/incr/replay.js";
 import { pgRestoreOutput, quoteIdent } from "../dist/restore-engine.js";
 
 test("删除桶 SQL 与 worker 的文本契约一致", () => {
@@ -44,23 +45,65 @@ async function* chunks(text, size) {
   for (let at = 0; at < data.length; at += size) yield data.subarray(at, at + size);
 }
 
-test("基线 COPY 只转发行字节,支持分块、多行表头、空数据和空列清单", async () => {
-  const prologue = "-- header\n\\restrict token\nSET statement_timeout = 0;\n";
-  const data = "\\\\.\t雪🌱\n\\N\tline\\ncontinued\n\t\n";
-  const header = 'COPY "schema space"."a""b" ("new\nFROM stdin;\n\\.\nline", id) FROM stdin;\n';
-  const script = prologue + header + data + "\\.\nSELECT 'ignored';\n\\unrestrict token\n";
-  for (const size of [1, 2, 3, 7, 64, 1000]) {
+test("基线 COPY 在每个字节位置切块都能转发多张表", async () => {
+  const first = "\\\\.\t雪🌱\n\\N\tline\\ncontinued\n\t\n";
+  const last = "\\\\.\nback\\\\slash\n";
+  const script = "-- header\n\\restrict token\nSET statement_timeout = 0;\n" +
+    'COPY "schema space"."a""b" ("new\nFROM stdin;\n\\.\nline", id) FROM stdin;\n' + first + "\\.\n" +
+    "\n-- between blocks\nSET search_path = public, pg_catalog;\nSELECT 'ignored';\n" +
+    "COPY public.empty  FROM stdin;\n\\.\n" +
+    "COPY public.items (note) FROM stdin;\n" + last + "\\.\n\n-- footer\n\\unrestrict token\n";
+  const bytes = Buffer.from(script);
+  const expected = [
+    { table: { schema: "schema space", name: 'a"b' }, columns: ["new\nFROM stdin;\n\\.\nline", "id"], data: Buffer.from(first) },
+    { table: { schema: "public", name: "empty" }, columns: [], data: Buffer.alloc(0) },
+    { table: { schema: "public", name: "items" }, columns: ["note"], data: Buffer.from(last) },
+  ];
+  async function check(source, label) {
     const out = [];
-    await extractCopyData(chunks(script, size), async (found) => {
-      assert.deepEqual(found, { table: { schema: "schema space", name: 'a"b' }, columns: ["new\nFROM stdin;\n\\.\nline", "id"] });
-    }, async (bytes) => { out.push(bytes); });
-    assert.deepEqual(Buffer.concat(out), Buffer.from(data));
+    let current;
+    let rows;
+    const count = await extractCopyBlocks(source, async (header) => {
+      assert.equal(current, undefined);
+      current = header;
+      rows = [];
+    }, async (data) => {
+      assert.ok(current);
+      rows.push(data);
+    }, async () => {
+      assert.ok(current);
+      out.push({ ...current, data: Buffer.concat(rows) });
+      current = undefined;
+    });
+    assert.equal(current, undefined);
+    assert.equal(count, expected.length, label);
+    assert.deepEqual(out, expected, label);
   }
-  await extractCopyData(chunks(prologue + "COPY public.items  FROM stdin;\n\\.\n", 3),
-    async (found) => assert.deepEqual(found.columns, []), async () => assert.fail("empty COPY emitted data"));
-  for (const [sql, message] of [[prologue, /missing COPY header/], [prologue + header + data, /missing COPY terminator/]]) {
-    await assert.rejects(extractCopyData(chunks(sql, 3), async () => {}, async () => {}), message);
+  for (let at = 0; at <= bytes.length; at++) {
+    const source = (async function* () { yield bytes.subarray(0, at); yield bytes.subarray(at); })();
+    await check(source, `split at byte ${at}`);
   }
+  await check(chunks(script, 1), "single-byte chunks");
+});
+
+test("基线 COPY 拒绝截断、块尾多余数据、CR 和超长的表头", async () => {
+  const header = "COPY public.items (note) FROM stdin;\n";
+  const complete = header + "one\n\\.\n";
+  const noop = async () => {};
+  assert.equal(await extractCopyBlocks(chunks("-- no table data\n", 3), noop, noop, noop), 0);
+  for (const [script, message] of [
+    [header + "one\n\\.", /missing COPY terminator/],
+    [complete + header + "two\n", /missing COPY terminator/],
+    [complete + "two\n", /unexpected data after the last COPY block/],
+    [complete + "two", /unexpected data after the last COPY block/],
+    [complete + "COPY public.items", /incomplete COPY header/],
+    [header + "one\rtwo\n\\.\n", /unexpected carriage return/],
+    [header + "one\n\\.\r\n", /unexpected carriage return/],
+  ]) {
+    await assert.rejects(extractCopyBlocks(chunks(script, 3), noop, noop, noop), message);
+  }
+  const oversized = `COPY public.items ("${"x".repeat(MAX_COPY_HEADER)}") FROM stdin;\n`;
+  await assert.rejects(extractCopyBlocks(chunks(oversized, 64 * 1024), noop, noop, noop), /COPY header is too long/);
 });
 
 const run = promisify(execFile);
@@ -126,8 +169,14 @@ async function fixture(dir, url) {
     return { key, sha256: sha(data), bytes: Buffer.byteLength(data) };
   }
   async function dump(key, schemaOnly) {
+    const args = ["-w", "-d", url, "-n", "public", "-Fc"];
+    if (!schemaOnly) {
+      // 基线经由管道写出,归档不带数据偏移,和流式上传一样。
+      const { stdout } = await run(pgDump, args, { ...options, encoding: "buffer" });
+      return save(key, stdout);
+    }
     const path = join(dir, `artifact-${paths.size}`);
-    await run(pgDump, ["-w", "-d", url, "-n", "public", "-Fc", "-f", path, ...(schemaOnly ? ["--schema-only"] : [])], options);
+    await run(pgDump, [...args, "-f", path, "--schema-only"], options);
     const data = await readFile(path);
     paths.set(key, path);
     return { key, sha256: sha(data), bytes: data.length };
@@ -325,7 +374,24 @@ const args = process.argv.slice(2);
 const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { stdio: "inherit" });
 process.exitCode = restored.status || (args.includes("-a") ? 71 : 0);
 `, { mode: 0o700 });
-      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /loading base image at point-0 for "public"\."renamed items".*pg_restore exited \(71\)/);
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /loading baseline images for \d+ tables: pg_restore exited \(71\)/);
+      await assertEmpty();
+    });
+    await t.test("基线 COPY 装到一半失败时,报错指向正在装的那张表(用现在的名字)并整体回滚", async () => {
+      // 改名前叫 items 的那张表:基线里的第一行数据改坏
+      const wrapper = join(dir, "pg-restore-bad-base.mjs");
+      await writeFile(wrapper, `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { encoding: "utf8", maxBuffer: 1 << 30 });
+let out = restored.stdout;
+if (args.includes("-a")) out = out.replace(/^(COPY public\\.items [^\\n]*\\n)[^\\n]*\\n/m, "$1not-a-uuid\\t1\\tbroken\\n");
+process.stdout.write(out);
+process.stderr.write(restored.stderr);
+process.exitCode = restored.status;
+`, { mode: 0o700 });
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }),
+        /loading baseline image for "public"\."renamed items": .*invalid input syntax for type uuid/);
       await assertEmpty();
     });
     await t.test("坏 rows 的 COPY 报错带表名并回滚全部对象", async () => {
@@ -656,8 +722,29 @@ process.exitCode = restored.status;
       assert.deepEqual(await replayChain({ ...opts, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
       await assertEmpty();
     });
-    await t.test("提交后数据、序列、CHECK 和物化视图与目标点一致", async () => {
-      assert.deepEqual(await replayChain(opts), { tablesLoaded: 8, rowsReplayed: 12 });
+    await t.test("一次读取基线数据,提交后数据、序列、CHECK 和物化视图与目标点一致", async () => {
+      const wrapper = join(dir, "pg-restore-log");
+      const logPath = join(dir, "pg-restore-args.jsonl");
+      await writeFile(join(dir, "pg-restore-bin"), pgRestore);
+      await writeFile(wrapper, `#!/bin/sh
+dir=$(dirname "$0")
+node -e 'const fs = require("node:fs"); const args = process.argv.slice(2); const at = args.indexOf("-L");
+fs.appendFileSync(process.argv[1], JSON.stringify({ args, list: at < 0 ? null : fs.readFileSync(args[at + 1], "utf8") }) + "\\n")' -- "$dir/pg-restore-args.jsonl" "$@" || exit 1
+exec "$(cat "$dir/pg-restore-bin")" "$@"
+`, { mode: 0o700 });
+      const baseline = opts.plan.tables.filter(({ start }) => start.kind === "base");
+      assert.ok(baseline.length >= 3);
+      assert.ok(baseline.some(({ oid, start }) =>
+        start.baseName === "items" && opts.targetCatalog.tables.find((table) => table.oid === oid)?.name === "renamed items"));
+      assert.deepEqual(await replayChain({ ...opts, pgRestoreBin: wrapper }), { tablesLoaded: 8, rowsReplayed: 12 });
+      const basePath = await opts.inputs.localPath(opts.baseDumpRef);
+      const calls = (await readFile(logPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+      const dataReads = calls.filter(({ args }) => args.includes("-a") && args.at(-1) === basePath);
+      assert.equal(dataReads.length, 1);
+      // 清单按 pg_restore -l 列出的原顺序(归档里的顺序),不按 dump 编号排:否则流式归档要跳过再回头读
+      const ids = (text) => text.split("\n").filter(Boolean).map((line) => Number(line.split(";")[0]));
+      const archiveOrder = ids((await pgRestoreOutput(pgRestore, ["-l", "--", basePath])).stdout).filter((id) => ids(dataReads[0].list).includes(id));
+      assert.deepEqual(ids(dataReads[0].list), archiveOrder);
       for (const table of opts.targetCatalog.tables) {
         const query = `SELECT * FROM ONLY ${relation(table)}`;
         // 源库默认 escape、目标库默认 hex:两边用同一种 bytea 文本格式比较
