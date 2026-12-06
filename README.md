@@ -259,7 +259,7 @@ If the restore is cut off while it commits, run `backupdrill restore --status` o
 - `in progress`: wait and run `--status` again.
 - `aborted`: the restore rolled back. Fix the cause, then run the restore again.
 - `committed`: the database transaction committed. If it says the grants or foreign keys after the commit may be missing, run `backupdrill restore --finish --confirm-target <ref>` with the original snapshot settings (including `--from-dir` if you used it); it can be run again safely.
-- a different database: if `BACKUPDRILL_TARGET_DATABASE_URL` points somewhere else, set it to the target you restored into and run `--status` again. If that target was recreated since, check it as for `unknown`.
+- "This target isn't the database the record was written for": if `BACKUPDRILL_TARGET_DATABASE_URL` points somewhere else, set it to the target you restored into and run `--status` again. If that target was recreated since, check it as for `unknown`.
 - `unknown`, or no record on this machine: connect to the target and check for one of the snapshot's tables that wasn't there before, and whether `auth.users` has the snapshot's users. Run the restore again only once you've confirmed it rolled back.
 
 `--skip-auth` leaves the Auth users out and restores the database the way 2.9 did; use it if you already copied the users into the target yourself.

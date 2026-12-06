@@ -284,8 +284,7 @@ export function authRecoveryText(manifest: Manifest, place: RunbookPlace): AuthR
 SMTP, redirect URLs, email templates), ${storagePolicies}secret values, Edge Function
 code and most platform settings aren't in this snapshot**. In the new project,
 re-enter your secrets and redeploy your Edge Functions from your copies. Reapply
-your project settings, and reconfigure your sign-in providers, SMTP, redirect URLs
-and email templates.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""} Sessions don't carry over, so users
+your project settings, and set up the Auth settings listed above again.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""} Sessions don't carry over, so users
 sign in again, and users who had MFA enroll again. The Auth users themselves
 (IDs, emails, password hashes, sign-in identities) are in this snapshot and are
 restored in step 4 below, together with the database.
@@ -502,7 +501,6 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
   const authText = authRecoveryText(manifest, place);
   const auth = authText.included;
   // 备份范围选了 auth:主 dump 里有整个 auth schema,新项目自带 auth schema,手动和 CLI 都恢复不了它,
-  // 不给会失败的步骤,只给联系方式(Storage 文件照常能恢复)
   // 备份范围选了 auth、又没有单独 auth.dump:开头换成提醒先读第 4 步,不给 CLI 那一节(CLI 的空目标检查必然拦下);手动步骤照给
   const authInDump = authMaybeInMainDump(manifest);
   const hasCli = source.kind !== "drive";
@@ -547,8 +545,8 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
     ? `Supabase **Auth settings (sign-in providers, SMTP, redirect URLs, email templates),
 ${storagePolicies}secret values, Edge Function code and most platform settings aren't
 in this snapshot**. In the new project, re-enter your secrets and redeploy your Edge
-Functions from your copies. Reapply your project settings, and reconfigure your
-sign-in providers, SMTP, redirect URLs and email templates.${storagePolicies ? " Recreate your policies on\n`storage.objects`." : ""}
+Functions from your copies. Reapply your project settings, and set up the Auth
+settings listed above again.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""}
 `
     : `Supabase **Auth users/sessions, ${storagePolicies}secret values, Edge Function code and
 most platform settings aren't in this snapshot**. In the new project, re-enter your
@@ -691,9 +689,10 @@ machine with the same \`BACKUPDRILL_TARGET_DATABASE_URL\`:
   \`backupdrill restore${source.kind === "download" ? ' --from-dir "<download folder>"' : ""} --finish --confirm-target <target-ref>\` with the same settings${
         storage ? ". If Storage files are still missing, follow the Storage retry below" : ""
       };
-- a different database: if \`BACKUPDRILL_TARGET_DATABASE_URL\` points somewhere else,
-  set it to the target you restored into and run \`backupdrill restore --status\`
-  again; if that target was recreated since, check it as below;
+- "This target isn't the database the record was written for": if
+  \`BACKUPDRILL_TARGET_DATABASE_URL\` points somewhere else, set it to the target you
+  restored into and run \`backupdrill restore --status\` again; if that target was
+  recreated since, check it as below;
 - \`unknown\`, or no record on this machine: connect to the target and check for one
   of the snapshot's tables that wasn't there before, and whether \`auth.users\` has
   this snapshot's users; run the restore again only once you've confirmed it rolled
@@ -710,15 +709,16 @@ ${cliRestoreCommand}
 ${dryRunLine} (Skip the \`read\` lines to have the CLI prompt you itself; \`unset\` ${
         storage ? "both variables" : "the variable"
       } afterwards.)
-The CLI checks the archive checksum, that the target is empty and that rows
-referenced outside the snapshot (such as \`auth.users\`) are on the target. It
+The CLI verifies the dump checksum and checks for existing objects in the schemas
+being restored. It checks foreign keys that point outside the snapshot, such as
+references to \`auth.users\`, and warns when it can't check one. It
 installs the extensions, then restores the database in one transaction with the
 engine BackupDrill's restore drills use: an SQL error rolls it back and the
 extensions stay installed (if the connection drops while it commits, check the
 target before retrying). After the commit it sets the grants above, adds foreign
 keys whose rows point at a missing parent row as \`NOT VALID\` (under the conditions
 in step 4), and checks table counts and row presence${
-        storage ? ". For Storage, it creates the buckets that are missing, uploads the files, checks every file's path and size against the snapshot, and checks the SHA-256 of a sample of up to 10 files" : ""
+        storage ? ", then restores the Storage files" : ""
       }.${storageResume}
 
 `;
@@ -799,9 +799,9 @@ ${restoreSteps}
    objects private, replace the statements below with grants that name the objects
    and privileges each role needs. As written, they give the three roles every
    privilege on all tables and sequences in \`public\` and \`EXECUTE\` on its
-   functions, which is what new Supabase projects used to grant by default. Anyone
-   with your project's anon key can then read and write, through the Data API, every
-   table in \`public\` whose Row Level Security doesn't stop them. Views use their
+   functions, which is what new Supabase projects used to grant by default. If the
+   Data API exposes \`public\`, these grants can let anyone with your project's anon
+   key read or change rows wherever RLS is disabled or permits the operation. Views use their
    owner's rights by default and can show rows a caller couldn't read directly if the
    owner bypasses RLS; a \`security_invoker\` view uses the caller's rights. Schemas
    other than \`public\` get no grants here:`

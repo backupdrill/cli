@@ -99,7 +99,7 @@ test("授权那一步:有记录照记录给语句,旧快照给 Supabase 以前�
   assert.ok(legacy.includes("grant all on all tables in schema public to anon, authenticated, service_role;"));
   // 旧快照的授权说准范围:public 里全部表和序列的全部权限、函数的 EXECUTE;没开 RLS 的表会被 anon key 读写
   assert.ok(legacy.includes("every\n   privilege on all tables and sequences in `public`"));
-  assert.ok(legacy.includes("Anyone\n   with your project's anon key can then read and write, through the Data API, every\n   table in `public` whose Row Level Security doesn't stop them"));
+  assert.ok(legacy.includes("If the\n   Data API exposes `public`, these grants can let anyone with your project's anon\n   key read or change rows wherever RLS is disabled or permits the operation."));
   assert.ok(legacy.includes("Views use their\n   owner's rights by default and can show rows a caller couldn't read directly if the\n   owner bypasses RLS"), "视图默认按属主权限读");
   assert.ok(legacy.includes("If you kept any\n   objects private, replace the statements below with grants that name the objects\n   and privileges each role needs."), "先说怎么做");
   const recorded = renderRecoveryDoc(
@@ -258,7 +258,7 @@ test("带 Auth 的 CLI 段:--status 的每种回答各给下一步", () => {
   for (const line of [
     "- `in progress`: wait and check again;",
     "- `aborted`: the restore rolled back; fix the cause and run it again;",
-    "- a different database: if `BACKUPDRILL_TARGET_DATABASE_URL` points somewhere else,\n  set it to the target you restored into and run `backupdrill restore --status`\n  again; if that target was recreated since, check it as below;",
+    "- \"This target isn't the database the record was written for\": if\n  `BACKUPDRILL_TARGET_DATABASE_URL` points somewhere else, set it to the target you\n  restored into and run `backupdrill restore --status` again; if that target was\n  recreated since, check it as below;",
     "- `unknown`, or no record on this machine: connect to the target and check for one\n  of the snapshot's tables that wasn't there before, and whether `auth.users` has\n  this snapshot's users",
   ]) {
     assert.ok(doc.includes(line), line);
