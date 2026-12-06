@@ -255,11 +255,11 @@ export async function planRestore(
     throw new ChainRefusal("parent_mismatch", `${targetManifestKey}: chain bound to another project`);
   }
   const { points, base, readKeys } = await readChain(src, target, targetManifestKey, metaRoot, locate);
-  // v3 的 Storage 文件按 storage.location.base 定位:只能是目标点自己的目录(发布目录,或它已提交的 staging 目录),
+  // v3 的 Storage 文件按 storage.location.base 定位:只能是目标点自己的发布目录。staging 里的点也记发布目录
+  // (manifest 原样发布,发布前后同一份字节都要规划得通),发布前读 staging 里的文件由托管端自己换算。
   // 不能借它读别的项目,也不能指到同项目的别的点(文件缺失、校验和不符会拖到真正恢复时才发现)
   const storageBase = (target.manifest.storage as { location?: { base?: string } } | null)?.location?.base;
-  const ownDirectories = [`${projectRoot}/${targetName}`, targetManifestKey.slice(0, targetManifestKey.lastIndexOf("/"))];
-  if (storageBase !== undefined && !ownDirectories.includes(storageBase)) {
+  if (storageBase !== undefined && storageBase !== `${projectRoot}/${targetName}`) {
     throw new ChainRefusal("parent_mismatch", `${storageBase}: storage is not in the target point's own directory`);
   }
   const baseName = binding.base.name;
