@@ -458,6 +458,8 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext | Download
   const source = ctx.source;
   // 快照目录,和 CLI 读 Storage 时一样从 dump 的键反推(snapshot-store storageBaseOf),写手册不能和读取各算各的
   const base = manifest.dump.key.replace(/\/dump\.pgcustom$/, "");
+  // 清单这类和 dump 放在一起的文件:按 dump 所在目录拼;dump 在桶根时就在桶根(Storage 路径另按上面 CLI 的算法)
+  const dumpDir = manifest.dump.key.includes("/") ? manifest.dump.key.slice(0, manifest.dump.key.lastIndexOf("/") + 1) : "";
   const db = manifest.database;
   const extensions = db.extensions ?? [];
   // Google Drive 备份只有数据库:manifest 里即使带了 Storage 段,Drive 版也一律按没有 Storage 写,不自相矛盾
@@ -492,7 +494,7 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext | Download
   // 文件在哪:清单里怎么称呼一个文件,第 3 步怎么拿到 dump
   const fileRef = (name: string) =>
     source.kind === "bucket"
-      ? `\`${name === "dump.pgcustom" ? manifest.dump.key : `${base}/${name}`}\``
+      ? `\`${name === "dump.pgcustom" ? manifest.dump.key : `${dumpDir}${name}`}\``
       : source.kind === "download"
         ? `\`${ctx.snapshot}/${name}\``
         : `\`${name}\` in this folder`;
