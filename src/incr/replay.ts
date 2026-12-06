@@ -227,6 +227,15 @@ function childResult(child: ChildProcess) {
   });
 }
 
+/**
+ * 回放自己发的语句只认系统的函数、运算符和类型。回放要先执行来自客户备份的结构,结构里可以在别的 schema 建同名的函数、聚合、
+ * 运算符(public.md5、public.count(*)、public.||),再把那个 schema 排到 pg_catalog 前面,让我们的删除桶、序列核对和标记回复
+ * 用上它们:删错行却照样"成功"、放过不该改的序列、伪造回复。所以每一步、每次取回复之前都把 search_path 设回 pg_catalog
+ * (临时 schema 排在最后:工件建的临时表、类型不能顶替系统的;临时 schema 本来就不参与函数和运算符的查找),
+ * 删除桶和核对的语句里函数、运算符再写全 pg_catalog。不用 SET LOCAL:提交以后还要取一次回复,事务外 SET LOCAL 会报警告
+ */
+const SYSTEM_SEARCH_PATH = "SET search_path = pg_catalog, pg_temp;\n";
+
 /** 一条查询回复(JSON)的上限:表再多,目录类的回复也远小于它 */
 const MAX_REPLY_CHARS = 64 * 1024 * 1024;
 
@@ -353,8 +362,9 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     // 每步等 psql 执行到标记再前进,管道里尚未执行完的 SQL 不能被误认为成功。
     // 用查询而不是 \echo 打标记:会话处于 \restrict 之下,不用任何元命令
     // 回复带上当前事务号(没分配过就是空串):工件里的 COMMIT / ROLLBACK 把回放事务结束掉时,这里就对不上
-    barrier: () => exchange(`\nselect '${marker}' || coalesce(pg_catalog.txid_current_if_assigned()::text, '');\n`),
-    query: (sql: string) => exchange(`\nselect '${marker}' || (${sql})::text;\n`),
+    barrier: () => exchange(`\n${SYSTEM_SEARCH_PATH}select '${marker}'::pg_catalog.text OPERATOR(pg_catalog.||) ` +
+      `coalesce(pg_catalog.txid_current_if_assigned()::pg_catalog.text, ''::pg_catalog.text);\n`),
+    query: (sql: string) => exchange(`\n${SYSTEM_SEARCH_PATH}select '${marker}'::pg_catalog.text OPERATOR(pg_catalog.||) (${sql})::pg_catalog.text;\n`),
   };
 }
 
@@ -546,6 +556,8 @@ export async function replayChain(opts: {
     async function step<T>(name: string, run: () => Promise<T>, endsTransaction = false): Promise<T> {
       try {
         throwIfInterrupted();
+        // 上一步执行过归档 SQL,search_path 可能被它改了:这一步里我们自己的语句先回到系统的
+        await send(SYSTEM_SEARCH_PATH);
         const result = await run();
         const xidNow = await barrier();
         if (!endsTransaction && openXid !== undefined && xidNow !== openXid) throw new Error("the archive ended the replay transaction");
@@ -780,7 +792,7 @@ END $bd$;
               `CREATE TEMP TABLE pg_temp._bd_keep AS SELECT 0::bigint AS ${quoteIdent(bucketColumn)}, ${keys} FROM ONLY ${relation} WITH NO DATA;\n`);
             await gzipCopy(pk, "pg_temp._bd_keep", [bucketColumn, ...pkColumns]);
             // 不等桶来自 manifest,因为整桶删空时 pk 文件里没有一行能提供这个桶号。
-            await send(`DELETE FROM ONLY ${relation} t WHERE ${bucket} = ANY ('{${buckets}}'::bigint[])\n` +
+            await send(`DELETE FROM ONLY ${relation} t WHERE ${bucket} OPERATOR(pg_catalog.=) ANY ('{${buckets}}'::pg_catalog.int8[])\n` +
               `  AND NOT EXISTS (SELECT 1 FROM pg_temp._bd_keep k WHERE ${same("k", "t")});\n` +
               `INSERT INTO ${relation} (${cols}) OVERRIDING SYSTEM VALUE SELECT ${cols} FROM pg_temp._bd_rows;\n` +
               "DROP TABLE pg_temp._bd_rows, pg_temp._bd_keep;\n");
@@ -833,11 +845,12 @@ END $bd$;
           // 开事务时记下的既有序列和 OID 下限在本进程里,工件里的 SQL 改不到:既有序列的目录行在回放中被改过(比如 GRANT)
           // 照样排除;开事务时别的事务已经建了、还没提交(所以不在清单里)的序列,OID 比下限小,也排除
           // (OID 计数器回绕时本次新建的序列也可能比下限小:那就拒绝,不会放过)
-          const outside = await query(`select count(*) from unnest(ARRAY[${names}]) r(oid)
-            left join pg_catalog.pg_class c on c.oid = r.oid and c.relkind = 'S'
-              and c.xmin = pg_catalog.xid(pg_catalog.pg_current_xact_id())
-              and c.oid::int8 > ${target.oidFloor}
-              and not (c.oid = any (${literal(`{${target.sequences.join(",")}}`)}::pg_catalog.oid[]))
+          // 这条核对是安全闸:函数和运算符都写全 pg_catalog(见 SYSTEM_SEARCH_PATH)
+          const outside = await query(`select pg_catalog.count(*) from pg_catalog.unnest(ARRAY[${names}]) r(oid)
+            left join pg_catalog.pg_class c on c.oid OPERATOR(pg_catalog.=) r.oid and c.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.char
+              and c.xmin OPERATOR(pg_catalog.=) pg_catalog.xid(pg_catalog.pg_current_xact_id())
+              and c.oid::pg_catalog.int8 OPERATOR(pg_catalog.>) ${target.oidFloor}::pg_catalog.int8
+              and not (c.oid OPERATOR(pg_catalog.=) any (${literal(`{${target.sequences.join(",")}}`)}::pg_catalog.oid[]))
             where c.oid is null`);
           if (outside !== "0") throw new Error("sequences.sql names a sequence that this replay did not create");
           for (const record of records) {
