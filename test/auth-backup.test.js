@@ -160,7 +160,7 @@ test("RECOVERY.md: an Auth backup skipped for a non-plain schema name doesn't cl
     ),
   ]) {
     assert.match(inDump, /this snapshot has no separate `auth.dump`\. The schema list selected `auth`, so the database dump may hold them\. To check, run `pg_restore --list dump.pgcustom` and look for `TABLE DATA` entries for `auth.users` and `auth.identities`\./);
-    assert.match(inDump, /## Not covered — plan for these separately\n\nSupabase \*\*Auth settings \(sign-in providers, SMTP, redirect URLs, email templates\),\nStorage access policies, secret values, Edge Function code and most platform settings aren't\nin this snapshot\*\*\. After restoring, set the Auth and project settings up again in\nthe new project, add your secrets and redeploy your Edge Functions from your own\ncopies, and recreate the Storage access policies\.\n\n/);
+    assert.match(inDump, /## Not covered — plan for these separately\n\nSupabase \*\*Auth settings \(sign-in providers, SMTP, redirect URLs, email templates\),\nStorage access policies, secret values, Edge Function code and most platform settings aren't\nin this snapshot\*\*\. In the new project, re-enter your secrets and redeploy your Edge\nFunctions from your copies\. Reapply your project settings, and reconfigure your\nsign-in providers, SMTP, redirect URLs and email templates\. Recreate your policies on\n`storage\.objects`\.\n\n/);
     // 主 dump 带 auth schema:步骤照给,第 4 步开头如实说新项目自带 auth、撞表就回滚、CLI 会停,给联系方式
     assert.match(inDump, /This snapshot's schema list includes `auth`\. A new Supabase project already\n   has that schema, with tables of its own: if the dump creates any of those\n   tables again, the restore rolls back there\./);
     assert.match(inDump, /email\n   support@backupdrill\.com with the project name and the snapshot time\./);
@@ -886,12 +886,12 @@ test("authRecoveryText: the Drive runbook gets the same Auth steps, naming files
       .slice(text.indexOf("\n\n"))
       .replace("email support@backupdrill.com with the snapshot time and the constraint name from the error.", "<orphan-hint>")
       .replace(
-        "`backupdrill restore` can add such a key as `NOT VALID` instead when the snapshot has both tables and their data, except keys involving partitioned tables, extension tables or generated columns, and keys it can't match to the archive's list.",
+        "`backupdrill restore` can add such a key as `NOT VALID` after the commit when the snapshot has both tables and their data. That excludes keys involving partitioned tables, extension tables or generated columns, and if the CLI can't match the foreign key definitions to the archive's list, it keeps all of them in the main transaction.",
         "<orphan-hint>"
       );
   assert.equal(afterDownload(folder.included.restoreSteps), afterDownload(bucket.included.restoreSteps));
   assert.match(folder.included.restoreSteps, /email support@backupdrill\.com/);
-  assert.match(bucket.included.restoreSteps, /`backupdrill restore` can add such a key as `NOT VALID`/);
+  assert.match(bucket.included.restoreSteps, /`backupdrill restore` can add such a key as `NOT VALID` after the commit/);
   assert.equal(folder.included.notCovered, bucket.included.notCovered);
   // S3 版手册里用的就是 bucket 这一份
   const doc = renderRecoveryDoc(manifest, { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });

@@ -122,7 +122,10 @@ function databaseListLines(writeDatabaseList = true): string[] {
  * 如实写出来,不让读者照做到失败才知道
  */
 function supabaseSchemaConflict(manifest: Manifest): string {
-  const conflicting = SUPABASE_SCHEMAS_WITH_TABLES.filter((name) => schemaSelected(manifest, name));
+  // auth 和开头用同一个判断(包括老 manifest 里 au* 这类模式加 schemas_include_auth 的情况)
+  const conflicting = SUPABASE_SCHEMAS_WITH_TABLES.filter((name) =>
+    name === "auth" ? authMaybeInMainDump(manifest) : schemaSelected(manifest, name)
+  );
   if (!conflicting.length) return "";
   const quoted = conflicting.map((name) => `\`${name}\``);
   const names = quoted.length === 1 ? quoted[0] : `${quoted.slice(0, -1).join(", ")} and ${quoted[quoted.length - 1]}`;
@@ -285,10 +288,11 @@ export function authRecoveryText(manifest: Manifest, place: RunbookPlace): AuthR
   const storagePolicies = storagePolicyCoverage(manifest) === "missing" ? "Storage access policies, " : "";
   const notCovered = `Supabase **Auth sessions and MFA factors, Auth settings (sign-in providers,
 SMTP, redirect URLs, email templates), ${storagePolicies}secret values, Edge Function
-code and most platform settings aren't in this snapshot**. After restoring, set the
-Auth and project settings up again in the new project, add your secrets and redeploy
-your Edge Functions from your own copies${storagePolicies ? ", and recreate the Storage access policies" : ""}. Sessions
-don't carry over, so users sign in again, and users who had MFA enroll again. The Auth users themselves
+code and most platform settings aren't in this snapshot**. In the new project,
+re-enter your secrets and redeploy your Edge Functions from your copies. Reapply
+your project settings, and reconfigure your sign-in providers, SMTP, redirect URLs
+and email templates.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""} Sessions don't carry over, so users
+sign in again, and users who had MFA enroll again. The Auth users themselves
 (IDs, emails, password hashes, sign-in identities) are in this snapshot and are
 restored in step 4 below, together with the database.
 ${authNotes.length ? `\n${authNotes.join("\n")}\n` : ""}`;
@@ -400,7 +404,7 @@ key reports a missing parent row, use the table and key values in the error to s
 what the restore is missing; ${
         place.kind === "folder"
           ? "email support@backupdrill.com with the snapshot time and the constraint name from the error."
-          : "`backupdrill restore` can add such a key as `NOT VALID` instead when the snapshot has both tables and their data, except keys involving partitioned tables, extension tables or generated columns, and keys it can't match to the archive's list."
+          : "`backupdrill restore` can add such a key as `NOT VALID` after the commit when the snapshot has both tables and their data. That excludes keys involving partitioned tables, extension tables or generated columns, and if the CLI can't match the foreign key definitions to the archive's list, it keeps all of them in the main transaction."
       } Do **not** use \`--clean\` against a Supabase project: it drops and
 recreates \`public\`, and the grants Supabase put on it go with it.
 `;
@@ -505,7 +509,8 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
   const auth = authText.included;
   // 备份范围选了 auth:主 dump 里有整个 auth schema,新项目自带 auth schema,手动和 CLI 都恢复不了它,
   // 不给会失败的步骤,只给联系方式(Storage 文件照常能恢复)
-  const supportOnly = authMaybeInMainDump(manifest);
+  // 备份范围选了 auth、又没有单独 auth.dump:开头换成提醒先读第 4 步,不给 CLI 那一节(CLI 的空目标检查必然拦下);手动步骤照给
+  const authInDump = authMaybeInMainDump(manifest);
   const hasCli = source.kind !== "drive";
   const storagePolicies = storagePolicyCoverage(manifest) === "missing" ? "Storage access policies, " : "";
 
@@ -544,17 +549,17 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
   // 没有 Auth 的快照。备份范围选了 auth 的快照另说:Auth 用户在主 dump 里,这里只列确实缺的东西
   const notCovered = auth
     ? auth.notCovered
-    : supportOnly
+    : authInDump
     ? `Supabase **Auth settings (sign-in providers, SMTP, redirect URLs, email templates),
 ${storagePolicies}secret values, Edge Function code and most platform settings aren't
-in this snapshot**. After restoring, set the Auth and project settings up again in
-the new project, add your secrets and redeploy your Edge Functions from your own
-copies${storagePolicies ? ", and recreate the Storage access policies" : ""}.
+in this snapshot**. In the new project, re-enter your secrets and redeploy your Edge
+Functions from your copies. Reapply your project settings, and reconfigure your
+sign-in providers, SMTP, redirect URLs and email templates.${storagePolicies ? " Recreate your policies on\n`storage.objects`." : ""}
 `
     : `Supabase **Auth users/sessions, ${storagePolicies}secret values, Edge Function code and
-most platform settings aren't in this snapshot**. After restoring, set the project
-settings up again in the new project, add your secrets and redeploy your Edge
-Functions from your own copies${storagePolicies ? ", and recreate the Storage access policies" : ""}. ${snapshotKind}
+most platform settings aren't in this snapshot**. In the new project, re-enter your
+secrets and redeploy your Edge Functions from your copies. Reapply your project
+settings.${storagePolicies ? " Recreate your policies on `storage.objects`." : ""} ${snapshotKind}
 
 If a table in this snapshot has a foreign key into \`auth.users\` (a \`profiles.id\`
 that references it, for example), copy the Auth users into the new project,
@@ -649,7 +654,7 @@ the data before you can fix that, delete that key's \`FK CONSTRAINT\` line from
 \`database.list\` (and its \`COMMENT ... CONSTRAINT\` line, if the key has a
 comment), run the restore again, and add the key back after fixing the reference.${
         hasCli
-          ? " `backupdrill restore` can add such a key as `NOT VALID` instead when the snapshot has both tables and their data, except keys involving partitioned tables, extension tables or generated columns, and keys it can't match to the archive's list."
+          ? " `backupdrill restore` can add such a key as `NOT VALID` after the commit when the snapshot has both tables and their data. That excludes keys involving partitioned tables, extension tables or generated columns, and if the CLI can't match the foreign key definitions to the archive's list, it keeps all of them in the main transaction."
           : ""
       } Do **not** use \`--clean\` against a Supabase project:
 it drops and recreates \`public\`, and the grants Supabase put on it go with it.
@@ -688,10 +693,13 @@ machine with the same \`BACKUPDRILL_TARGET_DATABASE_URL\`:
 
 - \`in progress\`: wait and check again;
 - \`aborted\`: the restore rolled back; fix the cause and run it again;
-- \`committed\`: the database part is done${storage ? " (Storage isn't; see below for retrying it)" : ""}; if it says the grants or foreign keys after the commit may be missing, run
-  \`backupdrill restore${source.kind === "download" ? ' --from-dir "<download folder>"' : ""} --finish --confirm-target <target-ref>\` with the same settings;
-- a different database: set \`BACKUPDRILL_TARGET_DATABASE_URL\` back to the target
-  you restored into and ask again;
+- \`committed\`: the database transaction committed; if it says the grants or foreign keys after the commit may be missing, run
+  \`backupdrill restore${source.kind === "download" ? ' --from-dir "<download folder>"' : ""} --finish --confirm-target <target-ref>\` with the same settings${
+        storage ? ". If Storage files are still missing, follow the Storage retry below" : ""
+      };
+- a different database: if \`BACKUPDRILL_TARGET_DATABASE_URL\` points somewhere else,
+  set it to the target you restored into and run \`backupdrill restore --status\`
+  again; if that target was recreated since, check it as below;
 - \`unknown\`, or no record on this machine: connect to the target and check for one
   of the snapshot's tables that wasn't there before, and whether \`auth.users\` has
   this snapshot's users; run the restore again only once you've confirmed it rolled
@@ -723,17 +731,17 @@ in step 4), and checks table counts and row presence${
 
   const intro =
     source.kind === "bucket"
-      ? supportOnly
+      ? authInDump
         ? `This file was written next to the snapshot it describes. ${AUTH_IN_DUMP_OPENER}`
-        : `This file was written next to the snapshot it describes. Even if BackupDrill (the
-service and the website) is unreachable, you can restore the database by following
-the manual steps below with standard PostgreSQL tools and the files in this bucket.`
+        : `This file was written next to the snapshot it describes. The manual steps below use
+standard PostgreSQL tools and the files in this bucket, and don't need the BackupDrill
+service or website.`
       : source.kind === "drive"
         ? `This file sits in the same Google Drive folder as the backup it describes:
 ${markdownCode(source.folderPath)}.${
-            supportOnly
+            authInDump
               ? ` ${AUTH_IN_DUMP_OPENER}`
-              : " Even if BackupDrill is unreachable, you can restore the database by\nfollowing the manual steps below with standard PostgreSQL tools and the files in\nthis folder."
+              : " The manual steps below use standard PostgreSQL tools and the files in\nthis folder, and don't need the BackupDrill service or website."
           }`
         : `To get this backup, open the project in BackupDrill, find this backup and select
 **Download**, then run the download script it gives you in a terminal. The folder
@@ -741,10 +749,10 @@ the script creates holds \`backupdrill-download.json\` and a \`files/\` folder: 
 file of the backup is in \`files/\` under a number (its \`path\`), and
 \`backupdrill-download.json\` gives each one's original name (its \`key\`, such as
 \`${ctx.snapshot}/dump.pgcustom\`).${
-            supportOnly
+            authInDump
               ? ` ${AUTH_IN_DUMP_OPENER}`
-              : ` Once you have the download, you can follow the
-manual steps below even if BackupDrill (the service and the website) is unreachable.`
+              : ` Once you have the download, the manual steps
+below don't need the BackupDrill service or website.`
           }`;
 
   const storageSection = storage
@@ -793,17 +801,16 @@ ${restoreSteps}
    these roles (and \`PUBLIC\`) on everything the restore created, then grants back
    what the source had at backup time (the same list is in manifest.json under
    \`database.grants\`). A grant whose object isn't in this restore is skipped with a warning:`
-       : `This snapshot was taken before BackupDrill recorded grants. The statements below
-   give the three roles every privilege on all tables and sequences in \`public\` and
-   \`EXECUTE\` on its functions, which is what new Supabase projects used to grant by
-   default. With these grants, anyone with your project's anon key can read and
-   write, through the Data API, every table in \`public\` whose Row Level Security
-   doesn't stop them. A view normally reads its tables with its owner's rights, so if
-   the owner bypasses RLS, the view can show rows a caller couldn't read directly (a
-   view created with \`security_invoker\` uses the caller's rights instead). For
-   anything you had kept private, replace these blanket statements with grants that
-   name the objects and privileges each role needs. Schemas other than \`public\`
-   get no grants here:`
+       : `This snapshot was taken before BackupDrill recorded grants. If you kept any
+   objects private, replace the statements below with grants that name the objects
+   and privileges each role needs. As written, they give the three roles every
+   privilege on all tables and sequences in \`public\` and \`EXECUTE\` on its
+   functions, which is what new Supabase projects used to grant by default. Anyone
+   with your project's anon key can then read and write, through the Data API, every
+   table in \`public\` whose Row Level Security doesn't stop them. Views use their
+   owner's rights by default and can show rows a caller couldn't read directly if the
+   owner bypasses RLS; a \`security_invoker\` view uses the caller's rights. Schemas
+   other than \`public\` get no grants here:`
    }
 
 ${sqlFence}sql
@@ -842,6 +849,6 @@ ${authText.contentsLine}- **Machine-readable inventory**: ${fileRef("manifest.js
 ## Not covered — plan for these separately
 
 ${notCovered}
-${restoreDatabase}${storageSection}${supportOnly ? "" : cliSection}More: https://backupdrill.com/docs/restore
+${restoreDatabase}${storageSection}${authInDump ? "" : cliSection}More: https://backupdrill.com/docs/restore
 `;
 }

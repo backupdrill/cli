@@ -98,10 +98,10 @@ test("授权那一步:有记录照记录给语句,旧快照给 Supabase 以前�
   const legacy = renderRecoveryDoc(manifest, ctx);
   assert.ok(legacy.includes("grant all on all tables in schema public to anon, authenticated, service_role;"));
   // 旧快照的授权说准范围:public 里全部表和序列的全部权限、函数的 EXECUTE;没开 RLS 的表会被 anon key 读写
-  assert.ok(legacy.includes("every privilege on all tables and sequences in `public`"));
-  assert.ok(legacy.includes("anyone with your project's anon key can read and\n   write, through the Data API, every table in `public` whose Row Level Security\n   doesn't stop them"));
-  assert.ok(legacy.includes("A view normally reads its tables with its owner's rights, so if\n   the owner bypasses RLS, the view can show rows a caller couldn't read directly"), "视图默认按属主权限读");
-  assert.ok(legacy.includes("replace these blanket statements with grants that\n   name the objects and privileges each role needs"));
+  assert.ok(legacy.includes("every\n   privilege on all tables and sequences in `public`"));
+  assert.ok(legacy.includes("Anyone\n   with your project's anon key can then read and write, through the Data API, every\n   table in `public` whose Row Level Security doesn't stop them"));
+  assert.ok(legacy.includes("Views use their\n   owner's rights by default and can show rows a caller couldn't read directly if the\n   owner bypasses RLS"), "视图默认按属主权限读");
+  assert.ok(legacy.includes("If you kept any\n   objects private, replace the statements below with grants that name the objects\n   and privileges each role needs."), "先说怎么做");
   const recorded = renderRecoveryDoc(
     {
       ...manifest,
@@ -207,7 +207,7 @@ test("三种目标共用一份手册:Google Drive 不给 CLI 命令、写文件�
   assert.equal(
     steps(drive),
     steps(renderRecoveryDoc(dbOnly, ctx)).replace(
-      " `backupdrill restore` can add such a key as `NOT VALID` instead when the snapshot has both tables and their data, except keys involving partitioned tables, extension tables or generated columns, and keys it can't match to the archive's list.",
+      " `backupdrill restore` can add such a key as `NOT VALID` after the commit when the snapshot has both tables and their data. That excludes keys involving partitioned tables, extension tables or generated columns, and if the CLI can't match the foreign key definitions to the archive's list, it keeps all of them in the main transaction.",
       ""
     )
   );
@@ -258,18 +258,18 @@ test("带 Auth 的 CLI 段:--status 的每种回答各给下一步", () => {
   for (const line of [
     "- `in progress`: wait and check again;",
     "- `aborted`: the restore rolled back; fix the cause and run it again;",
-    "- a different database: set `BACKUPDRILL_TARGET_DATABASE_URL` back to the target\n  you restored into and ask again;",
+    "- a different database: if `BACKUPDRILL_TARGET_DATABASE_URL` points somewhere else,\n  set it to the target you restored into and run `backupdrill restore --status`\n  again; if that target was recreated since, check it as below;",
     "- `unknown`, or no record on this machine: connect to the target and check for one\n  of the snapshot's tables that wasn't there before, and whether `auth.users` has\n  this snapshot's users",
   ]) {
     assert.ok(doc.includes(line), line);
   }
   // committed:桶的命令照常,托管下载的要带 --from-dir
   const committed = (from) =>
-    `- \`committed\`: the database part is done (Storage isn't; see below for retrying it); if it says the grants or foreign keys after the commit may be missing, run\n  \`backupdrill restore${from} --finish --confirm-target <target-ref>\` with the same settings;`;
+    `- \`committed\`: the database transaction committed; if it says the grants or foreign keys after the commit may be missing, run\n  \`backupdrill restore${from} --finish --confirm-target <target-ref>\` with the same settings. If Storage files are still missing, follow the Storage retry below;`;
   assert.ok(doc.includes(committed("")));
   const download = renderRunbook(withAuth, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "download" } });
   assert.ok(download.includes(committed(' --from-dir "<download folder>"')));
-  assert.ok(doc.includes("sessions don't carry over, so users sign in again") || doc.includes("Sessions\ndon't carry over, so users sign in again"));
+  assert.match(doc, /Sessions don't carry over, so users\s+sign in again/);
 });
 
 test("schema 名单:2.12.1 之前是模式(\"auth\"、AUTH 都算 auth),之后是真实名字(AUTH 就是 AUTH)", () => {
@@ -279,6 +279,10 @@ test("schema 名单:2.12.1 之前是模式(\"auth\"、AUTH 都算 auth),之后�
     const doc = renderRecoveryDoc(legacy(["public", pattern]), ctx);
     assert.ok(doc.includes("This snapshot was set to include the\n`auth` schema"), pattern);
   }
+  // au* 这类模式加 schemas_include_auth:开头和第 4 步的说明用同一个判断,不会指向一条不存在的说明
+  const starred = renderRecoveryDoc({ ...legacy(["public", "au*"]), auth: { status: "skipped", reason: "schemas_include_auth" } }, ctx);
+  assert.ok(starred.includes("read the note at the\nstart of step 4"));
+  assert.ok(starred.includes("This snapshot's schema list includes `auth`."));
   // 新 manifest 里 AUTH 是源库里真有的一个 schema,不是 Supabase 的 auth
   const realUpper = renderRecoveryDoc(modern(["public", "AUTH"]), ctx);
   assert.ok(!realUpper.includes("This snapshot was set to include the\n`auth` schema"));
