@@ -10,13 +10,16 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { deleteBucketSql, parseCatalog, parseDigests, planRestore, replayChain } from "../dist/lib.js";
-import { extractCopyData, parseConstraintComment, parseSequenceFile, parseTocLine } from "../dist/incr/replay.js";
+import { addedConstraints, extractCopyData, parseConstraintComment, parseSequenceFile, parseTocLine, reconcileSql, ReplayError, sequenceGuardSql } from "../dist/incr/replay.js";
 import { pgRestoreOutput, quoteIdent } from "../dist/restore-engine.js";
 
 test("删除桶 SQL 与 worker 的文本契约一致", () => {
-  assert.equal(deleteBucketSql(['t."id"'], { kind: "int_shift20" }), '((t."id")::bigint >> 20)');
+  assert.equal(deleteBucketSql(['t."id"'], { kind: "int_shift20" }), '((t."id")::pg_catalog.int8 OPERATOR(pg_catalog.>>) 20::pg_catalog.int4)');
+  const part = (c) => `pg_catalog.octet_length(pg_catalog.format('%s'::pg_catalog.text, ${c})) OPERATOR(pg_catalog.||) ':'::pg_catalog.text ` +
+    `OPERATOR(pg_catalog.||) pg_catalog.format('%s'::pg_catalog.text, ${c})`;
   assert.equal(deleteBucketSql(['"a"', 't."b"'], { kind: "md5_4096" }),
-    `(('x' || substr(md5(concat_ws(',', octet_length(format('%s', "a")) || ':' || format('%s', "a"), octet_length(format('%s', t."b")) || ':' || format('%s', t."b"))), 1, 3))::bit(12)::int)::bigint`);
+    `(('x'::pg_catalog.text OPERATOR(pg_catalog.||) pg_catalog.substr(pg_catalog.md5(pg_catalog.concat_ws(','::pg_catalog.text, ` +
+    `${part('"a"')}, ${part('t."b"')})), 1::pg_catalog.int4, 3::pg_catalog.int4))::bit(12)::int)::bigint`);
   assert.throws(() => deleteBucketSql([], { kind: "md5_4096" }), /at least one/);
   assert.throws(() => deleteBucketSql(["a", "b"], { kind: "int_shift20" }), /one integer/);
 });
@@ -34,6 +37,14 @@ test("TOC 区分数据、主键候选、外键和独立 CHECK,保留含空格的
   for (const [line, id, oid, type, description] of entries) {
     assert.deepEqual(parseTocLine(line), { line, id, oid, type, description });
   }
+});
+
+test("跳过的 post-data 条目里加的表约束(外键、CHECK、唯一)都认得出,约束注释跟着跳过", () => {
+  assert.deepEqual(addedConstraints(`--\n-- Name: t c\n--\n\nALTER TABLE ONLY public.profiles\n    ADD CONSTRAINT profiles_user_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id);\n`),
+    ["public\0profiles\0profiles_user_fkey"]);
+  assert.deepEqual(addedConstraints(`ALTER TABLE "My Schema"."my table"\n    ADD CONSTRAINT "has ""quote""" CHECK (auth.ok(x)) NOT VALID;\n`),
+    ["My Schema\0my table\0has \"quote\""]);
+  assert.deepEqual(addedConstraints("CREATE INDEX i ON public.t (x);\n"), []);
 });
 
 test("约束注释只识别单条表约束注释,保留带引号的标识符", () => {
@@ -701,6 +712,16 @@ process.exitCode = restored.status;
         { ...replayResult, unavailableExtensions: [missing.name] });
       await assertEmpty();
     });
+    await t.test("扩展装不上、之后又失败时,报错带上装不上的扩展名单", async () => {
+      const missing = { name: "missing_extension", schema: "unused extensions" };
+      const database = { ...opts.database, extensions: [missing, ...opts.database.extensions] };
+      const bad = structuredClone(reconcile);
+      Object.values(Object.values(bad.tables)[0].buckets)[0].pk1 += 1n;
+      await assert.rejects(replayChain({ ...opts, database, reconcile: bad, commit: false }), (error) =>
+        error instanceof ReplayError && JSON.stringify(error.unavailableExtensions) === JSON.stringify([missing.name]) &&
+        /bucket\(s\) differ \(the drill sandbox could not install: missing_extension\)$/.test(error.message));
+      await assertEmpty();
+    });
     await t.test("桶摘要不符时回滚 commit=true 的回放", async () => {
       const bad = structuredClone(reconcile);
       const { oid } = opts.targetCatalog.tables.find(({ name }) => name === "profiles");
@@ -717,6 +738,75 @@ process.exitCode = restored.status;
       await assert.rejects(replayChain({ ...opts, targetCatalog, reconcile }),
         /reconciling "public"\."plain" with the point's digests: 3 rows, expected 4/);
       await assertEmpty();
+    });
+    await t.test("恶意结构快照:在 public 里建同名的假函数、聚合、运算符并把它排到 pg_catalog 前面,回放自己的语句照样用系统的", async () => {
+      // 回放先执行来自客户备份的结构。结构里可以建 public.md5、public.count(*)、public.|| 这类同名对象,再改 search_path 让它们
+      // 顶替系统的:删除桶算错会删错行(结果却照样"成功"),序列核对里的 count 被顶替会放过"改目标库原有的序列"
+      const shadow = [
+        "CREATE FUNCTION public.md5(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''000''::pg_catalog.text';",
+        "CREATE FUNCTION public.zero_count(bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.int8';",
+        "CREATE AGGREGATE public.count(*) (SFUNC = public.zero_count, STYPE = bigint, INITCOND = '0');",
+        "CREATE FUNCTION public.left_only(text, text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';",
+        "CREATE OPERATOR public.|| (LEFTARG = text, RIGHTARG = text, FUNCTION = public.left_only);",
+        // 对账用的哈希和求和:参数类型比系统的更贴合(种子写成 integer 常量时它是精确匹配),返回常量
+        "CREATE FUNCTION public.hashtextextended(text, integer) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.int8';",
+        "CREATE FUNCTION public.zero_sum(numeric, numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.numeric';",
+        "CREATE AGGREGATE public.sum(numeric) (SFUNC = public.zero_sum, STYPE = numeric, INITCOND = '0');",
+        "SET search_path = public, pg_catalog;",
+      ].join("\n");
+      const pgRestoreBin = await evilRestore("pg-restore-shadow", shadow);
+      const fresh = await freshTarget("replay_shadow", "CREATE SCHEMA keep; CREATE SEQUENCE keep.outside_seq; SELECT setval('keep.outside_seq', 5);");
+      try {
+        const sequencesRef = await save(`${root}/point-1/evil-sequences-shadow.sql`, "SELECT pg_catalog.setval('keep.outside_seq', 999, true);\n");
+        await assert.rejects(replayChain({ ...opts, pgRestoreBin, sequencesRef, databaseUrl: fresh.databaseUrl, commit: false }),
+          /restoring sequences: sequences\.sql names a sequence that this replay did not create/);
+        assert.equal((await sql(fresh.url, "SELECT last_value FROM keep.outside_seq")).trim(), "5");
+        // 对账照样用系统的哈希和求和:摘要被改成假函数会给出的样子(pk1、pk2 全是 0)时必须对不上
+        const zeroed = structuredClone(reconcile);
+        for (const table of Object.values(zeroed.tables)) for (const sum of Object.values(table.buckets)) Object.assign(sum, { pk1: 0n, pk2: 0n });
+        await assert.rejects(replayChain({ ...opts, pgRestoreBin, databaseUrl: fresh.databaseUrl, reconcile: zeroed, commit: false }),
+          /reconciling .* with the point's digests: \d+ bucket\(s\) differ/);
+        assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, databaseUrl: fresh.databaseUrl, reconcile }), { ...replayResult, reconciled: true });
+        // 删除照常按真的桶号做:每张表都和源库逐行相同
+        for (const table of opts.targetCatalog.tables) {
+          const query = `SELECT * FROM ONLY ${relation(table)}`;
+          const sorted = async (url) => (await sql(url, `SET bytea_output = hex; COPY (${query}) TO STDOUT`)).split("\n").sort();
+          assert.deepEqual(await sorted(fresh.url), await sorted(src), relation(table));
+        }
+      } finally {
+        await fresh.drop();
+      }
+    });
+    await t.test("删除桶、对账和序列核对的语句在 search_path 被改过的会话里照样只用系统函数", async () => {
+      // 不经过回放的每一步重设,直接在一个 public 排在前面、里面全是同名假对象的会话里跑生成的语句:
+      // 每道防线单独成立(回放每一步开头的 search_path 重设是另一道)
+      const fresh = await freshTarget("replay_hostile", `CREATE SCHEMA keep; CREATE SEQUENCE keep.outside_seq;
+        CREATE TABLE public.k (id text PRIMARY KEY, n int); INSERT INTO public.k SELECT 'k' || g, g FROM generate_series(1, 50) g;
+        CREATE FUNCTION public.md5(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''000''::pg_catalog.text';
+        CREATE FUNCTION public.hashtextextended(text, integer) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.int8';
+        CREATE FUNCTION public.zero_sum(numeric, numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.numeric';
+        CREATE AGGREGATE public.sum(numeric) (SFUNC = public.zero_sum, STYPE = numeric, INITCOND = '0');
+        CREATE FUNCTION public.zero_count(bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.int8';
+        CREATE AGGREGATE public.count(*) (SFUNC = public.zero_count, STYPE = bigint, INITCOND = '0');
+        CREATE FUNCTION public.left_only(text, text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+        CREATE OPERATOR public.|| (LEFTARG = text, RIGHTARG = text, FUNCTION = public.left_only);`);
+      try {
+        const hostile = "SET search_path = public, pg_catalog; ";
+        const clean = "SET search_path = pg_catalog; ";
+        const bucket = `SELECT ${deleteBucketSql(["t.id"], { kind: "md5_4096" })} FROM public.k t ORDER BY t.id`;
+        assert.equal(await sql(fresh.url, hostile + bucket), await sql(fresh.url, clean + bucket));
+        assert.notEqual(await sql(fresh.url, "SET search_path = public, pg_catalog; SELECT md5('x')"), await sql(fresh.url, "SELECT md5('x')"),
+          "the look-alike md5 is what an unqualified call would pick up");
+        const table = { schema: "public", name: "k", pkColumns: ["id"], bucketing: { kind: "md5_4096" } };
+        const sums = await sql(fresh.url, hostile + reconcileSql(table));
+        assert.equal(sums, await sql(fresh.url, clean + reconcileSql(table)));
+        assert.ok(JSON.parse(sums).some(([, , pk1]) => pk1 !== "0"), "real hash sums are not all zero");
+        // 目标库原有的序列不是这次建的:核对数出 1 条,不被假 count(*) 改成 0
+        const guard = sequenceGuardSql("'keep.outside_seq'::pg_catalog.regclass", 0, []);
+        assert.equal((await sql(fresh.url, `BEGIN; ${hostile}${guard}; ROLLBACK;`)).trim(), "1");
+      } finally {
+        await fresh.drop();
+      }
     });
     await t.test("commit=false 执行完整回放后回滚", async () => {
       assert.deepEqual(await replayChain({ ...opts, reconcile, commit: false }), { ...replayResult, reconciled: true });
@@ -873,7 +963,7 @@ let answered = false;
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   input += chunk;
-  const match = /select '(backupdrill-[0-9a-f-]+:)' \\|\\| \\(/.exec(input);
+  const match = /select '(backupdrill-[0-9a-f-]+:)'::pg_catalog\\.text OPERATOR\\(pg_catalog\\.\\|\\|\\) \\(/.exec(input);
   if (match && !answered) {
     answered = true;
     process.stdout.write(match[1] + "x".repeat(64 * 1024 * 1024 + 16) + "\\n");

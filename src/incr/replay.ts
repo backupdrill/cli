@@ -25,6 +25,13 @@ export interface ReplayInputs {
   localPath(ref: { key: string; sha256: string | null }, signal?: AbortSignal): Promise<string>;
 }
 
+/** 回放失败,且沙箱里有扩展没装上(名单也在消息里):调用方据此把失败归到沙箱缺扩展 */
+export class ReplayError extends Error {
+  constructor(message: string, readonly unavailableExtensions: string[], options?: ErrorOptions) {
+    super(message, options);
+  }
+}
+
 export interface ReplayDatabase {
   /** 目标点 manifest 的 database.schemas,供沙箱判断哪些托管对象允许缺席 */
   schemas: string[];
@@ -235,6 +242,15 @@ function childResult(child: ChildProcess) {
   });
 }
 
+/**
+ * 回放自己发的语句只认系统的函数、运算符和类型。回放要先执行来自客户备份的结构,结构里可以在别的 schema 建同名的函数、聚合、
+ * 运算符(public.md5、public.count(*)、public.||),再把那个 schema 排到 pg_catalog 前面,让我们的删除桶、序列核对和标记回复
+ * 用上它们:删错行却照样"成功"、放过不该改的序列、伪造回复。所以每一步、每次取回复之前都把 search_path 设回 pg_catalog
+ * (临时 schema 排在最后:工件建的临时表、类型不能顶替系统的;临时 schema 本来就不参与函数和运算符的查找),
+ * 删除桶和核对的语句里函数、运算符再写全 pg_catalog。不用 SET LOCAL:提交以后还要取一次回复,事务外 SET LOCAL 会报警告
+ */
+const SYSTEM_SEARCH_PATH = "SET search_path = pg_catalog, pg_temp;\n";
+
 /** 一条查询回复(JSON)的上限:表再多,目录类的回复也远小于它 */
 const MAX_REPLY_CHARS = 64 * 1024 * 1024;
 
@@ -361,8 +377,9 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     // 每步等 psql 执行到标记再前进,管道里尚未执行完的 SQL 不能被误认为成功。
     // 用查询而不是 \echo 打标记:会话处于 \restrict 之下,不用任何元命令
     // 回复带上当前事务号(没分配过就是空串):工件里的 COMMIT / ROLLBACK 把回放事务结束掉时,这里就对不上
-    barrier: () => exchange(`\nselect '${marker}' || coalesce(pg_catalog.txid_current_if_assigned()::text, '');\n`),
-    query: (sql: string) => exchange(`\nselect '${marker}' || (${sql})::text;\n`),
+    barrier: () => exchange(`\n${SYSTEM_SEARCH_PATH}select '${marker}'::pg_catalog.text OPERATOR(pg_catalog.||) ` +
+      `coalesce(pg_catalog.txid_current_if_assigned()::pg_catalog.text, ''::pg_catalog.text);\n`),
+    query: (sql: string) => exchange(`\n${SYSTEM_SEARCH_PATH}select '${marker}'::pg_catalog.text OPERATOR(pg_catalog.||) (${sql})::pg_catalog.text;\n`),
   };
 }
 
@@ -472,6 +489,14 @@ const CONSTRAINT_COMMENT = new RegExp(
     String.raw`(?:'[^']*(?:''[^']*)*'|E'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*'|NULL);(?:\n(?:--[^\r\n]*)?)*$`,
 );
 
+const ADDED_CONSTRAINT = new RegExp(String.raw`^ALTER TABLE (?:ONLY )?(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) `, "gm");
+
+/** 一条 post-data 条目加的表约束(任何种类),写成 tableKey + "\0" + 约束名:用来认出跟着它一起跳过的约束注释 */
+export function addedConstraints(script: string): string[] {
+  return [...script.matchAll(ADDED_CONSTRAINT)].map(([, schema, name, constraint]) =>
+    `${tableKey({ schema: unquoteIdent(schema), name: unquoteIdent(name) })}\0${unquoteIdent(constraint)}`);
+}
+
 export function parseConstraintComment(script: string): { schema: string; name: string; constraint: string } | null {
   // 单条归档脚本的正文必须只有这条 COMMENT,否则不能根据一个匹配的行跳过整条目。
   const lines = script.split("\n");
@@ -510,8 +535,45 @@ function validateReconcile(reconcile: Digests, catalog: Map<number, CatalogTable
       throw new Error("reconcile.tables contains an OID outside the target catalog");
     }
     if (!record(entry?.buckets)) throw new Error(`reconcile.tables[${oid}].buckets must be an object`);
-    for (const bucket of Object.keys(entry.buckets)) parseDecimal(bucket, `reconcile.tables[${oid}] bucket`);
+    for (const [bucket, sum] of Object.entries(entry.buckets)) {
+      parseDecimal(bucket, `reconcile.tables[${oid}] bucket`);
+      // 必须是 parseDigests 解析出的 bigint:原始 JSON 的字符串会被当成"对不上",报成数据问题而不是传错了参数
+      if (!record(sum) || ![sum.n, sum.pk1, sum.pk2].every((value) => typeof value === "bigint")) {
+        throw new Error(`reconcile.tables[${oid}].buckets[${bucket}] must hold bigint n, pk1 and pk2 (parse the file with parseDigests)`);
+      }
+    }
   }
+}
+
+/**
+ * 一张有主键的表在回放目标上的桶摘要(JSON 数组,每项 [桶号, 行数, pk1 和, pk2 和])。口径和 worker 写端 summarizeTable 相同:
+ * 删除桶、主键文本、哈希种子 1 和 3、只看表自身的行(继承子表各自核对)。回放先执行了客户备份里的结构,
+ * 别的 schema 里可能有同名、参数更贴合的 hashtextextended / sum / count:函数和运算符都写全 pg_catalog、常量带类型(见 SYSTEM_SEARCH_PATH)
+ */
+export function reconcileSql(table: Pick<CatalogTable, "schema" | "name" | "pkColumns" | "bucketing">): string {
+  const pkColumns = table.pkColumns!.map((column) => `t.${quoteIdent(column)}`);
+  const pk = pkColumns.join(", ");
+  const bucket = deleteBucketSql(pkColumns, table.bucketing!);
+  const hash = (seed: number) => `pg_catalog.hashtextextended(row(${pk})::pg_catalog.text, ${seed}::pg_catalog.int8)`;
+  return `select coalesce(pg_catalog.json_agg(pg_catalog.json_build_array(b, n, pk1, pk2)), '[]'::pg_catalog.json) from (
+    select (${bucket})::pg_catalog.text as b, pg_catalog.count(*)::pg_catalog.text as n,
+      pg_catalog.sum(${hash(1)}::pg_catalog.numeric)::pg_catalog.text as pk1,
+      pg_catalog.sum(${hash(3)}::pg_catalog.numeric)::pg_catalog.text as pk2
+    from only ${qualified(table.schema, table.name)} t group by ${bucket}
+  ) sums`;
+}
+
+/**
+ * 序列核对:sequencesRegclasses 里有几条不是这次回放建的(目录行不由本事务写入、OID 不大于开事务时的下限、或者是开事务时就有的)。
+ * 这是安全闸,函数和运算符都写全 pg_catalog(见 SYSTEM_SEARCH_PATH)
+ */
+export function sequenceGuardSql(sequencesRegclasses: string, oidFloor: number, existing: number[]): string {
+  return `select pg_catalog.count(*) from pg_catalog.unnest(ARRAY[${sequencesRegclasses}]) r(oid)
+            left join pg_catalog.pg_class c on c.oid OPERATOR(pg_catalog.=) r.oid and c.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.char
+              and c.xmin OPERATOR(pg_catalog.=) pg_catalog.xid(pg_catalog.pg_current_xact_id())
+              and c.oid::pg_catalog.int8 OPERATOR(pg_catalog.>) ${oidFloor}::pg_catalog.int8
+              and not (c.oid OPERATOR(pg_catalog.=) any (${literal(`{${existing.join(",")}}`)}::pg_catalog.oid[]))
+            where c.oid is null`;
 }
 
 async function reconcileTables(
@@ -522,16 +584,7 @@ async function reconcileTables(
     const context = `reconciling ${relation} with the point's digests`;
     let actualRows = 0n;
     if (table.pkColumns?.length) {
-      // 与写端用相同的删除桶、主键文本和哈希种子;只看表自身的行,继承子表各自核对。
-      const pkColumns = table.pkColumns.map((column) => `t.${quoteIdent(column)}`);
-      const pk = pkColumns.join(", ");
-      const bucket = deleteBucketSql(pkColumns, table.bucketing!);
-      const buckets = JSON.parse(await query(`select coalesce(json_agg(json_build_array(b, n, pk1, pk2)), '[]') from (
-        select (${bucket})::text as b, count(*)::text as n,
-          sum(hashtextextended(row(${pk})::text, 1)::numeric)::text as pk1,
-          sum(hashtextextended(row(${pk})::text, 3)::numeric)::text as pk2
-        from only ${relation} t group by ${bucket}
-      ) sums`)) as Array<[string, string, string, string]>;
+      const buckets = JSON.parse(await query(reconcileSql(table))) as Array<[string, string, string, string]>;
       const expected = new Map(Object.entries(reconcile.tables[String(table.oid)].buckets));
       let differences = 0;
       for (const [b, n, pk1, pk2] of buckets) {
@@ -544,7 +597,7 @@ async function reconcileTables(
       differences += expected.size;
       if (differences) return `${context}: ${differences} bucket(s) differ`;
     } else {
-      actualRows = BigInt(await query(`select count(*) from only ${relation}`));
+      actualRows = BigInt(await query(`select pg_catalog.count(*) from only ${relation}`));
     }
     const expectedRows = BigInt(table.rowCount);
     if (actualRows !== expectedRows) return `${context}: ${actualRows} rows, expected ${expectedRows}`;
@@ -655,6 +708,8 @@ export async function replayChain(opts: {
     async function step<T>(name: string, run: () => Promise<T>, endsTransaction = false): Promise<T> {
       try {
         throwIfInterrupted();
+        // 上一步执行过归档 SQL,search_path 可能被它改了:这一步里我们自己的语句先回到系统的
+        await send(SYSTEM_SEARCH_PATH);
         const result = await run();
         const xidNow = await barrier();
         if (!endsTransaction && openXid !== undefined && xidNow !== openXid) throw new Error("the archive ended the replay transaction");
@@ -905,7 +960,7 @@ END $bd$;
               `CREATE TEMP TABLE pg_temp._bd_keep AS SELECT 0::bigint AS ${quoteIdent(bucketColumn)}, ${keys} FROM ONLY ${relation} WITH NO DATA;\n`);
             await gzipCopy(pk, "pg_temp._bd_keep", [bucketColumn, ...pkColumns]);
             // 不等桶来自 manifest,因为整桶删空时 pk 文件里没有一行能提供这个桶号。
-            await send(`DELETE FROM ONLY ${relation} t WHERE ${bucket} = ANY ('{${buckets}}'::bigint[])\n` +
+            await send(`DELETE FROM ONLY ${relation} t WHERE ${bucket} OPERATOR(pg_catalog.=) ANY ('{${buckets}}'::pg_catalog.int8[])\n` +
               `  AND NOT EXISTS (SELECT 1 FROM pg_temp._bd_keep k WHERE ${same("k", "t")});\n` +
               `INSERT INTO ${relation} (${cols}) OVERRIDING SYSTEM VALUE SELECT ${cols} FROM pg_temp._bd_rows;\n` +
               "DROP TABLE pg_temp._bd_rows, pg_temp._bd_keep;\n");
@@ -914,7 +969,8 @@ END $bd$;
         }
       }
 
-      const skippedForeignKeys = new Set<string>();
+      // 沙箱里按预期缺席跳过的表约束(外键、CHECK、唯一……):它们的约束注释也跟着跳过
+      const skippedConstraints = new Set<string>();
       const foreignKeys = await step("restoring remaining post-data", async () => {
         const entries = schema.post.filter((entry) => entry.type === "FK CONSTRAINT");
         const defs = parseForeignKeys(await ddl(schema.path, entries));
@@ -926,12 +982,12 @@ END $bd$;
           return true;
         }) : [];
         await send("CREATE TEMP TABLE pg_temp._bd_post_skips (entry_id integer, state text, message text) ON COMMIT DROP;\n");
-        const pendingForeignKeys = new Map<number, ReturnType<typeof parseForeignKeys>>();
+        const constraintsOf = new Map<number, string[]>();
         // 一条失败会中止同一个 EXECUTE 里的剩余语句,所以像全量演练的 pg_restore 一样逐条目继续。
         for (const entry of schema.post) {
           if (removed.has(entry.id)) continue;
           const script = await ddl(schema.path, [entry], ["--section=post-data"]);
-          if (entry.type === "FK CONSTRAINT") pendingForeignKeys.set(entry.id, parseForeignKeys(script));
+          if (entry.type.endsWith("CONSTRAINT")) constraintsOf.set(entry.id, addedConstraints(script));
           await send(guarded(script, entry.id));
         }
         const skips = JSON.parse(await query(
@@ -941,9 +997,7 @@ END $bd$;
         for (const [id, message] of skips) {
           if (!allowed.test(message)) throw new Error(`post-data: ${message.slice(0, 500)}`);
           result.expectedSkips++;
-          for (const fk of pendingForeignKeys.get(id) ?? []) {
-            skippedForeignKeys.add(`${tableKey(fk.table)}\0${fk.constraint}`);
-          }
+          for (const key of constraintsOf.get(id) ?? []) skippedConstraints.add(key);
         }
         return deferred;
       });
@@ -967,7 +1021,7 @@ END $bd$;
         for (const entry of constraintComments) {
           const script = await ddl(schema.path, [entry]);
           const comment = parseConstraintComment(script);
-          if (comment && skippedForeignKeys.has(`${tableKey(comment)}\0${comment.constraint}`)) {
+          if (comment && skippedConstraints.has(`${tableKey(comment)}\0${comment.constraint}`)) {
             result.expectedSkips++;
             continue;
           }
@@ -986,12 +1040,7 @@ END $bd$;
           // 开事务时记下的既有序列和 OID 下限在本进程里,工件里的 SQL 改不到:既有序列的目录行在回放中被改过(比如 GRANT)
           // 照样排除;开事务时别的事务已经建了、还没提交(所以不在清单里)的序列,OID 比下限小,也排除
           // (OID 计数器回绕时本次新建的序列也可能比下限小:那就拒绝,不会放过)
-          const outside = await query(`select count(*) from unnest(ARRAY[${names}]) r(oid)
-            left join pg_catalog.pg_class c on c.oid = r.oid and c.relkind = 'S'
-              and c.xmin = pg_catalog.xid(pg_catalog.pg_current_xact_id())
-              and c.oid::int8 > ${target.oidFloor}
-              and not (c.oid = any (${literal(`{${target.sequences.join(",")}}`)}::pg_catalog.oid[]))
-            where c.oid is null`);
+          const outside = await query(sequenceGuardSql(names, target.oidFloor, target.sequences));
           if (outside !== "0") throw new Error("sequences.sql names a sequence that this replay did not create");
           for (const record of records) {
             await send(`SELECT pg_catalog.setval(${literal(record.qualified)}::pg_catalog.regclass, ${record.value}, ${record.isCalled});\n`);
@@ -1044,6 +1093,11 @@ END $bd$;
         const outcome = await transactionOutcome(opts.databaseUrl, xid, { identity });
         if (outcome === "committed") return result;
         if (outcome === "unknown") throw new Error(`commit outcome is unknown for replay transaction ${xid}: ${(error as Error).message}`);
+      }
+      // 沙箱装不上的扩展要随失败一起交给调用方:全量演练靠这份名单把失败归到"沙箱缺扩展",而不是备份坏了
+      if (result.unavailableExtensions.length && error instanceof Error) {
+        throw new ReplayError(`${error.message} (the drill sandbox could not install: ${result.unavailableExtensions.join(", ")})`,
+          result.unavailableExtensions, { cause: error });
       }
       throw error;
     }
