@@ -453,7 +453,7 @@ process.exitCode = restored.status;
     });
     await t.test("回放读归档输出时按回放自己的上限,超了就拒绝", async () => {
       const path = await opts.inputs.localPath(opts.schemaRef);
-      await assert.rejects(pgRestoreOutput(pgRestore, ["-l", "--", path], { limit: 10 }), /larger than 10 characters/);
+      await assert.rejects(pgRestoreOutput(pgRestore, ["-l", "--", path], { limit: 10 }), /output exceeded BackupDrill's 10-character limit\./);
       assert.equal((await pgRestoreOutput(pgRestore, ["-l", "--", path])).code, 0);
     });
     await t.test("开事务前别的事务建了、回放期间才提交的序列,被工件改过目录行也不许 setval", async () => {

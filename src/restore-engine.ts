@@ -910,7 +910,7 @@ export async function pgRestoreOutput(
     );
     proc.on("close", (code) =>
       tooLarge
-        ? reject(new Error(`${bin} output is larger than ${limit} characters; refusing to read it`))
+        ? reject(new Error(`${bin} output exceeded BackupDrill's ${limit}-character limit.`))
         : resolve({ code, stdout, stderr })
     );
   });

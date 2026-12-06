@@ -136,6 +136,58 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
         assert.equal(manifest.dump.format, "custom");
       });
 
+      await t.test("onDumpReadEnd fires when pg_dump exits, before the upload finishes", async () => {
+        // 上传卡着(还没读完 dump 流就不结束)时,pg_dump 一退出就要通知:调用方据此不再拖着读源库和快照
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          let readEnded;
+          const readEnd = new Promise((resolve) => { readEnded = resolve; });
+          const events = [];
+          const files = new Map();
+          const store = {
+            createSnapshot: async () => ({
+              dumpKey: "example/demo/snap/dump.pgcustom",
+              storageFiles: null,
+              describe: (file) => file,
+              uploadDump: (body) => ({
+                done: (async () => {
+                  const chunks = [];
+                  for await (const chunk of body) chunks.push(chunk);
+                  // dump 的字节都收到了,但上传要等 pg_dump 退出的通知到了才算完
+                  await readEnd;
+                  events.push("upload done");
+                  files.set("dump.pgcustom", Buffer.concat(chunks));
+                })(),
+                abort: async () => {},
+              }),
+              writeRecoveryDoc: async () => {},
+              writeManifest: async () => {},
+            }),
+            openSnapshot: async () => { throw new Error("write-only test store"); },
+          };
+          const counts = [];
+          const manifest = await runBackup(
+            { projectName: "demo", schemas: ["public"], databaseUrl: url },
+            { store, incremental: { snapshotId: id, onDumpReadEnd: () => { events.push("read end"); counts.push(1); readEnded(); } } },
+          );
+          assert.deepEqual(events, ["read end", "upload done"]);
+          assert.equal(counts.length, 1);
+          assert.equal(createHash("sha256").update(files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+        } finally {
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+        }
+        // 回调出错不影响备份
+        const mem = memoryStore();
+        const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url },
+          { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpReadEnd: () => { throw new Error("read end broke"); } } });
+        assert.ok(mem.files.get("dump.pgcustom").length > 0);
+        assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+      });
+
       await t.test("with Auth on: the Auth dump imports the same caller snapshot", async () => {
         await sql(url, SETUP);
         const coordinator = new pg.Client({ connectionString: url });

@@ -235,6 +235,12 @@ export interface IncrementalHooks {
   tap?: (copy: Readable) => void;
   /** 主 dump 最终导入了这个快照(snapshot),还是回退成了普通导出(plain,这份全量不能入链,PRD §3.2) */
   onDumpMode?: (mode: "snapshot" | "plain") => void;
+  /**
+   * 主 dump 的 pg_dump 进程退出了:这次尝试对源库的读取结束(之后还有上传、Storage 同步,不再读源库)。
+   * 调用方据此叫停还没读完的旁路读取、放掉自己持有的快照(PRD §3.10:只在全量自己的读窗口里读)。
+   * 每次尝试都调一次;回调出错只记一句,不影响备份
+   */
+  onDumpReadEnd?: () => void;
 }
 
 /** 副本流最多积压这么多字节;调用方的解析掉队时宁可丢掉副本,也不能让 worker 内存跟着整份 dump 涨 */
@@ -264,6 +270,17 @@ export function feedTap(tap: Readable | undefined, chunk: Buffer): void {
   tap.push(Buffer.from(chunk));
   if (tap.readableLength > TAP_BUFFER_LIMIT) {
     tap.destroy(new Error(`the incremental tap fell more than ${TAP_BUFFER_LIMIT} bytes behind the dump`));
+  }
+}
+
+/** 通知调用方主 dump 读完了源库;回调出错只记一句(和 onDumpMode 一样接住 async 回调的失败) */
+function notifyDumpReadEnd(hooks: IncrementalHooks | undefined): void {
+  const warn = (error: unknown) =>
+    log.warn(`The incremental backup hook failed (${shortReason(error)}); the backup itself is unaffected.`);
+  try {
+    Promise.resolve(hooks?.onDumpReadEnd?.() as unknown).catch(warn);
+  } catch (error) {
+    warn(error);
   }
 }
 
@@ -317,6 +334,8 @@ async function streamPgDump(opts: {
   rewrite?: (stdout: Readable) => Readable;
   /** 字节流副本(增量备份的在途解析用,见 IncrementalHooks.tap):成功才正常结束,失败带错结束 */
   tap?: Readable;
+  /** pg_dump 进程退出(读源库结束)时调用一次,不管成败(见 IncrementalHooks.onDumpReadEnd) */
+  onReadEnd?: () => void;
 }): Promise<{ bytes: number; sha256: string }> {
   const hash = createHash("sha256");
   let bytes = 0;
@@ -385,6 +404,15 @@ async function streamPgDump(opts: {
     });
   }
 
+  // 读源库结束:pg_dump 退出(或根本没起来)就通知,不等上传
+  let readEnded = false;
+  const readEnd = () => {
+    if (readEnded) return;
+    readEnded = true;
+    opts.onReadEnd?.();
+  };
+  dump.once("exit", readEnd);
+  dump.once("error", readEnd);
   const dumpDone = new Promise<void>((resolve, reject) => {
     dump.on("error", reject); // 启动失败(如 ENOENT)
     dump.on("close", (code) =>
@@ -649,6 +677,7 @@ async function dumpWithAuth(
       args: mainDumpArgs(config.schemas, shared.id),
       upload: (body) => writer.uploadDump(body, relationBytes),
       tap: openTap(hooks),
+      onReadEnd: () => notifyDumpReadEnd(hooks),
       onFirstByte: () => {
         mainStarted = true;
         clearTimeout(mainStartWatchdog);
@@ -741,6 +770,7 @@ async function plainDumpAfterAuthReleased(
         args: mainDumpArgs(config.schemas),
         upload: (body) => writer.uploadDump(body, relationBytes),
         tap: openTap(hooks),
+      onReadEnd: () => notifyDumpReadEnd(hooks),
         onFirstByte: () => (started = true),
         endOnlyOnSuccess: true,
         boundedCleanup: true,
@@ -815,6 +845,7 @@ async function dumpUnderCallerSnapshot(
       args: mainDumpArgs(config.schemas, hooks.snapshotId),
       upload: (body) => writer.uploadDump(body, relationBytes),
       tap: openTap(hooks),
+      onReadEnd: () => notifyDumpReadEnd(hooks),
       onFirstByte: () => (started = true),
       // 可能重来、写同一个键:失败的这次绝不能正常结束上传,免得晚到的空上传盖掉重来的那份
       endOnlyOnSuccess: true,
