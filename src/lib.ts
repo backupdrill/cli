@@ -95,7 +95,7 @@ export { planRestore, ChainRefusal } from "./incr/plan.js";
 export type { ChainSource, PlannedTable, RestorePlan } from "./incr/plan.js";
 export { deleteBucketSql } from "./incr/bucket-sql.js";
 export { replayChain } from "./incr/replay.js";
-export type { ReplayInputs } from "./incr/replay.js";
+export type { ReplayDatabase, ReplayInputs } from "./incr/replay.js";
 // 增量备份给引擎的钩子(主 dump 导入调用方持有的快照、字节流副本)
 export type { IncrementalHooks } from "./backup.js";
 export { pgDumpConnection } from "./backup.js";

@@ -10,18 +10,26 @@ import { connectCancellable } from "../auth-backup.js";
 import { drainOrExit, firstPsqlError, transactionOutcome, type TargetIdentity } from "../auth-restore.js";
 import { MAX_COPY_HEADER, parseCopyHeader, parseCreateSchemas, parseForeignKeys, unquoteIdent } from "../dump-sql.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "../interrupt.js";
+import type { ExtensionInfo } from "../manifest.js";
 import { isDeferrableForeignKey, notValidStatement, tableKey } from "../orphaned-foreign-keys.js";
-import { assertNoHostOverride, credentialSafeDbArgs, firstRestoreError, libpqChildEnv, pgRestoreOutput, quoteIdent, urlSslModeOf, withoutRestrictWrapper } from "../restore-engine.js";
+import { assertNoHostOverride, credentialSafeDbArgs, firstRestoreError, libpqChildEnv, pgRestoreOutput, quoteIdent, sandboxManagedError, sandboxShimSql, urlSslModeOf, withoutRestrictWrapper } from "../restore-engine.js";
 import { guardArchiveTool } from "../pgbin.js";
 import { dumpUrlFor, isSupabaseHost } from "../supabase-ca.js";
 import { deleteBucketSql } from "./bucket-sql.js";
 import { parseDecimal } from "./digits.js";
-import { sourceByteaOutput, type Catalog, type FileRef } from "./format.js";
+import { sourceByteaOutput, type Catalog, type CatalogTable, type Digests, type FileRef } from "./format.js";
 import type { PlannedTable, RestorePlan } from "./plan.js";
 
 export interface ReplayInputs {
   /** signal:回放被取消或截止时触发,下载要随之中止 */
   localPath(ref: { key: string; sha256: string | null }, signal?: AbortSignal): Promise<string>;
+}
+
+export interface ReplayDatabase {
+  /** 目标点 manifest 的 database.schemas,供沙箱判断哪些托管对象允许缺席 */
+  schemas: string[];
+  /** 目标点 manifest 的 database.extensions,供沙箱预装扩展 */
+  extensions: Array<Pick<ExtensionInfo, "name" | "schema">>;
 }
 
 interface TocEntry {
@@ -420,7 +428,7 @@ const SEQUENCE_BATCH = 5_000;
  * 工件没法把回放事务的一部分提交掉。两层美元引号的标记是随机的,脚本里出现了就拒绝(不让它跳出字符串);
  * psql 也不在引号里认元命令。
  */
-function guarded(script: string): string {
+function guarded(script: string, postEntryId?: number): string {
   if (!script.trim()) return "";
   // EXECUTE 先把整段解析完再逐条执行:脚本开头的 SET standard_conforming_strings 来不及影响字符串怎么解析
   // (带反斜杠的默认值会被悄悄改写)。照脚本自己声明的值,在 DO 块之前单独设好;只认 on / off
@@ -443,7 +451,10 @@ function guarded(script: string): string {
   const inner = `bd${randomUUID().replace(/-/g, "")}`;
   const quote = (tag: string) => `$${tag}$`;
   if (script.includes(quote(outer)) || script.includes(quote(inner))) throw new Error("the archive SQL contains the replay's quoting tag");
-  return `\nSET standard_conforming_strings = ${strings};\nDO ${quote(outer)} BEGIN EXECUTE ${quote(inner)}${script}${quote(inner)}; END ${quote(outer)};\n`;
+  const handler = postEntryId === undefined ? "" : `
+    EXCEPTION WHEN undefined_table OR undefined_function OR undefined_object OR invalid_schema_name THEN
+      INSERT INTO pg_temp._bd_post_skips VALUES (${postEntryId}, SQLSTATE, SQLERRM);`;
+  return `\nSET standard_conforming_strings = ${strings};\nDO ${quote(outer)} BEGIN EXECUTE ${quote(inner)}${script}${quote(inner)};${handler} END ${quote(outer)};\n`;
 }
 
 const qualified = (schema: string, name: string) => `${quoteIdent(schema)}.${quoteIdent(name)}`;
@@ -456,6 +467,89 @@ const IDENT = String.raw`(?:"(?:[^"]|"")+"|[a-z_][a-z0-9_]*)`;
 const ADD_CONSTRAINT = new RegExp(
   String.raw`^ALTER (?:TABLE (?:ONLY )?|DOMAIN )(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) (PRIMARY KEY|CHECK|UNIQUE|EXCLUDE)\b`, "gm",
 );
+const CONSTRAINT_COMMENT = new RegExp(
+  String.raw`^COMMENT ON CONSTRAINT (${IDENT}) ON (${IDENT})\.(${IDENT}) IS ` +
+    String.raw`(?:'[^']*(?:''[^']*)*'|E'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*'|NULL);(?:\n(?:--[^\r\n]*)?)*$`,
+);
+
+export function parseConstraintComment(script: string): { schema: string; name: string; constraint: string } | null {
+  // 单条归档脚本的正文必须只有这条 COMMENT,否则不能根据一个匹配的行跳过整条目。
+  const lines = script.split("\n");
+  const start = lines.findIndex((line) => line.includes("\r") || !isPrologueLine(line));
+  if (start === -1) return null;
+  const match = CONSTRAINT_COMMENT.exec(lines.slice(start).join("\n"));
+  if (!match) return null;
+  const [, constraint, schema, name] = match;
+  return { schema: unquoteIdent(schema), name: unquoteIdent(name), constraint: unquoteIdent(constraint) };
+}
+
+function validateReplayDatabase(database: ReplayDatabase): void {
+  const name = (value: unknown): value is string => typeof value === "string" && value.length > 0 && !value.includes("\0");
+  if (!Array.isArray(database?.schemas) || !database.schemas.length || !Array.from(database.schemas).every(name)) {
+    throw new Error("database.schemas must be a nonempty array of nonempty strings");
+  }
+  const extensionName = (value: unknown) => name(value) && Buffer.byteLength(value, "utf8") <= MAX_IDENTIFIER_BYTES;
+  if (!Array.isArray(database.extensions) || !Array.from(database.extensions).every(
+    (extension) => extensionName(extension?.name) && extensionName(extension?.schema),
+  )) {
+    throw new Error(`database.extensions must contain nonempty names and schemas of at most ${MAX_IDENTIFIER_BYTES} bytes`);
+  }
+}
+
+function validateReconcile(reconcile: Digests, catalog: Map<number, CatalogTable>): void {
+  if (reconcile?.encoding !== "decimal-string-v1") throw new Error("reconcile.encoding must be decimal-string-v1");
+  const record = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!record(reconcile.tables)) throw new Error("reconcile.tables must be an object");
+  for (const [oid, table] of catalog) {
+    if (!table.pkColumns?.length) continue;
+    if (!Object.hasOwn(reconcile.tables, String(oid))) throw new Error(`reconcile.tables is missing OID ${oid}`);
+    if (!table.bucketing) throw new Error(`reconciling ${qualified(table.schema, table.name)} requires bucketing`);
+  }
+  for (const [oid, entry] of Object.entries(reconcile.tables)) {
+    if (!catalog.has(Number(oid)) || String(Number(oid)) !== oid) {
+      throw new Error("reconcile.tables contains an OID outside the target catalog");
+    }
+    if (!record(entry?.buckets)) throw new Error(`reconcile.tables[${oid}].buckets must be an object`);
+    for (const bucket of Object.keys(entry.buckets)) parseDecimal(bucket, `reconcile.tables[${oid}] bucket`);
+  }
+}
+
+async function reconcileTables(
+  tables: CatalogTable[], reconcile: Digests, query: (sql: string) => Promise<string>,
+): Promise<string | undefined> {
+  for (const table of tables) {
+    const relation = qualified(table.schema, table.name);
+    const context = `reconciling ${relation} with the point's digests`;
+    let actualRows = 0n;
+    if (table.pkColumns?.length) {
+      // 与写端用相同的删除桶、主键文本和哈希种子;只看表自身的行,继承子表各自核对。
+      const pkColumns = table.pkColumns.map((column) => `t.${quoteIdent(column)}`);
+      const pk = pkColumns.join(", ");
+      const bucket = deleteBucketSql(pkColumns, table.bucketing!);
+      const buckets = JSON.parse(await query(`select coalesce(json_agg(json_build_array(b, n, pk1, pk2)), '[]') from (
+        select (${bucket})::text as b, count(*)::text as n,
+          sum(hashtextextended(row(${pk})::text, 1)::numeric)::text as pk1,
+          sum(hashtextextended(row(${pk})::text, 3)::numeric)::text as pk2
+        from only ${relation} t group by ${bucket}
+      ) sums`)) as Array<[string, string, string, string]>;
+      const expected = new Map(Object.entries(reconcile.tables[String(table.oid)].buckets));
+      let differences = 0;
+      for (const [b, n, pk1, pk2] of buckets) {
+        const rows = BigInt(n);
+        actualRows += rows;
+        const sum = expected.get(b);
+        if (!sum || sum.n !== rows || sum.pk1 !== BigInt(pk1) || sum.pk2 !== BigInt(pk2)) differences++;
+        expected.delete(b);
+      }
+      differences += expected.size;
+      if (differences) return `${context}: ${differences} bucket(s) differ`;
+    } else {
+      actualRows = BigInt(await query(`select count(*) from only ${relation}`));
+    }
+    const expectedRows = BigInt(table.rowCount);
+    if (actualRows !== expectedRows) return `${context}: ${actualRows} rows, expected ${expectedRows}`;
+  }
+}
 
 // 经过普通视图的引用也可能通向另一张物化视图。按传递依赖数从少到多刷新,先有被引用的数据。
 function materializedViewsSql(existing: number[]): string {
@@ -489,18 +583,33 @@ export async function replayChain(opts: {
   commit: boolean;
   /**
    * 回放目标,必须明确写出。现在只支持演练沙箱(一次性的库,工件里的 SQL 以恢复角色执行,和今天的全量演练一样):
-   * 往真实目标(托管恢复)回放要先有事务内对账、对工件语句的检查和最小权限角色(统一清单)
+   * 往真实目标(托管恢复)回放还要有对工件语句的检查和最小权限角色(统一清单)
    */
   target: "sandbox";
+  database: ReplayDatabase;
+  /** 目标点经 parseDigests 解析的摘要,提供时在结束事务前对账 */
+  reconcile?: Digests;
   /** 调用方的截止或取消:触发时结束 psql,服务器回滚整笔事务(工件里的 SQL 可以先把 statement_timeout 关掉) */
   signal?: AbortSignal;
-}): Promise<{ tablesLoaded: number; rowsReplayed: number }> {
+}): Promise<{
+  tablesLoaded: number;
+  rowsReplayed: number;
+  /** 沙箱预期缺席的 post-data 条目数,含相应跳过的外键注释 */
+  expectedSkips: number;
+  /** 沙箱未能安装的扩展名 */
+  unavailableExtensions: string[];
+  /** 提供 reconcile 且对账通过时为 true */
+  reconciled: boolean;
+}> {
   if (opts.target !== "sandbox") throw new Error("incremental replay only runs into a drill sandbox for now; pass target: \"sandbox\"");
   // 连接串里的 host / dbname / user / options 之类不能把回放带到调用方核对过的目标以外
   assertNoHostOverride(opts.databaseUrl);
   // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
+  const { database, reconcile } = opts;
+  validateReplayDatabase(database);
   const byteaOutput = sourceByteaOutput(opts.targetCatalog.sessionSettings);
   const catalog = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
+  if (reconcile !== undefined) validateReconcile(reconcile, catalog);
   for (const { oid, replay } of opts.plan.tables) {
     const table = catalog.get(oid);
     if (!table) throw new Error(`OID ${oid} is missing from the target catalog`);
@@ -597,8 +706,7 @@ export async function replayChain(opts: {
       await send(COPY_END);
     }
 
-    let tablesLoaded = 0;
-    let rowsReplayed = 0;
+    const result = { tablesLoaded: 0, rowsReplayed: 0, expectedSkips: 0, unavailableExtensions: [] as string[], reconciled: false };
     let xid: string | undefined;
     let identity: TargetIdentity | undefined;
     let session: ServerSession | undefined;
@@ -619,14 +727,13 @@ export async function replayChain(opts: {
           'systemIdentifier', case when has_function_privilege('pg_control_system()', 'EXECUTE')
             then (select system_identifier::text from pg_control_system()) end,
           'version', current_setting('server_version_num')::int, 'encoding', current_setting('server_encoding'),
-          'schemas', array(select nspname from pg_namespace),
           'views', array(select oid::int8 from pg_class where relkind = 'm'),
           'sequences', array(select oid::int8 from pg_class where relkind = 'S'),
           'oidFloor', 'pg_temp._bd_oid_floor'::regclass::oid::int8,
           'xid', txid_current()::text,
           'session', json_build_object('pid', pg_backend_pid(), 'startedUs',
             (select (extract(epoch from backend_start) * 1000000)::int8::text from pg_stat_activity where pid = pg_backend_pid())))`)) as TargetIdentity & {
-          version: number; encoding: string; schemas: string[]; views: number[]; sequences: number[]; oidFloor: number; xid: string;
+          version: number; encoding: string; views: number[]; sequences: number[]; oidFloor: number; xid: string;
           session: { pid: number; startedUs: string | null };
         };
         identity = { databaseOid: info.databaseOid, systemIdentifier: info.systemIdentifier };
@@ -638,6 +745,24 @@ export async function replayChain(opts: {
         }
         if (info.encoding !== "UTF8") throw new Error("the target PostgreSQL database must use UTF8");
         return info;
+      });
+      await step("preparing the drill sandbox", async () => {
+        if (database.extensions.length) {
+          await send("CREATE TEMP TABLE pg_temp._bd_unavailable_extensions (ordinal integer, name text) ON COMMIT DROP;\n");
+          for (const [ordinal, { name, schema }] of database.extensions.entries()) {
+            // 扩展各用一个子事务,装不上时外层回放仍可继续。标识符由服务端引用,manifest 里的值只作为字面量传入。
+            await send(`DO ${literal(`BEGIN
+              EXECUTE pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', ${literal(schema)});
+              EXECUTE pg_catalog.format('CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I CASCADE', ${literal(name)}, ${literal(schema)});
+            EXCEPTION WHEN others THEN
+              INSERT INTO pg_temp._bd_unavailable_extensions VALUES (${ordinal}, ${literal(name)});
+            END;`)};\n`);
+          }
+          result.unavailableExtensions = JSON.parse(await query(
+            "select coalesce(json_agg(name order by ordinal), '[]') from pg_temp._bd_unavailable_extensions",
+          )) as string[];
+        }
+        await send(sandboxShimSql({ authFunctions: !database.schemas.includes("auth") }) + "\n");
       });
       const schema = await step("reading the target schema archive", async () => {
         const path = await opts.inputs.localPath(opts.schemaRef, signal);
@@ -651,8 +776,8 @@ export async function replayChain(opts: {
         const entries = schema.entries.filter((entry) => entry.type === "SCHEMA");
         const names = parseCreateSchemas(await ddl(schema.path, entries));
         if (names.length !== entries.length) throw new Error("schema definitions did not match the archive listing");
-        const present = new Set(target.schemas);
-        // 空库里通常也有 public,跳过已存在的 schema DDL 才能保留目标默认所有权。
+        const present = new Set<string>(JSON.parse(await query("select json_agg(nspname) from pg_catalog.pg_namespace")));
+        // 沙箱准备也会建 schema,这里读现状才能跳过冲突的 DDL 并保留目标所有权。
         const existing = new Set(entries.filter((_, i) => present.has(names[i])).map(({ id }) => id));
         const pre = schema.entries.filter(({ id }) => !removed.has(id) && !existing.has(id));
         await send(guarded(await ddl(schema.path, pre, ["--section=pre-data"])));
@@ -740,7 +865,7 @@ END $bd$;
           if (entries?.length !== 1) throw new Error(`expected one TABLE DATA entry for ${qualified(start.baseSchema, start.baseName)} (OID ${oid})`);
           await baselineCopy(base.path, entries[0], start, relation);
         });
-        tablesLoaded++;
+        result.tablesLoaded++;
       }
 
       for (const planned of opts.plan.tables) {
@@ -785,21 +910,41 @@ END $bd$;
               `INSERT INTO ${relation} (${cols}) OVERRIDING SYSTEM VALUE SELECT ${cols} FROM pg_temp._bd_rows;\n` +
               "DROP TABLE pg_temp._bd_rows, pg_temp._bd_keep;\n");
           });
-          rowsReplayed += rows.count;
+          result.rowsReplayed += rows.count;
         }
       }
 
+      const skippedForeignKeys = new Set<string>();
       const foreignKeys = await step("restoring remaining post-data", async () => {
         const entries = schema.post.filter((entry) => entry.type === "FK CONSTRAINT");
         const defs = parseForeignKeys(await ddl(schema.path, entries));
         const restored = new Set(opts.targetCatalog.tables.map(tableKey));
-        // 只有两端的数据都在链里,23503 才说明源库原有孤儿行。外部引用依旧按归档严格恢复。
+        // 只有两端的数据都在链里,23503 才说明源库原有孤儿行。
         const deferred = defs.length === entries.length ? defs.filter((fk, i) => {
           if (!isDeferrableForeignKey(fk, restored)) return false;
           removed.add(entries[i].id);
           return true;
         }) : [];
-        await send(guarded(await ddl(schema.path, schema.post.filter(({ id }) => !removed.has(id)), ["--section=post-data"])));
+        await send("CREATE TEMP TABLE pg_temp._bd_post_skips (entry_id integer, state text, message text) ON COMMIT DROP;\n");
+        const pendingForeignKeys = new Map<number, ReturnType<typeof parseForeignKeys>>();
+        // 一条失败会中止同一个 EXECUTE 里的剩余语句,所以像全量演练的 pg_restore 一样逐条目继续。
+        for (const entry of schema.post) {
+          if (removed.has(entry.id)) continue;
+          const script = await ddl(schema.path, [entry], ["--section=post-data"]);
+          if (entry.type === "FK CONSTRAINT") pendingForeignKeys.set(entry.id, parseForeignKeys(script));
+          await send(guarded(script, entry.id));
+        }
+        const skips = JSON.parse(await query(
+          "select coalesce(json_agg(json_build_array(entry_id, message) order by entry_id), '[]') from pg_temp._bd_post_skips",
+        )) as Array<[number, string]>;
+        const allowed = sandboxManagedError(database.schemas);
+        for (const [id, message] of skips) {
+          if (!allowed.test(message)) throw new Error(`post-data: ${message.slice(0, 500)}`);
+          result.expectedSkips++;
+          for (const fk of pendingForeignKeys.get(id) ?? []) {
+            skippedForeignKeys.add(`${tableKey(fk.table)}\0${fk.constraint}`);
+          }
+        }
         return deferred;
       });
       for (const fk of foreignKeys) {
@@ -819,7 +964,15 @@ END $bd$;
 END $bd$;
 `));
       await step("restoring constraint comments", async () => {
-        await send(guarded(await ddl(schema.path, constraintComments)));
+        for (const entry of constraintComments) {
+          const script = await ddl(schema.path, [entry]);
+          const comment = parseConstraintComment(script);
+          if (comment && skippedForeignKeys.has(`${tableKey(comment)}\0${comment.constraint}`)) {
+            result.expectedSkips++;
+            continue;
+          }
+          await send(guarded(script));
+        }
       });
       await step("restoring sequences", async () => {
         const path = await opts.inputs.localPath(opts.sequencesRef, signal);
@@ -863,6 +1016,12 @@ END $bd$;
         await step(`refreshing materialized view ${relation}`, () => send(`REFRESH MATERIALIZED VIEW ${relation};\n`));
       }
       await step("checking deferred constraints", () => send("SET CONSTRAINTS ALL IMMEDIATE;\n"));
+      if (reconcile !== undefined) {
+        const mismatch = await step("reconciling with the point's digests", () =>
+          reconcileTables(opts.targetCatalog.tables, reconcile, query));
+        if (mismatch) throw new Error(mismatch);
+        result.reconciled = true;
+      }
 
       if (opts.commit) {
         xid = await step("reading the replay transaction ID", () => query("select pg_current_xact_id()"));
@@ -873,7 +1032,7 @@ END $bd$;
       }
       psql.child.stdin.end();
       if ((await psql.closed).code !== 0) throw await psql.psqlError();
-      return { tablesLoaded, rowsReplayed };
+      return result;
     } catch (error) {
       // COPY 或 SQL 可能写到一半,此时关闭会话才能确保服务器回滚整笔事务。
       psql.child.kill("SIGTERM");
@@ -883,7 +1042,7 @@ END $bd$;
       if (!commitSent && session) await endServerSession(opts.databaseUrl, session, identity);
       if (commitSent && xid) {
         const outcome = await transactionOutcome(opts.databaseUrl, xid, { identity });
-        if (outcome === "committed") return { tablesLoaded, rowsReplayed };
+        if (outcome === "committed") return result;
         if (outcome === "unknown") throw new Error(`commit outcome is unknown for replay transaction ${xid}: ${(error as Error).message}`);
       }
       throw error;
