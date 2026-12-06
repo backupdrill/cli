@@ -10,18 +10,26 @@ import { connectCancellable } from "../auth-backup.js";
 import { drainOrExit, firstPsqlError, transactionOutcome, type TargetIdentity } from "../auth-restore.js";
 import { MAX_COPY_HEADER, parseCopyHeader, parseCreateSchemas, parseForeignKeys, unquoteIdent } from "../dump-sql.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "../interrupt.js";
+import type { ExtensionInfo } from "../manifest.js";
 import { isDeferrableForeignKey, notValidStatement, tableKey } from "../orphaned-foreign-keys.js";
-import { assertNoHostOverride, credentialSafeDbArgs, firstRestoreError, libpqChildEnv, pgRestoreOutput, quoteIdent, urlSslModeOf, withoutRestrictWrapper } from "../restore-engine.js";
+import { assertNoHostOverride, credentialSafeDbArgs, firstRestoreError, libpqChildEnv, pgRestoreOutput, quoteIdent, sandboxManagedError, sandboxShimSql, urlSslModeOf, withoutRestrictWrapper } from "../restore-engine.js";
 import { guardArchiveTool } from "../pgbin.js";
 import { dumpUrlFor, isSupabaseHost } from "../supabase-ca.js";
 import { deleteBucketSql } from "./bucket-sql.js";
 import { parseDecimal } from "./digits.js";
-import { sourceByteaOutput, type Catalog, type FileRef } from "./format.js";
+import { sourceByteaOutput, type Catalog, type CatalogTable, type Digests, type FileRef } from "./format.js";
 import type { PlannedTable, RestorePlan } from "./plan.js";
 
 export interface ReplayInputs {
   /** signal:回放被取消或截止时触发,下载要随之中止 */
   localPath(ref: { key: string; sha256: string | null }, signal?: AbortSignal): Promise<string>;
+}
+
+export interface ReplayDatabase {
+  /** 目标点 manifest 的 database.schemas,供沙箱判断哪些托管对象允许缺席 */
+  schemas: string[];
+  /** 目标点 manifest 的 database.extensions,供沙箱预装扩展 */
+  extensions: Array<Pick<ExtensionInfo, "name" | "schema"> & { version?: string }>;
 }
 
 interface TocEntry {
@@ -33,8 +41,12 @@ interface TocEntry {
 }
 
 /** pg_restore 生成的脚本头里会出现的行:注释、空行、SET、set_config、\restrict 包装 */
+// 会话设置的取值可以带引号,引号里可以有分号(SET default_tablespace = 'app;indexes';)。引号后面不许紧跟同一种引号:
+// '' 只能算引号里的转义,不能拆成两段,正则就只有一种匹配法,不会因为回溯卡住
+const SETTING_LINE = /^SET [a-z_]+ = (?:'(?:[^']|'')*'(?!')|"(?:[^"]|"")*"(?!")|[^;'"])*;$/;
+
 function isPrologueLine(line: string): boolean {
-  return line === "" || line.startsWith("--") || /^SET [a-z_]+ = [^;]*;$/.test(line) ||
+  return line === "" || line.startsWith("--") || SETTING_LINE.test(line) ||
     /^SELECT pg_catalog\.set_config\('[a-z_]+', '[^']*', false\);$/.test(line) || /^\\(?:un)?restrict \S+$/.test(line);
 }
 
@@ -457,7 +469,7 @@ const SEQUENCE_BATCH = 5_000;
  * 工件没法把回放事务的一部分提交掉。两层美元引号的标记是随机的,脚本里出现了就拒绝(不让它跳出字符串);
  * psql 也不在引号里认元命令。
  */
-function guarded(script: string): string {
+function guarded(script: string, postEntryId?: number): string {
   if (!script.trim()) return "";
   // EXECUTE 先把整段解析完再逐条执行:脚本开头的 SET standard_conforming_strings 来不及影响字符串怎么解析
   // (带反斜杠的默认值会被悄悄改写)。照脚本自己声明的值,在 DO 块之前单独设好;只认 on / off
@@ -480,7 +492,10 @@ function guarded(script: string): string {
   const inner = `bd${randomUUID().replace(/-/g, "")}`;
   const quote = (tag: string) => `$${tag}$`;
   if (script.includes(quote(outer)) || script.includes(quote(inner))) throw new Error("the archive SQL contains the replay's quoting tag");
-  return `\nSET standard_conforming_strings = ${strings};\nDO ${quote(outer)} BEGIN EXECUTE ${quote(inner)}${script}${quote(inner)}; END ${quote(outer)};\n`;
+  const handler = postEntryId === undefined ? "" : `
+    EXCEPTION WHEN undefined_table OR undefined_function OR undefined_object OR invalid_schema_name THEN
+      INSERT INTO pg_temp._bd_post_skips VALUES (${postEntryId}, SQLSTATE, SQLERRM);`;
+  return `\nSET standard_conforming_strings = ${strings};\nDO ${quote(outer)} BEGIN EXECUTE ${quote(inner)}${script}${quote(inner)};${handler} END ${quote(outer)};\n`;
 }
 
 const qualified = (schema: string, name: string) => `${quoteIdent(schema)}.${quoteIdent(name)}`;
@@ -493,6 +508,215 @@ const IDENT = String.raw`(?:"(?:[^"]|"")+"|[a-z_][a-z0-9_]*)`;
 const ADD_CONSTRAINT = new RegExp(
   String.raw`^ALTER (?:TABLE (?:ONLY )?|DOMAIN )(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) (PRIMARY KEY|CHECK|UNIQUE|EXCLUDE)\b`, "gm",
 );
+const CONSTRAINT_COMMENT = new RegExp(
+  String.raw`^COMMENT ON CONSTRAINT (${IDENT}) ON (DOMAIN )?(${IDENT})\.(${IDENT}) IS ` +
+    String.raw`(?:'[^']*(?:''[^']*)*'|E'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*'|NULL);(?:\n(?:--[^\r\n]*)?)*$`,
+);
+
+// 下面几个都只认归档条目最上面那一条语句(statementBody 去掉了 pg_restore 写的开头注释和会话设置):
+// 条目里别的语句、函数体、策略里的多行字符串里出现同样的文字都不算
+const ADDED_CONSTRAINT = new RegExp(String.raw`^ALTER (TABLE (?:ONLY )?|DOMAIN )(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) `);
+const CREATED_INDEX = new RegExp(String.raw`^CREATE (?:UNIQUE )?INDEX (${IDENT}) ON (?:ONLY )?(${IDENT})\.(${IDENT}) `);
+const TRIGGER_HEAD = new RegExp(String.raw`^CREATE (?:CONSTRAINT )?TRIGGER (${IDENT}) `);
+const TRIGGER_TARGET = new RegExp(String.raw`(${IDENT})\.(${IDENT}) `, "y");
+
+/**
+ * 触发器建在哪张表上:触发器名和 ON 之间是事件清单,带引号的列名、WHEN 里的字符串都可以含分号和" ON "。
+ * 一遍扫过去,跳过引号里的内容,找到第一个引号外的" ON <schema>.<表> ";不用带重复记号的正则,工件构造不出让它回溯卡死的输入
+ */
+function triggerOn(body: string): { name: string; schema: string; table: string } | null {
+  const head = TRIGGER_HEAD.exec(body);
+  if (!head) return null;
+  let quote: string | null = null;
+  for (let i = head[0].length; i < body.length; i++) {
+    const c = body[i];
+    if (quote) {
+      if (c === quote) {
+        if (body[i + 1] === quote) i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === ";") return null;
+    else if (body.startsWith(" ON ", i)) {
+      TRIGGER_TARGET.lastIndex = i + 4;
+      const target = TRIGGER_TARGET.exec(body);
+      if (target) return { name: head[1], schema: target[1], table: target[2] };
+    }
+  }
+  return null;
+}
+const CREATED_POLICY = new RegExp(String.raw`^CREATE POLICY (${IDENT}) ON (${IDENT})\.(${IDENT})[ ;\n]`);
+const CREATED_RULE = new RegExp(String.raw`^CREATE RULE (${IDENT}) AS\n    ON [A-Z]+ TO (${IDENT})\.(${IDENT})[ ;\n]`);
+
+/** 归档条目生成的脚本去掉开头的注释、空行和会话设置之后的正文 */
+function statementBody(script: string): string {
+  const lines = script.split("\n");
+  const start = lines.findIndex((line) => line.includes("\r") || !isPrologueLine(line));
+  return start === -1 ? "" : lines.slice(start).join("\n");
+}
+
+/** 约束在跳过名单里的键:表约束和域约束分开(同一个 schema 里表和域可以同名) */
+export function constraintKey(on: "table" | "domain", schema: string, name: string, constraint: string): string {
+  return `${on}\0${tableKey({ schema, name })}\0${constraint}`;
+}
+
+/** 一条 post-data 条目加的表约束或域约束(任何种类):用来认出跟着它一起跳过的约束注释 */
+export function addedConstraints(script: string): string[] {
+  const m = ADDED_CONSTRAINT.exec(statementBody(script));
+  if (!m) return [];
+  const [, kind, schema, name, constraint] = m;
+  return [constraintKey(kind.startsWith("DOMAIN") ? "domain" : "table", unquoteIdent(schema), unquoteIdent(name), unquoteIdent(constraint))];
+}
+
+/**
+ * 一条 post-data 条目建的对象(索引、触发器、策略、规则、表约束、域约束),写成和注释目标同一种键:
+ * 这条条目在沙箱里按预期缺席跳过时,它的注释也跟着跳过(注释在 post-data 和约束注释里都可能出现)
+ */
+export function createdObjects(script: string): string[] {
+  const body = statementBody(script);
+  const u = unquoteIdent;
+  let m: RegExpExecArray | null;
+  if ((m = CREATED_INDEX.exec(body))) return [["index", u(m[2]), u(m[1])].join("\0")];
+  const trigger = triggerOn(body);
+  if (trigger) return [["trigger", u(trigger.schema), u(trigger.table), u(trigger.name)].join("\0")];
+  if ((m = CREATED_POLICY.exec(body))) return [["policy", u(m[2]), u(m[3]), u(m[1])].join("\0")];
+  if ((m = CREATED_RULE.exec(body))) return [["rule", u(m[2]), u(m[3]), u(m[1])].join("\0")];
+  return addedConstraints(script);
+}
+
+const LITERAL = String.raw`(?:'[^']*(?:''[^']*)*'|E'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*'|NULL)`;
+const COMMENT_TAIL = String.raw` IS ${LITERAL};(?:\n(?:--[^\r\n]*)?)*$`;
+const OBJECT_COMMENT = new RegExp(String.raw`^COMMENT ON (?:INDEX (${IDENT})\.(${IDENT})|(TRIGGER|POLICY|RULE) (${IDENT}) ON (${IDENT})\.(${IDENT}))` + COMMENT_TAIL);
+
+/** 一条只含一个对象注释的归档脚本注释的是哪个对象(和 createdObjects 同一种键);认不出就是 null,照常严格执行 */
+export function commentTarget(script: string): string | null {
+  const lines = script.split("\n");
+  const start = lines.findIndex((line) => line.includes("\r") || !isPrologueLine(line));
+  if (start === -1) return null;
+  const constraint = parseConstraintComment(script);
+  if (constraint) return constraintKey(constraint.on, constraint.schema, constraint.name, constraint.constraint);
+  const m = OBJECT_COMMENT.exec(lines.slice(start).join("\n"));
+  if (!m) return null;
+  const u = unquoteIdent;
+  if (m[1]) return ["index", u(m[1]), u(m[2])].join("\0");
+  return [m[3].toLowerCase(), u(m[5]), u(m[6]), u(m[4])].join("\0");
+}
+
+/** 约束注释所属的对象:表约束(on: "table")或域约束(on: "domain") */
+export function parseConstraintComment(script: string): { on: "table" | "domain"; schema: string; name: string; constraint: string } | null {
+  // 单条归档脚本的正文必须只有这条 COMMENT,否则不能根据一个匹配的行跳过整条目。
+  const lines = script.split("\n");
+  const start = lines.findIndex((line) => line.includes("\r") || !isPrologueLine(line));
+  if (start === -1) return null;
+  const match = CONSTRAINT_COMMENT.exec(lines.slice(start).join("\n"));
+  if (!match) return null;
+  const [, constraint, domain, schema, name] = match;
+  return { on: domain ? "domain" : "table", schema: unquoteIdent(schema), name: unquoteIdent(name), constraint: unquoteIdent(constraint) };
+}
+
+function validateReplayDatabase(database: ReplayDatabase): void {
+  const name = (value: unknown): value is string => typeof value === "string" && value.length > 0 && !value.includes("\0");
+  if (!Array.isArray(database?.schemas) || !database.schemas.length || !Array.from(database.schemas).every(name)) {
+    throw new Error("database.schemas must be a nonempty array of nonempty strings");
+  }
+  const extensionName = (value: unknown) => name(value) && Buffer.byteLength(value, "utf8") <= MAX_IDENTIFIER_BYTES;
+  if (!Array.isArray(database.extensions) || !Array.from(database.extensions).every(
+    (extension) => extensionName(extension?.name) && extensionName(extension?.schema) &&
+      (extension.version === undefined || (name(extension.version) && extension.version.length <= 64)),
+  )) {
+    throw new Error(`database.extensions must contain nonempty names and schemas of at most ${MAX_IDENTIFIER_BYTES} bytes, and short versions`);
+  }
+}
+
+function validateReconcile(reconcile: Digests, catalog: Map<number, CatalogTable>): void {
+  if (reconcile?.encoding !== "decimal-string-v1") throw new Error("reconcile.encoding must be decimal-string-v1");
+  const record = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!record(reconcile.tables)) throw new Error("reconcile.tables must be an object");
+  for (const [oid, table] of catalog) {
+    if (!table.pkColumns?.length) continue;
+    if (!Object.hasOwn(reconcile.tables, String(oid))) throw new Error(`reconcile.tables is missing OID ${oid}`);
+    if (!table.bucketing) throw new Error(`reconciling ${qualified(table.schema, table.name)} requires bucketing`);
+  }
+  for (const [oid, entry] of Object.entries(reconcile.tables)) {
+    if (!catalog.has(Number(oid)) || String(Number(oid)) !== oid) {
+      throw new Error("reconcile.tables contains an OID outside the target catalog");
+    }
+    if (!record(entry?.buckets)) throw new Error(`reconcile.tables[${oid}].buckets must be an object`);
+    for (const [bucket, sum] of Object.entries(entry.buckets)) {
+      parseDecimal(bucket, `reconcile.tables[${oid}] bucket`);
+      // 必须是 parseDigests 解析出的 bigint:原始 JSON 的字符串会被当成"对不上",报成数据问题而不是传错了参数
+      if (!record(sum) || ![sum.n, sum.pk1, sum.pk2].every((value) => typeof value === "bigint")) {
+        throw new Error(`reconcile.tables[${oid}].buckets[${bucket}] must hold bigint n, pk1 and pk2 (parse the file with parseDigests)`);
+      }
+    }
+  }
+}
+
+/**
+ * 一张有主键的表在回放目标上的桶摘要(JSON 数组,每项 [桶号, 行数, pk1 和, pk2 和])。口径和 worker 写端 summarizeTable 相同:
+ * 删除桶、主键文本、哈希种子 1 和 3、只看表自身的行(继承子表各自核对)。回放先执行了客户备份里的结构,
+ * 别的 schema 里可能有同名、参数更贴合的 hashtextextended / sum / count:函数和运算符都写全 pg_catalog、常量带类型(见 SYSTEM_SEARCH_PATH)
+ */
+export function reconcileSql(table: Pick<CatalogTable, "schema" | "name" | "pkColumns" | "bucketing">): string {
+  const pkColumns = table.pkColumns!.map((column) => `t.${quoteIdent(column)}`);
+  const pk = pkColumns.join(", ");
+  const bucket = deleteBucketSql(pkColumns, table.bucketing!);
+  const hash = (seed: number) => `pg_catalog.hashtextextended(row(${pk})::pg_catalog.text, ${seed}::pg_catalog.int8)`;
+  return `select coalesce(pg_catalog.json_agg(pg_catalog.json_build_array(b, n, pk1, pk2)), '[]'::pg_catalog.json) from (
+    select (${bucket})::pg_catalog.text as b, pg_catalog.count(*)::pg_catalog.text as n,
+      pg_catalog.sum(${hash(1)}::pg_catalog.numeric)::pg_catalog.text as pk1,
+      pg_catalog.sum(${hash(3)}::pg_catalog.numeric)::pg_catalog.text as pk2
+    from only ${qualified(table.schema, table.name)} t group by ${bucket}
+    limit ${MAX_RECONCILE_BUCKETS + 1}
+  ) sums`;
+}
+
+/** 写端一张表最多 262,144 个删除桶(worker 的 MAX_BUCKET_ROWS;md5 分桶最多 4,096):回放出来的桶比这还多,不必聚合完就知道对不上 */
+export const MAX_RECONCILE_BUCKETS = 262_144;
+
+/**
+ * 序列核对:sequencesRegclasses 里有几条不是这次回放建的(目录行不由本事务写入、OID 不大于开事务时的下限、或者是开事务时就有的)。
+ * 这是安全闸,函数和运算符都写全 pg_catalog(见 SYSTEM_SEARCH_PATH)
+ */
+export function sequenceGuardSql(sequencesRegclasses: string, oidFloor: number, existing: number[]): string {
+  return `select pg_catalog.count(*) from pg_catalog.unnest(ARRAY[${sequencesRegclasses}]) r(oid)
+            left join pg_catalog.pg_class c on c.oid OPERATOR(pg_catalog.=) r.oid and c.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.char
+              and c.xmin OPERATOR(pg_catalog.=) pg_catalog.xid(pg_catalog.pg_current_xact_id())
+              and c.oid::pg_catalog.int8 OPERATOR(pg_catalog.>) ${oidFloor}::pg_catalog.int8
+              and not (c.oid OPERATOR(pg_catalog.=) any (${literal(`{${existing.join(",")}}`)}::pg_catalog.oid[]))
+            where c.oid is null`;
+}
+
+async function reconcileTables(
+  tables: CatalogTable[], reconcile: Digests, query: (sql: string) => Promise<string>,
+): Promise<string | undefined> {
+  for (const table of tables) {
+    const relation = qualified(table.schema, table.name);
+    const context = `reconciling ${relation} with the point's digests`;
+    let actualRows = 0n;
+    if (table.pkColumns?.length) {
+      const buckets = JSON.parse(await query(reconcileSql(table))) as Array<[string, string, string, string]>;
+      if (buckets.length > MAX_RECONCILE_BUCKETS) return `${context}: more than ${MAX_RECONCILE_BUCKETS} buckets`;
+      const expected = new Map(Object.entries(reconcile.tables[String(table.oid)].buckets));
+      let differences = 0;
+      for (const [b, n, pk1, pk2] of buckets) {
+        const rows = BigInt(n);
+        actualRows += rows;
+        const sum = expected.get(b);
+        if (!sum || sum.n !== rows || sum.pk1 !== BigInt(pk1) || sum.pk2 !== BigInt(pk2)) differences++;
+        expected.delete(b);
+      }
+      differences += expected.size;
+      if (differences) return `${context}: ${differences} bucket(s) differ`;
+    } else {
+      actualRows = BigInt(await query(`select pg_catalog.count(*) from only ${relation}`));
+    }
+    const expectedRows = BigInt(table.rowCount);
+    if (actualRows !== expectedRows) return `${context}: ${actualRows} rows, expected ${expectedRows}`;
+  }
+}
 
 // 经过普通视图的引用也可能通向另一张物化视图。按传递依赖数从少到多刷新,先有被引用的数据。
 function materializedViewsSql(existing: number[]): string {
@@ -526,18 +750,35 @@ export async function replayChain(opts: {
   commit: boolean;
   /**
    * 回放目标,必须明确写出。现在只支持演练沙箱(一次性的库,工件里的 SQL 以恢复角色执行,和今天的全量演练一样):
-   * 往真实目标(托管恢复)回放要先有事务内对账、对工件语句的检查和最小权限角色(统一清单)
+   * 往真实目标(托管恢复)回放还要有对工件语句的检查和最小权限角色(统一清单)
    */
   target: "sandbox";
+  database: ReplayDatabase;
+  /** 目标点经 parseDigests 解析的摘要,提供时在结束事务前对账 */
+  reconcile?: Digests;
   /** 调用方的截止或取消:触发时结束 psql,服务器回滚整笔事务(工件里的 SQL 可以先把 statement_timeout 关掉) */
   signal?: AbortSignal;
-}): Promise<{ tablesLoaded: number; rowsReplayed: number }> {
+}): Promise<{
+  tablesLoaded: number;
+  rowsReplayed: number;
+  /** 沙箱预期缺席的 post-data 条目数,含相应跳过的外键注释 */
+  expectedSkips: number;
+  /** 沙箱未能安装的扩展名 */
+  unavailableExtensions: string[];
+  /** 沙箱里没有源库记的那个版本、装成了默认版本的扩展 */
+  extensionsAtOtherVersions: string[];
+  /** 提供 reconcile 且对账通过时为 true */
+  reconciled: boolean;
+}> {
   if (opts.target !== "sandbox") throw new Error("incremental replay only runs into a drill sandbox for now; pass target: \"sandbox\"");
   // 连接串里的 host / dbname / user / options 之类不能把回放带到调用方核对过的目标以外
   assertNoHostOverride(opts.databaseUrl);
   // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
+  const { database, reconcile } = opts;
+  validateReplayDatabase(database);
   const byteaOutput = sourceByteaOutput(opts.targetCatalog.sessionSettings);
   const catalog = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
+  if (reconcile !== undefined) validateReconcile(reconcile, catalog);
   for (const { oid, replay } of opts.plan.tables) {
     const table = catalog.get(oid);
     if (!table) throw new Error(`OID ${oid} is missing from the target catalog`);
@@ -635,7 +876,7 @@ export async function replayChain(opts: {
       const gen = spawn(opts.pgRestoreBin, ["-a", "-L", listPath, "-f", "-", "--", path], {
         stdio: ["ignore", "pipe", "pipe"], env,
       });
-      const result = childResult(gen);
+      const exited = childResult(gen);
       let stopped = false;
       const stop = () => { if (!stopped) stopped = gen.kill("SIGTERM"); };
       if (signal.aborted) stop();
@@ -653,7 +894,7 @@ export async function replayChain(opts: {
           // psql 异步执行 COPY,确认这一张装完再换表,出错时才知道是哪一张;顺带核对还在回放事务里(和逐表一步时一样)
           if ((await barrier()) !== openXid) throw new Error("the archive ended the replay transaction");
           onTable(undefined);
-          tablesLoaded++;
+          result.tablesLoaded++;
         });
         const missing = remaining.values().next().value;
         if (missing) throw new Error(`the baseline archive had no data for ${qualified(missing.start.baseSchema, missing.start.baseName)}`);
@@ -661,15 +902,17 @@ export async function replayChain(opts: {
         if (!gen.stdout.readableEnded) stop();
         throw error;
       } finally {
-        const { code, stderr, spawnError } = await result;
+        const { code, stderr, spawnError } = await exited;
         signal.removeEventListener("abort", stop);
         if (spawnError) throw new Error(`pg_restore failed to start (${spawnError})`);
         if (code !== 0 && !stopped) throw new Error(`pg_restore exited (${code ?? "signal"}): ${firstRestoreError(stderr)}`);
       }
     }
 
-    let tablesLoaded = 0;
-    let rowsReplayed = 0;
+    const result = {
+      tablesLoaded: 0, rowsReplayed: 0, expectedSkips: 0, unavailableExtensions: [] as string[], extensionsAtOtherVersions: [] as string[],
+      reconciled: false,
+    };
     let xid: string | undefined;
     let identity: TargetIdentity | undefined;
     let session: ServerSession | undefined;
@@ -690,14 +933,13 @@ export async function replayChain(opts: {
           'systemIdentifier', case when has_function_privilege('pg_control_system()', 'EXECUTE')
             then (select system_identifier::text from pg_control_system()) end,
           'version', current_setting('server_version_num')::int, 'encoding', current_setting('server_encoding'),
-          'schemas', array(select nspname from pg_namespace),
           'views', array(select oid::int8 from pg_class where relkind = 'm'),
           'sequences', array(select oid::int8 from pg_class where relkind = 'S'),
           'oidFloor', 'pg_temp._bd_oid_floor'::regclass::oid::int8,
           'xid', txid_current()::text,
           'session', json_build_object('pid', pg_backend_pid(), 'startedUs',
             (select (extract(epoch from backend_start) * 1000000)::int8::text from pg_stat_activity where pid = pg_backend_pid())))`)) as TargetIdentity & {
-          version: number; encoding: string; schemas: string[]; views: number[]; sequences: number[]; oidFloor: number; xid: string;
+          version: number; encoding: string; views: number[]; sequences: number[]; oidFloor: number; xid: string;
           session: { pid: number; startedUs: string | null };
         };
         identity = { databaseOid: info.databaseOid, systemIdentifier: info.systemIdentifier };
@@ -709,6 +951,33 @@ export async function replayChain(opts: {
         }
         if (info.encoding !== "UTF8") throw new Error("the target PostgreSQL database must use UTF8");
         return info;
+      });
+      await step("preparing the drill sandbox", async () => {
+        if (database.extensions.length) {
+          for (const { name, schema, version } of database.extensions) {
+            // 扩展各用一个子事务,装不上时外层回放仍可继续。标识符由服务端引用,manifest 里的值只作为字面量传入。
+            // 先按源库记的版本装;沙箱没有这个版本时退回默认版本(全量演练也是按名字装默认版本)
+            const exact = version === undefined ? "" : `
+              BEGIN
+                EXECUTE pg_catalog.format('CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I VERSION %L CASCADE', ${literal(name)}, ${literal(schema)}, ${literal(version)});
+                RETURN;
+              EXCEPTION WHEN others THEN NULL;
+              END;`;
+            await send(`DO ${literal(`BEGIN
+              EXECUTE pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', ${literal(schema)});${exact}
+              EXECUTE pg_catalog.format('CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I CASCADE', ${literal(name)}, ${literal(schema)});
+            EXCEPTION WHEN others THEN NULL;
+            END;`)};\n`);
+          }
+          // 结果按装完以后沙箱里实际有什么来定,不按哪条语句成功:IF NOT EXISTS 遇到已经装着的(比如前一个扩展 CASCADE 带进来的)
+          // 也算成功,版本却可能不是源库的。版本差异真影响数据时,调用方的逐行核对会对不上
+          const installed = new Map(JSON.parse(await query(`select coalesce(pg_catalog.json_agg(pg_catalog.json_build_array(extname, extversion)), '[]')
+            from pg_catalog.pg_extension where extname OPERATOR(pg_catalog.=) any (ARRAY[${database.extensions.map(({ name }) => literal(name)).join(", ")}]::pg_catalog.text[])`)) as Array<[string, string]>);
+          result.unavailableExtensions = database.extensions.filter(({ name }) => !installed.has(name)).map(({ name }) => name);
+          result.extensionsAtOtherVersions = database.extensions
+            .filter(({ name, version }) => installed.has(name) && version !== undefined && installed.get(name) !== version).map(({ name }) => name);
+        }
+        await send(sandboxShimSql({ authFunctions: !database.schemas.includes("auth") }) + "\n");
       });
       const schema = await step("reading the target schema archive", async () => {
         const path = await opts.inputs.localPath(opts.schemaRef, signal);
@@ -722,8 +991,8 @@ export async function replayChain(opts: {
         const entries = schema.entries.filter((entry) => entry.type === "SCHEMA");
         const names = parseCreateSchemas(await ddl(schema.path, entries));
         if (names.length !== entries.length) throw new Error("schema definitions did not match the archive listing");
-        const present = new Set(target.schemas);
-        // 空库里通常也有 public,跳过已存在的 schema DDL 才能保留目标默认所有权。
+        const present = new Set<string>(JSON.parse(await query("select json_agg(nspname) from pg_catalog.pg_namespace")));
+        // 沙箱准备也会建 schema,这里读现状才能跳过冲突的 DDL 并保留目标所有权。
         const existing = new Set(entries.filter((_, i) => present.has(names[i])).map(({ id }) => id));
         const pre = schema.entries.filter(({ id }) => !removed.has(id) && !existing.has(id));
         await send(guarded(await ddl(schema.path, pre, ["--section=pre-data"])));
@@ -795,7 +1064,7 @@ END $bd$;
           continue;
         }
         await step(`loading ${start.kind} image at ${start.point} for ${relation}`, () => gzipCopy(start.file, relation, start.file.columns));
-        tablesLoaded++;
+        result.tablesLoaded++;
       }
       if (baselineTables.length) {
         const name = `loading baseline images for ${baselineTables.length} tables`;
@@ -850,21 +1119,46 @@ END $bd$;
               `INSERT INTO ${relation} (${cols}) OVERRIDING SYSTEM VALUE SELECT ${cols} FROM pg_temp._bd_rows;\n` +
               "DROP TABLE pg_temp._bd_rows, pg_temp._bd_keep;\n");
           });
-          rowsReplayed += rows.count;
+          result.rowsReplayed += rows.count;
         }
       }
 
+      // 沙箱里按预期缺席跳过的 post-data 对象(约束、索引、触发器、策略、规则):它们的注释也跟着跳过
+      const skippedObjects = new Set<string>();
+      const postComments: TocEntry[] = [];
       const foreignKeys = await step("restoring remaining post-data", async () => {
         const entries = schema.post.filter((entry) => entry.type === "FK CONSTRAINT");
         const defs = parseForeignKeys(await ddl(schema.path, entries));
         const restored = new Set(opts.targetCatalog.tables.map(tableKey));
-        // 只有两端的数据都在链里,23503 才说明源库原有孤儿行。外部引用依旧按归档严格恢复。
+        // 只有两端的数据都在链里,23503 才说明源库原有孤儿行。
         const deferred = defs.length === entries.length ? defs.filter((fk, i) => {
           if (!isDeferrableForeignKey(fk, restored)) return false;
           removed.add(entries[i].id);
           return true;
         }) : [];
-        await send(guarded(await ddl(schema.path, schema.post.filter(({ id }) => !removed.has(id)), ["--section=post-data"])));
+        await send("CREATE TEMP TABLE pg_temp._bd_post_skips (entry_id integer, state text, message text) ON COMMIT DROP;\n");
+        const objectsOf = new Map<number, string[]>();
+        // 一条失败会中止同一个 EXECUTE 里的剩余语句,所以像全量演练的 pg_restore 一样逐条目继续。
+        // 注释放到最后:注释的对象可能在沙箱里按预期缺席跳过了,要等知道跳过了哪些再执行
+        for (const entry of schema.post) {
+          if (removed.has(entry.id)) continue;
+          if (entry.type === "COMMENT") {
+            postComments.push(entry);
+            continue;
+          }
+          const script = await ddl(schema.path, [entry], ["--section=post-data"]);
+          objectsOf.set(entry.id, createdObjects(script));
+          await send(guarded(script, entry.id));
+        }
+        const skips = JSON.parse(await query(
+          "select coalesce(json_agg(json_build_array(entry_id, message) order by entry_id), '[]') from pg_temp._bd_post_skips",
+        )) as Array<[number, string]>;
+        const allowed = sandboxManagedError(database.schemas);
+        for (const [id, message] of skips) {
+          if (!allowed.test(message)) throw new Error(`post-data: ${message.slice(0, 500)}`);
+          result.expectedSkips++;
+          for (const key of objectsOf.get(id) ?? []) skippedObjects.add(key);
+        }
         return deferred;
       });
       for (const fk of foreignKeys) {
@@ -883,8 +1177,16 @@ END $bd$;
   END LOOP;
 END $bd$;
 `));
-      await step("restoring constraint comments", async () => {
-        await send(guarded(await ddl(schema.path, constraintComments)));
+      await step("restoring comments on constraints and other post-data objects", async () => {
+        for (const entry of [...postComments, ...constraintComments]) {
+          const script = await ddl(schema.path, [entry]);
+          const target = commentTarget(script);
+          if (target !== null && skippedObjects.has(target)) {
+            result.expectedSkips++;
+            continue;
+          }
+          await send(guarded(script));
+        }
       });
       await step("restoring sequences", async () => {
         const path = await opts.inputs.localPath(opts.sequencesRef, signal);
@@ -898,13 +1200,7 @@ END $bd$;
           // 开事务时记下的既有序列和 OID 下限在本进程里,工件里的 SQL 改不到:既有序列的目录行在回放中被改过(比如 GRANT)
           // 照样排除;开事务时别的事务已经建了、还没提交(所以不在清单里)的序列,OID 比下限小,也排除
           // (OID 计数器回绕时本次新建的序列也可能比下限小:那就拒绝,不会放过)
-          // 这条核对是安全闸:函数和运算符都写全 pg_catalog(见 SYSTEM_SEARCH_PATH)
-          const outside = await query(`select pg_catalog.count(*) from pg_catalog.unnest(ARRAY[${names}]) r(oid)
-            left join pg_catalog.pg_class c on c.oid OPERATOR(pg_catalog.=) r.oid and c.relkind OPERATOR(pg_catalog.=) 'S'::pg_catalog.char
-              and c.xmin OPERATOR(pg_catalog.=) pg_catalog.xid(pg_catalog.pg_current_xact_id())
-              and c.oid::pg_catalog.int8 OPERATOR(pg_catalog.>) ${target.oidFloor}::pg_catalog.int8
-              and not (c.oid OPERATOR(pg_catalog.=) any (${literal(`{${target.sequences.join(",")}}`)}::pg_catalog.oid[]))
-            where c.oid is null`);
+          const outside = await query(sequenceGuardSql(names, target.oidFloor, target.sequences));
           if (outside !== "0") throw new Error("sequences.sql names a sequence that this replay did not create");
           for (const record of records) {
             await send(`SELECT pg_catalog.setval(${literal(record.qualified)}::pg_catalog.regclass, ${record.value}, ${record.isCalled});\n`);
@@ -929,6 +1225,12 @@ END $bd$;
         await step(`refreshing materialized view ${relation}`, () => send(`REFRESH MATERIALIZED VIEW ${relation};\n`));
       }
       await step("checking deferred constraints", () => send("SET CONSTRAINTS ALL IMMEDIATE;\n"));
+      if (reconcile !== undefined) {
+        const mismatch = await step("reconciling with the point's digests", () =>
+          reconcileTables(opts.targetCatalog.tables, reconcile, query));
+        if (mismatch) throw new Error(mismatch);
+        result.reconciled = true;
+      }
 
       if (opts.commit) {
         xid = await step("reading the replay transaction ID", () => query("select pg_current_xact_id()"));
@@ -939,7 +1241,7 @@ END $bd$;
       }
       psql.child.stdin.end();
       if ((await psql.closed).code !== 0) throw await psql.psqlError();
-      return { tablesLoaded, rowsReplayed };
+      return result;
     } catch (error) {
       // COPY 或 SQL 可能写到一半,此时关闭会话才能确保服务器回滚整笔事务。
       psql.child.kill("SIGTERM");
@@ -949,8 +1251,13 @@ END $bd$;
       if (!commitSent && session) await endServerSession(opts.databaseUrl, session, identity);
       if (commitSent && xid) {
         const outcome = await transactionOutcome(opts.databaseUrl, xid, { identity });
-        if (outcome === "committed") return { tablesLoaded, rowsReplayed };
+        if (outcome === "committed") return result;
         if (outcome === "unknown") throw new Error(`commit outcome is unknown for replay transaction ${xid}: ${(error as Error).message}`);
+      }
+      // 沙箱装不上、或只装上了别的版本的扩展,随失败一起交给调用方当诊断信息(挂在原错误上,不改错误本身):
+      // 失败是不是因为它,要调用方结合别的证据判断,这里不替它下结论
+      if (error instanceof Error && (result.unavailableExtensions.length || result.extensionsAtOtherVersions.length)) {
+        Object.assign(error, { unavailableExtensions: result.unavailableExtensions, extensionsAtOtherVersions: result.extensionsAtOtherVersions });
       }
       throw error;
     }

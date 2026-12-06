@@ -9,9 +9,9 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { deleteBucketSql, parseCatalog, planRestore, replayChain } from "../dist/lib.js";
+import { deleteBucketSql, parseCatalog, parseDigests, planRestore, replayChain } from "../dist/lib.js";
 import { MAX_COPY_HEADER } from "../dist/dump-sql.js";
-import { extractCopyBlocks, parseSequenceFile, parseTocLine } from "../dist/incr/replay.js";
+import { addedConstraints, commentTarget, createdObjects, extractCopyBlocks, parseConstraintComment, parseSequenceFile, parseTocLine, reconcileSql, sequenceGuardSql } from "../dist/incr/replay.js";
 import { pgRestoreOutput, quoteIdent } from "../dist/restore-engine.js";
 
 test("删除桶 SQL 与 worker 的文本契约一致", () => {
@@ -38,6 +38,76 @@ test("TOC 区分数据、主键候选、外键和独立 CHECK,保留含空格的
   for (const [line, id, oid, type, description] of entries) {
     assert.deepEqual(parseTocLine(line), { line, id, oid, type, description });
   }
+});
+
+test("跳过的索引、触发器、策略、规则都认得出,它们的注释跟着跳过", () => {
+  // 每个条目一条语句:只认最上面那条
+  const created = [
+    "CREATE INDEX profiles_auth_idx ON public.profiles USING btree (auth.valid((handle)::text));",
+    'CREATE UNIQUE INDEX "Odd idx" ON ONLY "My Schema".t USING btree (x);',
+    "CREATE TRIGGER audit AFTER INSERT OR UPDATE ON public.profiles FOR EACH ROW EXECUTE FUNCTION auth.audit();",
+    'CREATE POLICY "owner only" ON public.profiles TO authenticated USING ((auth.uid() = id));',
+    "CREATE RULE keep AS\n    ON DELETE TO public.profiles DO INSTEAD NOTHING;",
+  ].flatMap((statement) => createdObjects(`--\n-- Name: x\n--\n\n${statement}\n`));
+  assert.deepEqual(created, [
+    "index\0public\0profiles_auth_idx", "index\0My Schema\0Odd idx",
+    "trigger\0public\0profiles\0audit", "policy\0public\0profiles\0owner only", "rule\0public\0profiles\0keep",
+  ]);
+  // 带引号的列名里有分号;策略的多行字符串里写着一行 CREATE INDEX:都只认条目最上面那条语句
+  assert.deepEqual(createdObjects('CREATE TRIGGER audit AFTER UPDATE OF "changed;at" ON public.profiles FOR EACH ROW WHEN ((new.note <> \'a;b\'::text)) EXECUTE FUNCTION auth.audit();\n'),
+    ["trigger\0public\0profiles\0audit"]);
+  assert.deepEqual(createdObjects("CREATE POLICY p ON public.profiles USING ((note <> 'x\nCREATE INDEX other_idx ON public.other USING btree (id)\n'::text));\n"),
+    ["policy\0public\0profiles\0p"]);
+  assert.deepEqual(createdObjects("SELECT 1;\nCREATE INDEX hidden ON public.t USING btree (x);\n"), []);
+  // 一长串成对的引号、最后对不上:一遍扫完就返回,不会回溯卡住
+  const started = Date.now();
+  assert.deepEqual(createdObjects(`CREATE TRIGGER t AFTER UPDATE OF ${'"a""'.repeat(5000)}x" ON nothing_here;\n`), []);
+  assert.deepEqual(createdObjects(`CREATE TRIGGER t AFTER UPDATE OF ${"'b''".repeat(5000)} ON`), []);
+  assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`);
+  // 带引号、引号里有分号的会话设置算开头的设置,后面的语句照常认
+  assert.deepEqual(createdObjects("SET default_tablespace = 'app;indexes';\n\nCREATE INDEX i ON public.t USING btree (x);\n"), ["index\0public\0i"]);
+  for (const [comment, target] of [
+    ["COMMENT ON INDEX public.profiles_auth_idx IS 'x';\n", "index\0public\0profiles_auth_idx"],
+    ["COMMENT ON TRIGGER audit ON public.profiles IS 'x';\n", "trigger\0public\0profiles\0audit"],
+    ['COMMENT ON POLICY "owner only" ON public.profiles IS NULL;\n', "policy\0public\0profiles\0owner only"],
+    ["COMMENT ON RULE keep ON public.profiles IS E'a\\nb';\n", "rule\0public\0profiles\0keep"],
+    ["COMMENT ON CONSTRAINT c ON public.profiles IS 'x';\n", "table\0public\0profiles\0c"],
+    ["COMMENT ON INDEX public.i IS 'x';\nSELECT 1;", null],
+    ["COMMENT ON TABLE public.profiles IS 'x';\n", null],
+  ]) assert.equal(commentTarget(comment), target, comment);
+});
+
+test("跳过的 post-data 条目里加的表约束(外键、CHECK、唯一)都认得出,约束注释跟着跳过", () => {
+  assert.deepEqual(addedConstraints(`--\n-- Name: t c\n--\n\nALTER TABLE ONLY public.profiles\n    ADD CONSTRAINT profiles_user_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id);\n`),
+    ["table\0public\0profiles\0profiles_user_fkey"]);
+  assert.deepEqual(addedConstraints(`ALTER TABLE "My Schema"."my table"\n    ADD CONSTRAINT "has ""quote""" CHECK (auth.ok(x)) NOT VALID;\n`),
+    ["table\0My Schema\0my table\0has \"quote\""]);
+  assert.deepEqual(addedConstraints(`ALTER DOMAIN public.handle\n    ADD CONSTRAINT handle_ok CHECK (auth.valid(VALUE)) NOT VALID;\n`),
+    ["domain\0public\0handle\0handle_ok"]);
+  assert.deepEqual(addedConstraints("CREATE INDEX i ON public.t (x);\n"), []);
+});
+
+test("约束注释只识别单条表约束注释,保留带引号的标识符", () => {
+  assert.deepEqual(parseConstraintComment("COMMENT ON CONSTRAINT profile_fk ON public.profiles IS 'owner''s profile';\n"), {
+    on: "table", schema: "public", name: "profiles", constraint: "profile_fk",
+  });
+  assert.deepEqual(parseConstraintComment("COMMENT ON CONSTRAINT handle_ok ON DOMAIN public.handle IS 'checked';\n"), {
+    on: "domain", schema: "public", name: "handle", constraint: "handle_ok",
+  });
+  assert.deepEqual(parseConstraintComment(`-- archive header
+SET standard_conforming_strings = on;
+
+COMMENT ON CONSTRAINT "user ""reference""" ON "app schema"."user profiles" IS E'first\\nsecond';
+
+-- PostgreSQL database dump complete
+`), { on: "table", schema: "app schema", name: "user profiles", constraint: 'user "reference"' });
+  for (const sql of [
+    "COMMENT ON CONSTRAINT profile_fk ON profiles IS 'owner';",
+    "COMMENT ON CONSTRAINT profile_fk ON public.profiles IS 'unterminated;",
+    "COMMENT ON CONSTRAINT profile_fk ON public.profiles IS 'owner';\nSELECT 1;",
+    "COMMENT ON CONSTRAINT profile_fk ON public.profiles IS 'owner';\n-- end\rSELECT 1;",
+    "COMMENT ON TABLE public.profiles IS 'notes\nCOMMENT ON CONSTRAINT profile_fk ON public.profiles IS NULL;';",
+  ]) assert.equal(parseConstraintComment(sql), null, sql);
 });
 
 async function* chunks(text, size) {
@@ -134,6 +204,8 @@ const root = "test-backups/demo";
 const chainId = u(100);
 const source = { projectRef: "abcdefghijklmnopqrst", databaseOid: 1, generation: "fixture" };
 const namespace = { endpoint: "", bucket: "test-backups", prefix: "test-backups", project: "demo" };
+const publicDatabase = { schemas: ["public"], extensions: [] };
+const authUid = "CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$";
 
 async function catalogOfSource(url) {
   const raw = await sql(url, `SET search_path = pg_catalog;
@@ -298,7 +370,12 @@ async function fixture(dir, url) {
     sql(url, `SELECT format('SELECT pg_catalog.setval(%L, %s, %s);', '${name}', last_value, is_called::text) FROM ${name}`)))).join(""));
   const digestsRef = await save(`${targetMeta}/digests.json.gz`, gzipSync(JSON.stringify(digests)));
   const manifest = {
-    schemaVersion: 3, kind: "incremental", database: { schemas: ["public"], tableCount: tables.length, grants: [], extensions: [] },
+    schemaVersion: 3, kind: "incremental", database: {
+      schemas: ["public"], tableCount: tables.length, grants: [],
+      // 和 worker 写端一样记源库装着的版本
+      extensions: JSON.parse(await sql(url, `SELECT json_agg(json_build_object('name', extname, 'version', extversion, 'schema', 'extensions')
+        ORDER BY extname) FROM pg_extension WHERE extname IN ('citext', 'ltree')`)),
+    },
     chain: { chainId, depth: 1, cursor: "20", snapshotXmax: "21", source, namespace, hashVersion: 1,
       formats: { digests: "decimal-string-v1" }, parent: { ...base, cursor: "10" }, base: { ...base, catalog: baseCatalogRef },
       meta: { schema: schemaRef, catalog: catalogRef, digests: digestsRef } },
@@ -309,11 +386,26 @@ async function fixture(dir, url) {
     readManifestText: (key) => readFile(paths.get(key), "utf8"), readStatus: async () => null,
   }, targetRef.key, targetRef.sha256, async (ref) => parseCatalog(gunzipSync(await readFile(await inputs.localPath(ref))).toString("utf8")),
   { prefix: namespace.prefix, project: namespace.project });
-  return { plan, targetCatalog, inputs, schemaRef, sequencesRef, baseDumpRef, sequenceNames, save, dumpSchema: (key) => dump(key, true) };
+  const reconcile = parseDigests(gunzipSync(await readFile(await inputs.localPath(digestsRef))).toString("utf8"));
+  return {
+    plan, targetCatalog, inputs, schemaRef, sequencesRef, baseDumpRef, database: manifest.database,
+    reconcile, sequenceNames, save, dumpSchema: (key) => dump(key, true),
+  };
 }
 
 async function setupSource(url) {
   await sql(url, `
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id uuid PRIMARY KEY);
+    ${authUid};
+    INSERT INTO auth.users VALUES ('${u(10)}');
+    CREATE TABLE public.profiles (
+      id uuid PRIMARY KEY, user_id uuid CONSTRAINT "profile user" REFERENCES auth.users(id),
+      handle extensions.citext, created_by uuid DEFAULT auth.uid()
+    );
+    COMMENT ON CONSTRAINT "profile user" ON public.profiles IS 'links to the user account';
+    CREATE POLICY profile_read ON public.profiles TO PUBLIC USING (created_by = auth.uid());
+    INSERT INTO public.profiles VALUES ('${u(11)}', '${u(10)}', 'Example', '${u(10)}');
     CREATE TABLE public.items (id uuid NOT NULL, units int NOT NULL, note text, doubled int GENERATED ALWAYS AS (units * 2) STORED,
       CONSTRAINT "item key" PRIMARY KEY (id), CONSTRAINT "item key extra" UNIQUE (note), CONSTRAINT units_valid CHECK (units >= 0));
     INSERT INTO public.items (id, units, note) VALUES ('${u(1)}', 12, 'original'), ('${u(2)}', 1, 'old');
@@ -354,15 +446,14 @@ test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体�
     await sql(`${host}/postgres`, "CREATE DATABASE replay_source");
     await sql(`${host}/postgres`, "CREATE DATABASE replay_target");
     await sql(`${host}/postgres`, "ALTER DATABASE replay_source SET bytea_output = 'escape'");
-    for (const db of ["replay_source", "replay_target"]) {
-      await sql(`${host}/${db}`, "CREATE SCHEMA extensions; CREATE EXTENSION citext SCHEMA extensions; CREATE EXTENSION ltree SCHEMA extensions");
-    }
     const src = `${host}/replay_source`;
     const target = `${host}/replay_target`;
     const databaseUrl = target.replace("postgres@", "postgres:replay-test@");
+    await sql(src, "CREATE SCHEMA extensions; CREATE EXTENSION citext SCHEMA extensions; CREATE EXTENSION ltree SCHEMA extensions");
     await setupSource(src);
-    const { sequenceNames, save, dumpSchema, ...inputs } = await fixture(dir, src);
+    const { reconcile, sequenceNames, save, dumpSchema, ...inputs } = await fixture(dir, src);
     const opts = { ...inputs, databaseUrl, pgRestoreBin: pgRestore, psqlBin: psql, commit: true, target: "sandbox" };
+    const replayResult = { tablesLoaded: 9, rowsReplayed: 12, expectedSkips: 2, unavailableExtensions: [], extensionsAtOtherVersions: [], reconciled: false };
     const assertEmpty = async () => assert.equal((await sql(target, `SELECT relname FROM pg_class
       WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','m','S','v')`)).trim(), "");
 
@@ -473,7 +564,7 @@ process.exitCode = restored.status;
     await t.test("恶意结构快照:很长的输出行不进内存,回放照常", async () => {
       // 不以随机标记开头的行一旦确定不是标记就丢弃,不整行缓存
       const pgRestoreBin = await evilRestore("pg-restore-long-line", "SELECT repeat('x', 5000000);");
-      assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+      assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, commit: false }), replayResult);
       await assertNoSideEffects();
     });
     // 服务器上除了查询用的这一条,目标库里没有别的会话,也没有谁拿着锁
@@ -608,7 +699,7 @@ process.exitCode = restored.status;
       const targetCatalog = structuredClone(opts.targetCatalog);
       const items = targetCatalog.tables.find(({ name }) => name === "renamed items");
       items.checks[0].def = "CHECK (units >= 0)); COPY (SELECT 1) TO PROGRAM 'touch /tmp/pwned-check'; --";
-      assert.deepEqual(await replayChain({ ...opts, targetCatalog, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+      assert.deepEqual(await replayChain({ ...opts, targetCatalog, commit: false }), replayResult);
       await assert.rejects(run("docker", ["exec", id, "test", "-e", "/tmp/pwned-check"]));
       await assertNoSideEffects();
     });
@@ -631,7 +722,7 @@ process.exitCode = restored.status;
       const fresh = await freshTarget("replay_strings");
       try {
         await sql(`${host}/postgres`, "ALTER DATABASE replay_strings SET standard_conforming_strings = off");
-        assert.deepEqual(await replayChain({ ...opts, databaseUrl: fresh.databaseUrl }), { tablesLoaded: 8, rowsReplayed: 12 });
+        assert.deepEqual(await replayChain({ ...opts, databaseUrl: fresh.databaseUrl }), replayResult);
         // 两边按同一个设置显示,比的是存下来的值
         const defaultOf = (url) => sql(url, `SET standard_conforming_strings = on; SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
           WHERE adrelid = 'public.plain'::regclass AND adnum = (SELECT attnum FROM pg_attribute WHERE attrelid = 'public.plain'::regclass AND attname = 'payload')`);
@@ -648,7 +739,7 @@ process.exitCode = restored.status;
         const fresh = await freshTarget("replay_comment");
         try {
           const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-commented.pgcustom`);
-          assert.deepEqual(await replayChain({ ...opts, schemaRef, databaseUrl: fresh.databaseUrl, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+          assert.deepEqual(await replayChain({ ...opts, schemaRef, databaseUrl: fresh.databaseUrl, commit: false }), replayResult);
         } finally {
           await fresh.drop();
         }
@@ -662,7 +753,7 @@ process.exitCode = restored.status;
       try {
         await sql(`${host}/postgres`, "ALTER DATABASE replay_timeout SET statement_timeout = '300ms'");
         const pgRestoreBin = await evilRestore("pg-restore-slow", "SELECT pg_sleep(1);");
-        assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, databaseUrl: fresh.databaseUrl, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+        assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, databaseUrl: fresh.databaseUrl, commit: false }), replayResult);
       } finally {
         await fresh.drop();
       }
@@ -673,7 +764,7 @@ process.exitCode = restored.status;
       try {
         // 第二批把序列设到 4242:提交后能看到,说明第二批也执行了
         const sequencesRef = await save(`${root}/point-1/batched-sequences.sql`, filler + "SELECT pg_catalog.setval('public.example_seq', 4242, true);\n");
-        assert.deepEqual(await replayChain({ ...opts, databaseUrl: fresh.databaseUrl, sequencesRef }), { tablesLoaded: 8, rowsReplayed: 12 });
+        assert.deepEqual(await replayChain({ ...opts, databaseUrl: fresh.databaseUrl, sequencesRef }), replayResult);
         assert.equal((await sql(fresh.url, "SELECT last_value FROM public.example_seq")).trim(), "4242");
       } finally {
         await fresh.drop();
@@ -689,6 +780,144 @@ process.exitCode = restored.status;
       }
       await assertNoSideEffects();
     });
+    await t.test("调用 auth 函数的表达式索引在沙箱里按预期缺席跳过,它的注释跟着跳过", async () => {
+      await sql(src, `CREATE FUNCTION auth.valid(value text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+        CREATE INDEX profiles_auth_idx ON public.profiles (auth.valid(handle::text));
+        COMMENT ON INDEX public.profiles_auth_idx IS 'checked by auth';`);
+      try {
+        const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-index-comment.pgcustom`);
+        assert.deepEqual(await replayChain({ ...opts, schemaRef, commit: false }), { ...replayResult, expectedSkips: replayResult.expectedSkips + 2 });
+        await assertEmpty();
+      } finally {
+        await sql(src, "DROP INDEX public.profiles_auth_idx; DROP FUNCTION auth.valid(text);");
+      }
+    });
+    await t.test("调用 auth 函数的触发器(列名带分号)在沙箱里按预期缺席跳过,它的注释跟着跳过", async () => {
+      await sql(src, `CREATE FUNCTION auth.audit() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+        ALTER TABLE public.profiles ADD COLUMN "changed;at" timestamptz;
+        CREATE TRIGGER audit AFTER UPDATE OF "changed;at" ON public.profiles FOR EACH ROW EXECUTE FUNCTION auth.audit();
+        COMMENT ON TRIGGER audit ON public.profiles IS 'audited by auth';`);
+      try {
+        const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-trigger-comment.pgcustom`);
+        // 加了一列:目录里的列清单跟着结构快照走,只看注释跟着触发器跳过,不提交
+        const targetCatalog = structuredClone(opts.targetCatalog);
+        const profiles = targetCatalog.tables.find(({ name }) => name === "profiles");
+        profiles.columns = [...profiles.columns, "changed;at"];
+        assert.deepEqual(await replayChain({ ...opts, schemaRef, targetCatalog, commit: false }), { ...replayResult, expectedSkips: replayResult.expectedSkips + 2 });
+        await assertEmpty();
+      } finally {
+        await sql(src, `DROP TRIGGER audit ON public.profiles; ALTER TABLE public.profiles DROP COLUMN "changed;at"; DROP FUNCTION auth.audit();`);
+      }
+    });
+    await t.test("表空间名带分号的索引在沙箱里按预期缺席跳过,它的注释照样跟着跳过", async () => {
+      // pg_restore 给这个索引的脚本开头会写 SET default_tablespace = 'app;indexes';
+      await run("docker", ["exec", id, "sh", "-c", "mkdir -p /tmp/app_indexes && chown postgres /tmp/app_indexes"]);
+      await sql(`${host}/postgres`, `CREATE TABLESPACE "app;indexes" LOCATION '/tmp/app_indexes'`);
+      await sql(src, `CREATE FUNCTION auth.valid(value text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+        CREATE INDEX profiles_ts_idx ON public.profiles (auth.valid(handle::text)) TABLESPACE "app;indexes";
+        COMMENT ON INDEX public.profiles_ts_idx IS 'in a quoted tablespace';`);
+      try {
+        const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-tablespace.pgcustom`);
+        assert.deepEqual(await replayChain({ ...opts, schemaRef, commit: false }), { ...replayResult, expectedSkips: replayResult.expectedSkips + 2 });
+        await assertEmpty();
+      } finally {
+        await sql(src, "DROP INDEX public.profiles_ts_idx; DROP FUNCTION auth.valid(text);");
+        await sql(`${host}/postgres`, `DROP TABLESPACE "app;indexes"`);
+      }
+    });
+    await t.test("调用 auth 函数的域约束在沙箱里按预期缺席跳过,它的约束注释跟着跳过", async () => {
+      await sql(src, `CREATE FUNCTION auth.valid(value text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+        CREATE DOMAIN public.handle AS text;
+        ALTER DOMAIN public.handle ADD CONSTRAINT handle_ok CHECK (auth.valid(VALUE)) NOT VALID;
+        COMMENT ON CONSTRAINT handle_ok ON DOMAIN public.handle IS 'checked by auth';`);
+      try {
+        const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-domain.pgcustom`);
+        assert.deepEqual(await replayChain({ ...opts, schemaRef, commit: false }), { ...replayResult, expectedSkips: replayResult.expectedSkips + 2 });
+        await assertEmpty();
+      } finally {
+        await sql(src, "DROP DOMAIN public.handle; DROP FUNCTION auth.valid(text);");
+      }
+    });
+    await t.test("manifest 声明带 auth 时,指向 auth.users 的缺失外键使整笔回滚", async () => {
+      // 先放一份 uid() 让表的默认值能建出来,才能单独验证 post-data 的 auth 缺席分类。
+      await sql(target, `CREATE SCHEMA auth; ${authUid};`);
+      try {
+        const database = { ...opts.database, schemas: ["public", "auth"] };
+        await assert.rejects(replayChain({ ...opts, database }),
+          /restoring remaining post-data: post-data: relation "auth\.users" does not exist/);
+        await assertEmpty();
+      } finally {
+        await sql(target, "DROP SCHEMA auth CASCADE");
+      }
+    });
+    await t.test("表达式索引的非托管错误使回放失败,缺对象 SQLSTATE 也要核对主消息", async () => {
+      try {
+        for (const [state, error] of [
+          [" USING ERRCODE = '42P01'", /restoring remaining post-data: post-data: relation "public\.ghost" does not exist/],
+          ["", /restoring remaining post-data: psql exited \(3\): relation "public\.ghost" does not exist/],
+        ]) {
+          await sql(src, `CREATE OR REPLACE FUNCTION public.source_only(value uuid) RETURNS uuid LANGUAGE plpgsql IMMUTABLE AS $$
+            BEGIN
+              IF current_database() <> 'replay_source' THEN
+                RAISE EXCEPTION 'relation "public.ghost" does not exist'${state};
+              END IF;
+              RETURN value;
+            END $$;
+            CREATE INDEX IF NOT EXISTS profiles_source_only ON public.profiles (public.source_only(id));`);
+          const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-index-${state ? "missing" : "raise"}.pgcustom`);
+          await assert.rejects(replayChain({ ...opts, schemaRef }), error);
+          await assertEmpty();
+        }
+      } finally {
+        await sql(src, "DROP FUNCTION IF EXISTS public.source_only(uuid) CASCADE");
+      }
+    });
+    await t.test("扩展装不上时记录名字,其余扩展和回放仍能完成", async () => {
+      const missing = { name: "missing_'\\extension", schema: "unused extensions" };
+      const database = { ...opts.database, extensions: [missing, ...opts.database.extensions] };
+      assert.deepEqual(await replayChain({ ...opts, database, commit: false }),
+        { ...replayResult, unavailableExtensions: [missing.name] });
+      await assertEmpty();
+      // 一个扩展 CASCADE 带进来的依赖已经装着(版本不是源库记的):IF NOT EXISTS 照样"成功",也要记下来
+      const earth = (await sql(target, "SELECT default_version FROM pg_available_extensions WHERE name = 'earthdistance'")).trim();
+      const cascaded = { ...opts.database, extensions: [...opts.database.extensions,
+        { name: "earthdistance", version: earth, schema: "extensions" }, { name: "cube", version: "0.9", schema: "extensions" }] };
+      assert.deepEqual(await replayChain({ ...opts, database: cascaded, commit: false }),
+        { ...replayResult, extensionsAtOtherVersions: ["cube"] });
+      await assertEmpty();
+      // 沙箱没有源库记的那个版本:退回默认版本装上,并记下来
+      const otherVersion = { ...opts.database, extensions: opts.database.extensions.map((e) => (e.name === "citext" ? { ...e, version: "0.0.1" } : e)) };
+      assert.deepEqual(await replayChain({ ...opts, database: otherVersion, commit: false }),
+        { ...replayResult, extensionsAtOtherVersions: ["citext"] });
+      await assertEmpty();
+    });
+    await t.test("扩展装不上、之后又失败时,报错带上装不上的扩展名单", async () => {
+      const missing = { name: "missing_extension", schema: "unused extensions" };
+      const database = { ...opts.database, extensions: [missing, ...opts.database.extensions] };
+      const bad = structuredClone(reconcile);
+      Object.values(Object.values(bad.tables)[0].buckets)[0].pk1 += 1n;
+      // 名单挂在原错误上当诊断信息,错误本身(这里是对账不符)不变
+      await assert.rejects(replayChain({ ...opts, database, reconcile: bad, commit: false }), (error) =>
+        JSON.stringify(error.unavailableExtensions) === JSON.stringify([missing.name]) && /1 bucket\(s\) differ$/.test(error.message));
+      await assertEmpty();
+    });
+    await t.test("桶摘要不符时回滚 commit=true 的回放", async () => {
+      const bad = structuredClone(reconcile);
+      const { oid } = opts.targetCatalog.tables.find(({ name }) => name === "profiles");
+      Object.values(bad.tables[oid].buckets)[0].pk1 += 1n;
+      await assert.rejects(replayChain({ ...opts, reconcile: bad }),
+        /reconciling "public"\."profiles" with the point's digests: 1 bucket\(s\) differ/);
+      await assertEmpty();
+      assert.equal(await sql(target, "SELECT count(*) FROM pg_namespace WHERE nspname IN ('auth', 'extensions')"), "0\n");
+    });
+    await t.test("无主键表的行数不符时回滚", async () => {
+      const targetCatalog = structuredClone(opts.targetCatalog);
+      const plain = targetCatalog.tables.find(({ name }) => name === "plain");
+      plain.rowCount = (BigInt(plain.rowCount) + 1n).toString();
+      await assert.rejects(replayChain({ ...opts, targetCatalog, reconcile }),
+        /reconciling "public"\."plain" with the point's digests: 3 rows, expected 4/);
+      await assertEmpty();
+    });
     await t.test("恶意结构快照:在 public 里建同名的假函数、聚合、运算符并把它排到 pg_catalog 前面,回放自己的语句照样用系统的", async () => {
       // 回放先执行来自客户备份的结构。结构里可以建 public.md5、public.count(*)、public.|| 这类同名对象,再改 search_path 让它们
       // 顶替系统的:删除桶算错会删错行(结果却照样"成功"),序列核对里的 count 被顶替会放过"改目标库原有的序列"
@@ -698,6 +927,10 @@ process.exitCode = restored.status;
         "CREATE AGGREGATE public.count(*) (SFUNC = public.zero_count, STYPE = bigint, INITCOND = '0');",
         "CREATE FUNCTION public.left_only(text, text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';",
         "CREATE OPERATOR public.|| (LEFTARG = text, RIGHTARG = text, FUNCTION = public.left_only);",
+        // 对账用的哈希和求和:参数类型比系统的更贴合(种子写成 integer 常量时它是精确匹配),返回常量
+        "CREATE FUNCTION public.hashtextextended(text, integer) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.int8';",
+        "CREATE FUNCTION public.zero_sum(numeric, numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.numeric';",
+        "CREATE AGGREGATE public.sum(numeric) (SFUNC = public.zero_sum, STYPE = numeric, INITCOND = '0');",
         "SET search_path = public, pg_catalog;",
       ].join("\n");
       const pgRestoreBin = await evilRestore("pg-restore-shadow", shadow);
@@ -707,7 +940,12 @@ process.exitCode = restored.status;
         await assert.rejects(replayChain({ ...opts, pgRestoreBin, sequencesRef, databaseUrl: fresh.databaseUrl, commit: false }),
           /restoring sequences: sequences\.sql names a sequence that this replay did not create/);
         assert.equal((await sql(fresh.url, "SELECT last_value FROM keep.outside_seq")).trim(), "5");
-        assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, databaseUrl: fresh.databaseUrl }), { tablesLoaded: 8, rowsReplayed: 12 });
+        // 对账照样用系统的哈希和求和:摘要被改成假函数会给出的样子(pk1、pk2 全是 0)时必须对不上
+        const zeroed = structuredClone(reconcile);
+        for (const table of Object.values(zeroed.tables)) for (const sum of Object.values(table.buckets)) Object.assign(sum, { pk1: 0n, pk2: 0n });
+        await assert.rejects(replayChain({ ...opts, pgRestoreBin, databaseUrl: fresh.databaseUrl, reconcile: zeroed, commit: false }),
+          /reconciling .* with the point's digests: \d+ bucket\(s\) differ/);
+        assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, databaseUrl: fresh.databaseUrl, reconcile }), { ...replayResult, reconciled: true });
         // 删除照常按真的桶号做:每张表都和源库逐行相同
         for (const table of opts.targetCatalog.tables) {
           const query = `SELECT * FROM ONLY ${relation(table)}`;
@@ -718,8 +956,43 @@ process.exitCode = restored.status;
         await fresh.drop();
       }
     });
+    await t.test("删除桶、对账和序列核对的语句在 search_path 被改过的会话里照样只用系统函数", async () => {
+      // 不经过回放的每一步重设,直接在一个 public 排在前面、里面全是同名假对象的会话里跑生成的语句:
+      // 每道防线单独成立(回放每一步开头的 search_path 重设是另一道)
+      const fresh = await freshTarget("replay_hostile", `CREATE SCHEMA keep; CREATE SEQUENCE keep.outside_seq;
+        CREATE TABLE public.k (id text PRIMARY KEY, n int); INSERT INTO public.k SELECT 'k' || g, g FROM generate_series(1, 50) g;
+        CREATE FUNCTION public.md5(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''000''::pg_catalog.text';
+        CREATE FUNCTION public.hashtextextended(text, integer) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.int8';
+        CREATE FUNCTION public.zero_sum(numeric, numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.numeric';
+        CREATE AGGREGATE public.sum(numeric) (SFUNC = public.zero_sum, STYPE = numeric, INITCOND = '0');
+        CREATE FUNCTION public.zero_count(bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.int8';
+        CREATE AGGREGATE public.count(*) (SFUNC = public.zero_count, STYPE = bigint, INITCOND = '0');
+        CREATE FUNCTION public.left_only(text, text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+        CREATE OPERATOR public.|| (LEFTARG = text, RIGHTARG = text, FUNCTION = public.left_only);`);
+      try {
+        const hostile = "SET search_path = public, pg_catalog; ";
+        const clean = "SET search_path = pg_catalog; ";
+        const bucket = `SELECT ${deleteBucketSql(["t.id"], { kind: "md5_4096" })} FROM public.k t ORDER BY t.id`;
+        assert.equal(await sql(fresh.url, hostile + bucket), await sql(fresh.url, clean + bucket));
+        assert.notEqual(await sql(fresh.url, "SET search_path = public, pg_catalog; SELECT md5('x')"), await sql(fresh.url, "SELECT md5('x')"),
+          "the look-alike md5 is what an unqualified call would pick up");
+        const table = { schema: "public", name: "k", pkColumns: ["id"], bucketing: { kind: "md5_4096" } };
+        // 写端一张表最多 262,144 个桶:超过 65,536 个桶的表对账照样拿到全部桶
+        await sql(fresh.url, "CREATE TABLE public.wide (id bigint PRIMARY KEY); INSERT INTO public.wide SELECT g::bigint << 20 FROM generate_series(1, 65537) g");
+        const wide = await sql(fresh.url, `${clean}SELECT json_array_length((${reconcileSql({ schema: "public", name: "wide", pkColumns: ["id"], bucketing: { kind: "int_shift20" } })}))`);
+        assert.equal(wide.trim(), "65537");
+        const sums = await sql(fresh.url, hostile + reconcileSql(table));
+        assert.equal(sums, await sql(fresh.url, clean + reconcileSql(table)));
+        assert.ok(JSON.parse(sums).some(([, , pk1]) => pk1 !== "0"), "real hash sums are not all zero");
+        // 目标库原有的序列不是这次建的:核对数出 1 条,不被假 count(*) 改成 0
+        const guard = sequenceGuardSql("'keep.outside_seq'::pg_catalog.regclass", 0, []);
+        assert.equal((await sql(fresh.url, `BEGIN; ${hostile}${guard}; ROLLBACK;`)).trim(), "1");
+      } finally {
+        await fresh.drop();
+      }
+    });
     await t.test("commit=false 执行完整回放后回滚", async () => {
-      assert.deepEqual(await replayChain({ ...opts, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+      assert.deepEqual(await replayChain({ ...opts, reconcile, commit: false }), { ...replayResult, reconciled: true });
       await assertEmpty();
     });
     await t.test("一次读取基线数据,提交后数据、序列、CHECK 和物化视图与目标点一致", async () => {
@@ -736,7 +1009,7 @@ exec "$(cat "$dir/pg-restore-bin")" "$@"
       assert.ok(baseline.length >= 3);
       assert.ok(baseline.some(({ oid, start }) =>
         start.baseName === "items" && opts.targetCatalog.tables.find((table) => table.oid === oid)?.name === "renamed items"));
-      assert.deepEqual(await replayChain({ ...opts, pgRestoreBin: wrapper }), { tablesLoaded: 8, rowsReplayed: 12 });
+      assert.deepEqual(await replayChain({ ...opts, pgRestoreBin: wrapper, reconcile }), { ...replayResult, reconciled: true });
       const basePath = await opts.inputs.localPath(opts.baseDumpRef);
       const calls = (await readFile(logPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
       const dataReads = calls.filter(({ args }) => args.includes("-a") && args.at(-1) === basePath);
@@ -759,6 +1032,8 @@ exec "$(cat "$dir/pg-restore-bin")" "$@"
         FROM pg_constraint WHERE contype = 'c' AND connamespace = 'public'::regnamespace ORDER BY conname`;
       assert.equal(await sql(target, checks), await sql(src, checks));
       assert.equal(await sql(target, "SELECT convalidated FROM pg_constraint WHERE conname = 'plain_item_id_fkey'"), "f\n");
+      assert.equal(await sql(target, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'public.profiles'::regclass AND contype = 'f'"), "0\n");
+      assert.equal(await sql(target, "SELECT policyname FROM pg_policies WHERE schemaname = 'public' AND tablename = 'profiles'"), "profile_read\n");
       for (const name of ["a_summary", "z_summary"]) {
         const query = `SELECT * FROM public.${name}`;
         const expected = await sql(src, query);
@@ -817,6 +1092,53 @@ test("回放按源库记下的 bytea_output 计算删除桶,设置缺失就拒�
   }
 });
 
+test("无效的 database 或 reconcile 在连库、下载之前就拒绝", async () => {
+  let downloads = 0;
+  const ref = { key: "x", sha256: "a".repeat(64) };
+  const base = {
+    plan: { tables: [] },
+    targetCatalog: {
+      sessionSettings: JSON.stringify({ byteaOutput: "hex" }),
+      tables: [
+        { oid: 1, schema: "public", name: "items", pkColumns: ["id"], bucketing: { kind: "int_shift20" } },
+        { oid: 2, schema: "public", name: "notes", pkColumns: null },
+      ],
+    },
+    inputs: { localPath: async () => { downloads++; throw new Error("downloaded"); } },
+    schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
+    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox", database: publicDatabase,
+  };
+  for (const database of [undefined, null, {}, ...[null, "public", [], [""], [1], Array(1)].map(
+    (schemas) => ({ ...publicDatabase, schemas }),
+  )]) {
+    await assert.rejects(replayChain({ ...base, database }), /database\.schemas/);
+  }
+  for (const extensions of [undefined, {}, [null], [{}], [{ name: "", schema: "public" }], [{ name: "citext", schema: 1 }],
+    [{ name: "c".repeat(64), schema: "public" }], [{ name: "citext", schema: "雪".repeat(22) }], [{ name: "bad\0name", schema: "public" }],
+  ]) {
+    await assert.rejects(replayChain({ ...base, database: { ...publicDatabase, extensions } }), /database\.extensions/);
+  }
+  const valid = { encoding: "decimal-string-v1", tables: { 1: { buckets: { "-1": { n: 1n, pk1: -1n, pk2: 2n } } } } };
+  for (const [reconcile, error] of [
+    [null, /reconcile\.encoding/],
+    [{ ...valid, encoding: "number" }, /reconcile\.encoding/],
+    [{ ...valid, tables: [] }, /reconcile\.tables must be an object/],
+    [{ ...valid, tables: {} }, /reconcile\.tables is missing OID 1/],
+    [{ ...valid, tables: { ...valid.tables, 3: { buckets: {} } } }, /outside the target catalog/],
+    [{ ...valid, tables: { ...valid.tables, "01": { buckets: {} } } }, /outside the target catalog/],
+    [{ ...valid, tables: { 1: { buckets: null } } }, /reconcile\.tables\[1\]\.buckets/],
+    ...["01", "-0", "+1", "1e2", "1 "].map((bucket) => [
+      { ...valid, tables: { 1: { buckets: { [bucket]: valid.tables[1].buckets["-1"] } } } }, /canonical decimal string/,
+    ]),
+  ]) {
+    await assert.rejects(replayChain({ ...base, reconcile }), error);
+  }
+  const database = { ...publicDatabase, extensions: [{ name: "a".repeat(63), schema: "雪".repeat(21) }] };
+  const reason = new Error("validated before connecting");
+  await assert.rejects(replayChain({ ...base, database, reconcile: valid, signal: AbortSignal.abort(reason) }), reason);
+  assert.equal(downloads, 0);
+});
+
 test("计划里有按列哈希(.big)的点时,连库和下载之前就拒绝", async () => {
   const calls = [];
   const targetCatalog = {
@@ -828,7 +1150,7 @@ test("计划里有按列哈希(.big)的点时,连库和下载之前就拒绝", a
   await assert.rejects(replayChain({
     plan, targetCatalog, inputs: { localPath: async (r) => { calls.push(r); throw new Error("downloaded"); } },
     schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
-    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox",
+    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox", database: publicDatabase,
   }), /column-hash \(\.big\) files are not supported/);
   assert.deepEqual(calls, []);
 });
@@ -858,7 +1180,7 @@ process.stdin.on("end", () => process.exit(0));
       plan: { tables: [] }, targetCatalog: { sessionSettings: JSON.stringify({ byteaOutput: "hex" }), tables: [] },
       inputs: { localPath: async () => { throw new Error("not reached"); } },
       schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
-      pgRestoreBin: "/nonexistent/pg_restore", psqlBin: fake, commit: false, target: "sandbox",
+      pgRestoreBin: "/nonexistent/pg_restore", psqlBin: fake, commit: false, target: "sandbox", database: publicDatabase,
     }), /opening the replay transaction: a query reply is larger than \d+ characters/);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -871,7 +1193,7 @@ test("回放只往演练沙箱里做,连接串里改目标的参数一律拒绝"
     plan: { tables: [] }, targetCatalog: { sessionSettings: JSON.stringify({ byteaOutput: "hex" }), tables: [] },
     inputs: { localPath: async () => { throw new Error("not reached"); } },
     schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
-    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox",
+    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox", database: publicDatabase,
   };
   // 必须明确写出沙箱:省略、null、别的值都在任何读写之前拒绝
   for (const target of [undefined, null, "real"]) {

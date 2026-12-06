@@ -4,7 +4,8 @@ export interface IncrementalManifest {
   schemaVersion: 3;
   kind: "incremental";
   chain: ChainRef;
-  database: { schemas: string[]; tableCount: number; grants: unknown[]; extensions: unknown[] };
+  /** extensions:源库装着的扩展(和全量 manifest 同一种写法),回放到演练沙箱时先装回来 */
+  database: { schemas: string[]; tableCount: number; grants: unknown[]; extensions: Array<{ name: string; version: string; schema: string }> };
   tables: TableEntry[];
   sequences: FileRef;
   auth: unknown;
@@ -312,7 +313,12 @@ function checkIncrementalManifest(m: Record<string, unknown>): IncrementalManife
   requireNames(db.schemas, "database.schemas");
   requireCount(db.tableCount, "database.tableCount");
   requireArray(db.grants, "database.grants");
-  requireArray(db.extensions, "database.extensions");
+  requireArray(db.extensions, "database.extensions").forEach((entry, i) => {
+    const extension = requireObject(entry, `database.extensions[${i}]`);
+    requireName(extension.name, `database.extensions[${i}].name`);
+    requireName(extension.schema, `database.extensions[${i}].schema`);
+    requireString(extension.version, `database.extensions[${i}].version`);
+  });
   const seen = new Set<number>();
   const colhash = (m.chain as { formats: { colhash?: unknown } }).formats.colhash === 1;
   requireArray(m.tables, "tables").forEach((table, i) => checkTable(table, `tables[${i}]`, seen, colhash));
