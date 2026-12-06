@@ -31,10 +31,11 @@ export function resolvePsqlBin(): string {
 }
 
 /** `<工具> --version` 里的完整版本号(17.6 → [17, 6]);拿不到 → null */
-export async function localToolVersion(bin: string): Promise<[number, number] | null> {
+export async function localToolVersion(bin: string, env?: NodeJS.ProcessEnv): Promise<[number, number] | null> {
   try {
-    // 有上限:包装脚本之类的东西卡住时,不能把恢复挂在这里
-    const { stdout } = await execFileAsync(bin, ["--version"], { timeout: 10_000 });
+    // 有上限:包装脚本之类的东西卡住时,不能把恢复挂在这里。env 和真正读归档时一致:Debian 的 pg_wrapper
+    // 按环境变量选版本,查版本和读归档必须是同一个二进制
+    const { stdout } = await execFileAsync(bin, ["--version"], { timeout: 10_000, ...(env ? { env } : {}) });
     return parseToolVersion(stdout);
   } catch {
     return null;
@@ -46,8 +47,16 @@ export async function localToolVersion(bin: string): Promise<[number, number] | 
  * 锚在 "(PostgreSQL)" 上,发行版后缀不影响;取不到 → null
  */
 export function parseToolVersion(stdout: string): [number, number] | null {
-  const match = stdout.match(/\(PostgreSQL\)\s+(\d+)(?:\.(\d+))?/);
-  return match ? [Number(match[1]), Number(match[2] ?? 0)] : null;
+  const match = stdout.match(/\(PostgreSQL\)\s+(\d+)(?:\.(\d+))?([a-z]+\d*)?/);
+  if (!match) return null;
+  // 19rc1、19beta2、19devel 这类预发布版:小版本记成 -1,安全检查一律不放行(CVE-2026-116314 的修复到 19 RC2 才有)
+  if (match[3]) return [Number(match[1]), -1];
+  return [Number(match[1]), Number(match[2] ?? 0)];
+}
+
+/** 报错里怎么写一个版本:预发布版写 "19 (prerelease)" */
+export function versionText([major, minor]: [number, number]): string {
+  return minor < 0 ? `${major} (prerelease)` : `${major}.${minor}`;
 }
 
 /**
@@ -66,6 +75,7 @@ export const PATCHED_CLIENT_LIST = (() => {
 })();
 
 export function clientIsPatched([major, minor]: [number, number]): boolean {
+  if (minor < 0) return false;
   if (major >= PATCHED_FROM_MAJOR) return true;
   const minimum = PATCHED_CLIENT_MINIMUMS[major];
   return minimum !== undefined && minor >= minimum;
@@ -74,21 +84,27 @@ export function clientIsPatched([major, minor]: [number, number]): boolean {
 /** 版本已读到、但没有安全修复时的拒绝理由;有修复 → null */
 export function unpatchedClientProblem(tool: "pg_restore" | "psql", version: [number, number]): string | null {
   if (clientIsPatched(version)) return null;
+  const oldestFixed = Math.min(...Object.keys(PATCHED_CLIENT_MINIMUMS).map(Number));
   return (
-    `${tool} ${version.join(".")} lacks the November 2026 security fixes: opening a tampered backup file ` +
-    `can run code on this machine (CVE-2026-116314, CVE-2026-18408). Update the PostgreSQL client to ` +
-    `at least ${PATCHED_CLIENT_LIST} in its series, or ${PATCHED_FROM_MAJOR}+` +
-    (version[0] < Math.min(...Object.keys(PATCHED_CLIENT_MINIMUMS).map(Number)) ? `; PostgreSQL ${version[0]} gets no fix` : "")
+    `${tool} ${versionText(version)} is older than the PostgreSQL client BackupDrill needs to open a backup: ` +
+    `at least ${PATCHED_CLIENT_LIST} in its series, or a ${PATCHED_FROM_MAJOR}+ release. Older pg_restore ` +
+    `(CVE-2026-116314, fixed November 2026) and psql (CVE-2026-18408, fixed August 2026) let a tampered backup ` +
+    `file run code on this machine` +
+    (version[1] < 0 ? "; prereleases don't count" : version[0] < oldestFixed ? `; PostgreSQL ${version[0]} gets no fix` : "")
   );
 }
 
 /**
- * 恢复和演练打开归档之前查本机的 pg_restore:读到版本且没有安全修复就拒绝。读不到版本时返回 null,
- * 由各自原有的"找不到 pg_restore / 版本解析不了"那条处理(恢复 fail-closed,演练会在用到时失败)
+ * 恢复和演练打开归档之前查本机的 pg_restore:读不到版本,或读到了却没有安全修复,都拒绝(返回原因)。
+ * env 传真正读归档时用的环境(libpqChildEnv),查的和用的是同一个二进制
  */
-export async function pgRestoreProblem(): Promise<string | null> {
-  const version = await localToolVersion(resolvePgRestoreBin());
-  return version ? unpatchedClientProblem("pg_restore", version) : null;
+export async function pgRestoreProblem(env?: NodeJS.ProcessEnv): Promise<string | null> {
+  const bin = resolvePgRestoreBin();
+  const version = await localToolVersion(bin, env);
+  if (!version) {
+    return `couldn't read the pg_restore version (${bin} --version), so it can't be checked for the security fixes BackupDrill needs`;
+  }
+  return unpatchedClientProblem("pg_restore", version);
 }
 
 /**
@@ -135,9 +151,11 @@ export function restoreToolTargetBlocker(
   requiredMajor: number
 ): string | null {
   if (!restoreToolBreaksOnTarget(toolMajor, targetMajor)) return null;
+  // 退路只给带安全修复的旧客户端:13 及更早没有修复,不推荐
+  const patchedMinor = PATCHED_CLIENT_MINIMUMS[targetMajor];
   const olderClient =
-    requiredMajor <= targetMajor
-      ? ` or point BACKUPDRILL_PG_RESTORE at a pg_restore ${targetMajor} (this archive only needs v${requiredMajor})`
+    requiredMajor <= targetMajor && patchedMinor !== undefined
+      ? ` or point BACKUPDRILL_PG_RESTORE at a pg_restore ${targetMajor}.${patchedMinor} or newer in that series (this archive only needs v${requiredMajor})`
       : "";
   return (
     `local pg_restore is v${toolMajor}, which sends SET transaction_timeout — a setting PostgreSQL ` +
@@ -156,4 +174,21 @@ export function restoreToolTargetBlocker(
  */
 export function sandboxMajorFor(sourceMajor: number, toolMajor: number | null): number {
   return toolMajor === null ? sourceMajor : Math.max(sourceMajor, toolMajor);
+}
+
+/**
+ * 每次启动 pg_restore / psql 去读归档之前都过这一道:读到版本且没有安全修复,或者读不到版本,都不启动。
+ * 放在最底层(pgRestoreOutput、spawnPgRestore、psql 执行恢复脚本……),入口处的检查漏了某条路径时也挡得住。
+ * 只起一次 `--version`,不打开归档;不缓存(BACKUPDRILL_PG_RESTORE 换了二进制要重新查)
+ */
+export async function guardArchiveTool(tool: "pg_restore" | "psql", bin: string, env?: NodeJS.ProcessEnv): Promise<void> {
+  const version = await localToolVersion(bin, env);
+  if (!version) {
+    throw new Error(
+      `couldn't read the ${tool} version (${bin} --version), so it can't be checked for the November 2026 security fixes; ` +
+        `not opening the backup with it`
+    );
+  }
+  const problem = unpatchedClientProblem(tool, version);
+  if (problem) throw new Error(problem);
 }

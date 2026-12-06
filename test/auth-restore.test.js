@@ -333,7 +333,7 @@ test(
         writeFileSync(old, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "pg_restore (PostgreSQL) 17.5"; exit 0; fi\nexec "${realPgRestore}" "$@"\n`);
         chmodSync(old, 0o755);
         await withEnv({ BACKUPDRILL_PG_RESTORE: old, BACKUPDRILL_PSQL: realPsql }, () =>
-          assert.rejects(restore(target), /pg_restore 17\.5 lacks the November 2026 security fixes: opening a tampered backup file can run code on this machine/)
+          assert.rejects(restore(target), /pg_restore 17\.5 is older than the PostgreSQL client BackupDrill needs to open a backup/)
         );
         assert.deepEqual(await targetState(target), EMPTY);
       });

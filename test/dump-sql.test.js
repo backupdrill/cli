@@ -224,6 +224,10 @@ test("pgRestoreOutput:多字节字符被拆在两块输出里也能解对", asyn
     writeFileSync(
       bin,
       `#!${process.execPath}
+if (process.argv[2] === "--version") {
+  console.log("pg_restore (PostgreSQL) 17.12");
+  process.exit(0);
+}
 const out = Buffer.from('CREATE SCHEMA "数据";\\n');
 const cut = out.indexOf(Buffer.from("数")) + 1;
 process.stdout.write(out.subarray(0, cut));

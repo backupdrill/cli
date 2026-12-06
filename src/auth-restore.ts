@@ -19,7 +19,7 @@ import type { AuthSection, ExtensionInfo, Manifest } from "./manifest.js";
 import { connectCancellable, manualAuthObjects, plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
 import { describeSqlstate } from "./auth-drill.js";
 import { parseGeneratedColumns, parseTableColumns } from "./dump-sql.js";
-import { localToolVersion, resolvePgRestoreBin, resolvePsqlBin, unpatchedClientProblem } from "./pgbin.js";
+import { guardArchiveTool, localToolVersion, resolvePgRestoreBin, resolvePsqlBin, unpatchedClientProblem } from "./pgbin.js";
 import {
   afterCommit,
   credentialSafeDbArgs,
@@ -190,11 +190,11 @@ export async function largeObjectEntries(dumpPath: string): Promise<number> {
  * 返回拦下的原因,null = 可以
  */
 export async function psqlProblem(): Promise<string | null> {
-  const psql = await localToolVersion(resolvePsqlBin());
+  const psql = await localToolVersion(resolvePsqlBin(), libpqChildEnv());
   if (!psql) {
     return "psql wasn't found; it comes with pg_restore in the PostgreSQL client package (or set BACKUPDRILL_PSQL)";
   }
-  const pgRestore = await localToolVersion(resolvePgRestoreBin());
+  const pgRestore = await localToolVersion(resolvePgRestoreBin(), libpqChildEnv());
   if (!pgRestore) return "the pg_restore version couldn't be read";
   const unpatched = unpatchedClientProblem("pg_restore", pgRestore) ?? unpatchedClientProblem("psql", psql);
   if (unpatched) return unpatched;
@@ -392,6 +392,8 @@ export async function restoreWithAuth(opts: {
   onGrantsApplied?: () => Promise<void> | void;
 }): Promise<AuthRestoreRun> {
   const pgRestore = resolvePgRestoreBin();
+  // 这一路用 pg_restore 生成 SQL、交给 psql 执行:两个都先过安全版本闸,不合格就什么都不启动
+  await guardArchiveTool("pg_restore", pgRestore, libpqChildEnv());
   const extensions = opts.extensions ?? [];
   const prepared = await prepareMainRestore(pgRestore, opts.dumpPath, opts.connString, opts.listDir, {
     alsoFullyDumped: AUTH_TABLE_KEYS,
@@ -412,6 +414,8 @@ export async function restoreWithAuth(opts: {
   // 连接方式和 pg_restore 直连目标时完全一样:TLS 校验、密码只走环境变量
   const { url, env } = credentialSafeDbArgs(dumpUrlFor(opts.connString));
   const childEnv = libpqChildEnv(env, process.env, { supabaseHost: isSupabaseHost(opts.connString), urlSslMode: urlSslModeOf(url) });
+  // psql 执行的是归档生成的 SQL:用它真正运行时的环境查版本
+  await guardArchiveTool("psql", resolvePsqlBin(), childEnv);
   if (interrupted()) return { transaction: "rolled_back", failure: "interrupted before anything was written", triggers: [] };
   // 开事务之前记下目标是哪个库:事后拿事务号问结果时先核对
   const identityClient = await connectPg(opts.connString);

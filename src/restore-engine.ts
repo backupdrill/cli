@@ -36,7 +36,7 @@ import {
   tableKey,
   type OrphanedForeignKey,
 } from "./orphaned-foreign-keys.js";
-import { resolvePgRestoreBin } from "./pgbin.js";
+import { guardArchiveTool, resolvePgRestoreBin } from "./pgbin.js";
 import { restoreGrants, revokeApiAccess, type GrantRestore, type GrantedObject } from "./grants.js";
 import { dumpUrlFor, connectPg, isSupabaseHost } from "./supabase-ca.js";
 import { interrupted, onInterrupt, stopOnInterrupt } from "./interrupt.js";
@@ -359,16 +359,19 @@ export function urlSslModeOf(connString: string): string | null {
   }
 }
 
-export function spawnPgRestore(
+export async function spawnPgRestore(
   bin: string,
   args: string[],
   extraEnv: NodeJS.ProcessEnv = {},
   opts: { supabaseHost: boolean; urlSslMode?: string | null; signal?: AbortSignal } = { supabaseHost: false }
 ): Promise<{ code: number | null; stderr: string }> {
   // 收到信号之后不再起新的一遍(两遍恢复、并行建索引后的重跑都是一个接一个起的)
-  if (interrupted()) return Promise.reject(new Error("interrupted; not starting pg_restore"));
+  if (interrupted()) throw new Error("interrupted; not starting pg_restore");
   // 调用方叫停(演练的 Auth 检查超时):已叫停就不起,起了就停掉。不传 signal 的调用方行为不变
-  if (opts.signal?.aborted) return Promise.reject(new Error("stopped by the caller; not starting pg_restore"));
+  if (opts.signal?.aborted) throw new Error("stopped by the caller; not starting pg_restore");
+  await guardArchiveTool("pg_restore", bin, libpqChildEnv(extraEnv, process.env, opts));
+  if (interrupted()) throw new Error("interrupted; not starting pg_restore");
+  if (opts.signal?.aborted) throw new Error("stopped by the caller; not starting pg_restore");
   return new Promise((resolve, reject) => {
     const proc = spawn(bin, args, {
       stdio: ["ignore", "ignore", "pipe"],
@@ -847,15 +850,19 @@ export function splitPostDataList(listing: string): { indexBuilds: string[]; res
 }
 
 /** 不连库的 pg_restore(--list、-f - 出 SQL),整段收集 stdout。只用于目录和 DDL 这类小输出。 */
-export function pgRestoreOutput(
+export async function pgRestoreOutput(
   bin: string,
   args: string[],
   opts: { signal?: AbortSignal } = {}
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   // 和 spawnPgRestore 一样:收到信号之后不再起,起了的中断时停掉(并行演练里读目录的那一步也是它)
-  if (interrupted()) return Promise.reject(new Error("interrupted; not starting pg_restore"));
+  if (interrupted()) throw new Error("interrupted; not starting pg_restore");
   // 调用方叫停同理;不传 signal 的调用方行为不变
-  if (opts.signal?.aborted) return Promise.reject(new Error("stopped by the caller; not starting pg_restore"));
+  if (opts.signal?.aborted) throw new Error("stopped by the caller; not starting pg_restore");
+  // 没有 2026-11 安全修复的 pg_restore 打开被篡改的归档会在本机执行代码:不启动
+  await guardArchiveTool("pg_restore", bin, libpqChildEnv());
+  if (interrupted()) throw new Error("interrupted; not starting pg_restore");
+  if (opts.signal?.aborted) throw new Error("stopped by the caller; not starting pg_restore");
   return new Promise((resolve, reject) => {
     // 只读归档、不连库,但同样钉 C locale,和恢复子进程一致
     const proc = spawn(bin, args, {
@@ -1317,12 +1324,19 @@ export function copyDataProbe(
  * 没有 COPY 段(matview 的数据是 REFRESH)、COPY 头读不懂或不是这张表、pg_restore 起不来或出错,
  * 都返回 "unknown",由调用方按"查不清"处理。
  */
-export function tableDataInDump(
+export async function tableDataInDump(
   dumpPath: string,
   schema: string,
   table: string
 ): Promise<"rows" | "empty" | "unknown"> {
-  if (interrupted()) return Promise.resolve("unknown");
+  if (interrupted()) return "unknown";
+  // 没有安全修复(或读不到版本)的 pg_restore 不启动:按"查不清"处理
+  try {
+    await guardArchiveTool("pg_restore", resolvePgRestoreBin(), libpqChildEnv());
+  } catch {
+    return "unknown";
+  }
+  if (interrupted()) return "unknown";
   return new Promise((resolve) => {
     // -n/-t 在 pg_restore 里是精确名,不是 pg_dump 那种模式;不连库,只往 stdout 出 SQL。
     // 和 pgRestoreOutput 一样钉 C locale

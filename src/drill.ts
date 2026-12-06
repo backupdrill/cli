@@ -19,6 +19,7 @@ import {
   installSandboxShim,
   tableDataInDump,
   countRowsInDump,
+  libpqChildEnv,
 } from "./restore-engine.js";
 import { connectPg } from "./supabase-ca.js";
 import { orphanedForeignKeysCheck, tableKey, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
@@ -1088,7 +1089,7 @@ export async function drillDump(
   await opts.supervision?.observe({ phase: "sandbox" });
   const sourceMajor = parseInt(manifest.database.serverVersion, 10);
   // 演练要用本机的 pg_restore 打开归档:没有 2026-11 安全修复的版本打开被篡改的归档会在本机执行代码,起沙箱之前就拒绝
-  const unpatched = await pgRestoreProblem();
+  const unpatched = await pgRestoreProblem(libpqChildEnv());
   if (unpatched) throw new Error(unpatched);
   const toolMajor = await localPgRestoreMajor();
   const sandboxMajor = sandboxMajorFor(sourceMajor, toolMajor);

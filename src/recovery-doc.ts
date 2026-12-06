@@ -305,9 +305,10 @@ shasum -a 256 auth.dump       # must print ${auth.dump!.sha256}
 
 4. Restore the Auth users and the database **in one transaction**.
 ${SAVE_CA_STEP}
-   Use \`pg_restore\` and \`psql\` from the same PostgreSQL client package, meeting
-   the versions listed above (at least ${PATCHED_CLIENT_LIST} in their series, or
-   19+). pg_restore 17 and newer write
+   Check \`pg_restore --version\` and \`psql --version\` first, and use both from the
+   same client package: pg_restore at least as new as the archive's minimum above,
+   and both at least ${PATCHED_CLIENT_LIST} in their series (or a 19+ release).
+   pg_restore 17 and newer write
    \`SET transaction_timeout\`, which PostgreSQL 16 and older reject, so with those,
    check that the target runs PostgreSQL 17 or newer.
 
@@ -631,7 +632,8 @@ ${databaseListLines().join("\n")}
 \`\`\`
 
    Then restore into the empty target, **without \`--clean\`**, with a \`pg_restore\`
-   that meets the versions listed above. pg_restore 17 and newer write
+   at least as new as the archive's minimum above and at least ${PATCHED_CLIENT_LIST}
+   in its series (or a 19+ release). pg_restore 17 and newer write
    \`SET transaction_timeout\`, which PostgreSQL 16 and older reject, so with those,
    check that the target runs PostgreSQL 17 or newer. Type the password again when
    the terminal pauses, and wait for \`restore committed\` before setting the grants:
@@ -842,7 +844,7 @@ ${intro}
   (pg_dump custom format, ${mb(manifest.dump.bytes)} MB, sha256 \`${manifest.dump.sha256}\`)
   - schemas: ${db.schemas.map(markdownSchemaName).join(", ")} — ${db.tableCount} tables, ~${db.estimatedRowTotal.toLocaleString("en-US")} rows at backup time
   - source PostgreSQL ${db.serverVersion}, archive written by ${db.pgDumpVersion} — restore with pg_restore ${requiredRestoreMajor} or newer (the archive format follows the dump tool, not the server)
-  - before running any \`pg_restore\` or \`psql\` command below, use a PostgreSQL client with the November 2026 security fixes: at least ${PATCHED_CLIENT_LIST} in its series, or 19+ (older releases let a tampered archive run code on your machine)
+  - before running any \`pg_restore\` or \`psql\` command below, check \`pg_restore --version\` (and \`psql --version\`): use a PostgreSQL client package of at least ${PATCHED_CLIENT_LIST} in its series, or a 19+ release. Older pg_restore (CVE-2026-116314, fixed November 2026) and psql (CVE-2026-18408, fixed August 2026) let a tampered archive run code on your machine
 ${
   extensions.length
     ? `  - extensions required: ${extensions.map((e) => `${e.name} (schema "${e.schema}")`).join(", ")}`

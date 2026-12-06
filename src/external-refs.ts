@@ -25,7 +25,7 @@ import {
   type QualifiedName,
 } from "./dump-sql.js";
 import { libpqChildEnv, pgRestoreOutput, quoteIdent } from "./restore-engine.js";
-import { resolvePgRestoreBin } from "./pgbin.js";
+import { guardArchiveTool, resolvePgRestoreBin } from "./pgbin.js";
 import { connectPg } from "./supabase-ca.js";
 
 /** 一批最多带多少个不同的键去目标库查。uuid 键一批约 200 KB 参数,目标端一次反连接。 */
@@ -391,6 +391,7 @@ async function comparisonPlan(
  * 多选出来的表按 COPY 头里的全名再筛一遍。
  */
 async function scanDumpData(bin: string, dumpPath: string, scans: Scan[], client: pg.Client): Promise<void> {
+  await guardArchiveTool("pg_restore", bin, libpqChildEnv());
   const wanted = new Map<string, Scan[]>();
   const schemas = new Set<string>();
   const names = new Set<string>();

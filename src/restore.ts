@@ -18,6 +18,7 @@ import {
   refFromStorageEndpoint,
   assertNoHostOverride,
   normalizeHost,
+  libpqChildEnv,
 } from "./restore-engine.js";
 import { checkExternalReferences, describe, type ExternalReferenceCheck } from "./external-refs.js";
 import type { SnapshotReader } from "./snapshot-store.js";
@@ -503,9 +504,11 @@ async function dryRunPreflight(
         toolReadsArchive = true;
         log.ok(`pg_restore tool: local v${toolMajor} ≥ archive requirement v${requiredMajor}`);
       }
-      // 没有 2026-11 安全修复的 pg_restore 打开被篡改的归档会在本机执行代码:和正式恢复同一条闸
-      const unpatched = await pgRestoreProblem();
+      // 没有 2026-11 安全修复的 pg_restore 打开被篡改的归档会在本机执行代码:和正式恢复同一条闸,
+      // 而且 dry-run 也就此不再用它读归档(下面的归档检查都看 toolReadsArchive)。版本读不到的情况上面已经记过
+      const unpatched = toolMajor === null ? null : await pgRestoreProblem(libpqChildEnv());
       if (unpatched) {
+        toolReadsArchive = false;
         blockers.push(unpatched);
         log.error(`pg_restore tool: ${unpatched}`);
       }
@@ -937,7 +940,7 @@ export async function runRestore(
       const toolTargetBlocker = restoreToolTargetBlocker(toolMajor, targetMajor, requiredMajor);
       if (toolTargetBlocker) throw new Error(toolTargetBlocker);
       // 下载和打开归档之前:没有安全修复的 pg_restore 打开被篡改的归档会在本机执行代码
-      const unpatched = await pgRestoreProblem();
+      const unpatched = await pgRestoreProblem(libpqChildEnv());
       if (unpatched) throw new Error(unpatched);
 
       log.step("Downloading dump…");
@@ -1393,6 +1396,9 @@ export async function finishRestore(
     });
   };
   try {
+    // --finish 也要重新打开归档读外键定义:先过同一道安全版本闸
+    const unpatched = await pgRestoreProblem(libpqChildEnv());
+    if (unpatched) throw new Error(unpatched);
     log.step("Downloading dump…");
     const dumpPath = join(workdir, "dump.pgcustom");
     const { sha256 } = await reader.downloadDump(manifest, dumpPath);
