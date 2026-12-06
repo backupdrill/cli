@@ -8,17 +8,18 @@ import { MANIFEST_SCHEMA_VERSION } from "./manifest.js";
 import type { AuthSection, BucketAttrs, ExtensionInfo, Manifest, TableStat } from "./manifest.js";
 import {
   AUTH_DUMP_MAX_BYTES,
+  AUTH_TABLES,
   authDumpArgs,
   exportSharedSnapshot,
   inspectAuth,
-  authInSchemas,
   manualAuthObjects,
+  plainSchemaName,
   redactValues,
   type AuthMode,
   type SharedSnapshot,
 } from "./auth-backup.js";
 import { scrubPendingAuthTokens } from "./auth-archive.js";
-import { syncStorage } from "./storage.js";
+import { syncStorage, StorageSyncError, type StorageNotCopiedReason, type StorageSyncOptions } from "./storage.js";
 import { inspectBucketAttrs } from "./storage-catalog.js";
 import { projectRefOf, refFromStorageEndpoint, assertNoHostOverride } from "./restore-engine.js";
 import { log } from "./log.js";
@@ -26,6 +27,7 @@ import { TOOL_VERSION } from "./version.js";
 import { parsePgDumpMajor } from "./pgbin.js";
 import { relationBytes } from "./estimate.js";
 import { captureIdentifiedGrants, grantsHeldThroughout, type IdentifiedGrants } from "./grants.js";
+import { resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
 
 // 解析函数搬到了 pgbin(演练与恢复都要读 pg_restore 版本,放这里会成环);保留旧出口
 export { parsePgDumpMajor };
@@ -38,6 +40,14 @@ function majorOf(serverVersionNum: number): number {
   // server_version_num: 150004 → 15,  170002 → 17
   return Math.floor(serverVersionNum / 10000);
 }
+
+/**
+ * 能备份的最老服务端:PostgreSQL 11,读授权要 pg_proc.prokind(11 起才有)。再老的库以前会在备份半途报一句
+ * "column does not exist",现在动手之前就挡。Supabase 的项目都在 15 以上,这条只挡自建的老库
+ */
+export const MIN_SERVER_VERSION_NUM = 110000;
+/** 另备 Auth 用户(auth.dump)要 12:检查 auth.users 用到 pg_attribute.attgenerated(12 起才有) */
+export const MIN_AUTH_SERVER_VERSION_NUM = 120000;
 
 
 async function pgDumpVersion(bin: string): Promise<{ raw: string; major: number }> {
@@ -62,6 +72,10 @@ async function pgDumpVersion(bin: string): Promise<{ raw: string; major: number 
 interface DbFacts {
   serverVersion: string;
   serverVersionNum: number;
+  /** 备份范围(pg_dump 的 --schema 模式)在源库上解析出来的 schema 名字,见 schema-patterns.ts */
+  schemas: string[];
+  /** 主 dump 会带上的 Auth 表(auth.users / auth.identities 里的哪几张);auth 不在 schemas 里时为空 */
+  authTablesDumped: string[];
   tables: TableStat[];
   extensions: ExtensionInfo[];
   /** 要转储的表的磁盘占用;量不出来时为 null(只影响分片大小,不影响备份本身) */
@@ -70,7 +84,7 @@ interface DbFacts {
 
 async function inspectDatabase(
   databaseUrl: string,
-  schemas: string[]
+  patterns: string[]
 ): Promise<DbFacts> {
   // Supabase 主机 → 用打包的根 CA 做 verify-full(pooler 证书自签、不在系统信任库);
   // 非 Supabase(本 CLI 不限制目标)→ 保持默认,别把开源用户挡在门外
@@ -82,6 +96,13 @@ async function inspectDatabase(
     const versionNum = await client.query<{ server_version_num: string }>(
       "show server_version_num"
     );
+    if (Number(versionNum.rows[0].server_version_num) < MIN_SERVER_VERSION_NUM) {
+      throw new Error(
+        `This database runs PostgreSQL ${version.rows[0].server_version}. BackupDrill backs up PostgreSQL 11 or newer ` +
+          `(12 or newer for a separate auth.dump).`
+      );
+    }
+    const schemas = await resolveSchemaPatterns(client, patterns);
     // 只统计将被 dump 的 schema,manifest 才与转储内容一致。
     // 口径 = pg_class relkind in ('r','p','m'):普通表 + 分区父表 + 物化视图,
     // 与 pg_dump 实际转储的关系集合一致,且必须与 drill 校验端(verifyRestored)
@@ -102,6 +123,22 @@ async function inspectDatabase(
         order by 1, 2`,
       [schemas]
     );
+    // 备份范围带上 auth 时,两张 Auth 表会不会进主 dump 决定这次算不算备了 Auth 用户(见 planAuth)。
+    // 只算普通表:分区表的行在各个分区里,分区可以建在备份范围之外的 schema,pg_dump 只按 schema 导出;
+    // 扩展自己的表 pg_dump 不导出,也不算。Supabase 的这两张表都是普通表
+    const authTablesDumped = schemas.includes("auth")
+      ? (
+          await client.query<{ name: string }>(
+            `select c.relname as name
+               from pg_class c
+               join pg_namespace n on n.oid = c.relnamespace
+              where n.nspname = 'auth' and c.relname = any($1::text[]) and c.relkind = 'r'
+                and not exists (select 1 from pg_depend d
+                                 where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')`,
+            [[...AUTH_TABLES]]
+          )
+        ).rows.map((r) => r.name)
+      : [];
     // 非内置扩展清单(排除必装的 plpgsql):--schema 转储不含 CREATE EXTENSION,
     // 演练沙箱要靠它在恢复前把扩展类型(如 vector)装回来
     const extensions = await client.query<ExtensionInfo>(
@@ -124,6 +161,8 @@ async function inspectDatabase(
     return {
       serverVersion: version.rows[0].server_version,
       serverVersionNum: Number(versionNum.rows[0].server_version_num),
+      schemas,
+      authTablesDumped,
       tables: tables.rows.map((r) => ({
         schema: r.schema,
         name: r.name,
@@ -132,6 +171,15 @@ async function inspectDatabase(
       extensions: extensions.rows,
       relationBytes: measuredBytes,
     };
+  } finally {
+    await client.end();
+  }
+}
+
+async function readSchemaNames(databaseUrl: string, patterns: string[]): Promise<string[]> {
+  const client = await connectPg(databaseUrl);
+  try {
+    return await resolveSchemaPatterns(client, patterns);
   } finally {
     await client.end();
   }
@@ -146,14 +194,17 @@ async function readGrants(databaseUrl: string, schemas: string[]): Promise<Ident
   }
 }
 
-/** 主 dump 的 pg_dump 参数。snapshotId 省略时与 2.10.0 之前逐字一致(Auth 关闭时就是这样) */
-export function mainDumpArgs(schemas: string[], snapshotId?: string): string[] {
+/**
+ * 主 dump 的 pg_dump 参数。patterns 是用户写的 --schema 模式,原样交给 pg_dump(为什么不换成解析出的名字见
+ * schema-patterns.ts)。snapshotId 省略时与 2.10.0 之前逐字一致(Auth 关闭时就是这样)
+ */
+export function mainDumpArgs(patterns: string[], snapshotId?: string): string[] {
   return [
     "--format=custom",
     "--no-owner",
     "--no-privileges",
     ...(snapshotId ? [`--snapshot=${snapshotId}`] : []),
-    ...schemas.map((s) => `--schema=${s}`),
+    ...patterns.map((s) => `--schema=${s}`),
   ];
 }
 
@@ -410,12 +461,19 @@ const AUTH_SKIP_TEXT: Record<string, string> = {
     "the backup role can't read every row of auth.users and auth.identities (it needs BYPASSRLS or superuser, plus read access)",
   no_auth_schema: "this database has no Supabase auth schema",
   unsupported_destination: "this backup destination can't hold the Auth archive yet",
-  schemas_include_auth: "your schema list includes auth, so the Auth users are in the database dump",
+  schemas_include_auth: "the selected schemas include auth, so the Auth users are in the database dump",
+  // 2.12.1 之前:模式写法算不清选中哪些 schema。新快照不再记这个原因,旧快照的说法照旧
   schemas_not_plain:
     "your schema list uses a pattern or a quoted name, so the Auth users aren't backed up separately " +
     "(they are in the database dump only if one of those patterns matches auth)",
+  schema_names_not_plain:
+    "one of the selected schema names blocks auth.dump, and the database dump excludes auth. " +
+    "Each name must start with a–z or _ and use only a–z, 0–9 and _",
   too_large: "the Auth archive is larger than 2 GiB",
   snapshot_unavailable: "a consistent snapshot for the Auth export couldn't be set up",
+  server_too_old:
+    "the source database runs PostgreSQL 11, and a separate auth.dump requires PostgreSQL 12 or newer " +
+    "(BackupDrill checks auth.users with a column added in 12); the database itself is backed up",
 };
 
 /** 报错只留第一行、截短:pg_dump / 上传的错误不该把大段原文(更不能是行值)带进 manifest 和告警 */
@@ -432,34 +490,51 @@ type AuthPlan =
  * 决定这次要不要、能不能另外备 Auth。任何"不能"都在这里落成 skipped/failed,不抛错——
  * 主 dump 永远不因 Auth 受影响。返回 dump 时,共享快照已经导出,调用方负责释放。
  */
-async function planAuth(config: BackupConfig, writer: SnapshotWriter, mode: AuthMode, hooks?: IncrementalHooks): Promise<AuthPlan> {
-  // 2.11.1 起只有 auth.dump 抹掉待处理 token;schemas 里明写了 auth 时,主 dump 里的 Auth 表还是原样(含 token),
-  // 每次备份提醒一句。不管 Auth 备份开没开都提醒:主 dump 的内容和它无关
-  if (authInSchemas(config.schemas) === "yes") {
+async function planAuth(
+  writer: SnapshotWriter,
+  mode: AuthMode,
+  db: Pick<DbFacts, "schemas" | "authTablesDumped" | "serverVersionNum">,
+  databaseUrl: string,
+  hooks?: IncrementalHooks
+): Promise<AuthPlan> {
+  // db.schemas 是备份范围在源库上解析出来的 schema 名字,和主 dump 导出的一致(见 schema-patterns.ts)
+  const authDumped = db.schemas.includes("auth");
+  const authTablesDumped = AUTH_TABLES.every((name) => db.authTablesDumped.includes(name));
+  // 2.11.1 起只有 auth.dump 抹掉待处理 token;主 dump 带着 auth.users 时,里面的 token 还是原样,
+  // 每次备份提醒一句(只看 auth.users,token 都在这张表里)。不管 Auth 备份开没开都提醒:主 dump 的内容和它无关
+  if (db.authTablesDumped.includes("users")) {
     log.warn(
       "Your schema list includes auth, so dump.pgcustom holds the Auth tables as they are, " +
         "including pending password-reset and confirmation tokens. Only auth.dump has them cleared."
     );
   }
   if (mode === "off") return { kind: "none" };
-  // schemas 已经(可能)把 auth 带进主 dump:今天怎样以后还怎样,不另备一份。
-  // 确定包含 → skipped(数据就在主 dump 里);说不准 → 默认模式也 skipped,显式要求时记 failed,
-  // 不能在 Auth 用户可能哪份归档都不在的情况下报成功
-  const inSchemas = authInSchemas(config.schemas);
-  if (inSchemas === "yes") {
-    return { kind: "settled", section: { status: "skipped", reason: "schemas_include_auth" } };
+  // 主 dump 已经带上 auth:今天怎样以后还怎样,不另备一份。两张 Auth 表都会进主 dump 才算备上了(skipped,数据在主 dump 里);
+  // auth 这个 schema 在、表缺了一张(不是 Supabase 的库,或表归扩展所有、pg_dump 不导出),
+  // 显式要求时记 failed——不能在 Auth 用户哪份归档都不在时报成功
+  if (authDumped) {
+    return {
+      kind: "settled",
+      section: authTablesDumped ? { status: "skipped", reason: "schemas_include_auth" } : authNotDone(mode, "no_auth_schema"),
+    };
   }
-  if (inSchemas === "maybe") {
-    return { kind: "settled", section: authNotDone(mode, "schemas_not_plain") };
+  // 单独的 auth.dump 只在每个 schema 名字都是小写普通名字时才做:名字会进 RECOVERY.md 里给人复制的 SQL 和 shell,
+  // 恢复端也按这个规则读(plainSchemaName)。带大写、$ 这类字符的名字(加引号建的 schema)不给拼接出错的机会
+  if (!db.schemas.every((name) => plainSchemaName(name) === name)) {
+    return { kind: "settled", section: authNotDone(mode, "schema_names_not_plain") };
   }
   if (!writer.uploadAuthDump || !writer.authDumpKey) {
     return { kind: "settled", section: authNotDone(mode, "unsupported_destination") };
+  }
+  // PostgreSQL 11 的库照常备数据库,只是做不了 auth.dump(见 MIN_AUTH_SERVER_VERSION_NUM)
+  if (db.serverVersionNum < MIN_AUTH_SERVER_VERSION_NUM) {
+    return { kind: "settled", section: authNotDone(mode, "server_too_old") };
   }
   // 导出快照和统计都发生在主 dump 之前,必须有总时限:连接池满时新连接会一直排队,
   // 不能让数据库备份陪着等。到点就按"快照不可用"放弃,并立刻断开 Auth 的两条连接
   // (不管它们还在排队还是在跑查询),把连接让给主 dump
   const stop = new AbortController();
-  const prepared = prepareAuthDump(config, writer, mode, stop.signal, hooks);
+  const prepared = prepareAuthDump(databaseUrl, writer, mode, stop.signal, hooks);
   prepared.catch(() => {});
   let deadline: NodeJS.Timeout | undefined;
   const timedOut = new Promise<AuthPlan>((resolve) => {
@@ -475,7 +550,7 @@ async function planAuth(config: BackupConfig, writer: SnapshotWriter, mode: Auth
 }
 
 async function prepareAuthDump(
-  config: BackupConfig,
+  databaseUrl: string,
   writer: SnapshotWriter,
   mode: AuthMode,
   signal: AbortSignal,
@@ -484,11 +559,11 @@ async function prepareAuthDump(
   // 增量备份的调用方已经导出并持有快照:Auth 和主 dump 都导入它,不另开一个(释放归调用方,这里什么都不做)
   const shared: SharedSnapshot | null = hooks
     ? { id: hooks.snapshotId, release: async () => {} }
-    : await exportSharedSnapshot(config.databaseUrl, signal);
+    : await exportSharedSnapshot(databaseUrl, signal);
   if (!shared) return { kind: "settled", section: authNotDone(mode, "snapshot_unavailable") };
   let inspection: Awaited<ReturnType<typeof inspectAuth>>;
   try {
-    inspection = await inspectAuth(config.databaseUrl, shared.id, signal);
+    inspection = await inspectAuth(databaseUrl, shared.id, signal);
   } catch (error) {
     await shared.release();
     // 导入快照失败(经连接池时最可能)按"快照不可用"跳过;其余是统计查询本身出错
@@ -713,6 +788,12 @@ function logAuthOutcome(auth: AuthSection, schemas: string[]): void {
   }
 }
 
+const STORAGE_REASON_TEXT: Record<StorageNotCopiedReason, string> = {
+  time_budget: "ran out of time",
+  read_stalled: "stopped sending data",
+  key_too_long: "name too long for the backup location",
+};
+
 /**
  * 不备 Auth 时,增量备份的主 dump:导入调用方的快照。一个字节都没写出就失败(多半是导入快照失败)时,
  * 按今天的方式重导一次,并告诉调用方这份全量没有导入快照、不能入链(PRD §3.2"共享快照建不起来时")。
@@ -753,6 +834,8 @@ export async function runBackup(
   opts: {
     /** 快照写到哪;省略 = config.storage 指的 S3 兼容桶 */
     store?: SnapshotStore;
+    /** Storage 文件复制的时间预算、停滞阈值、写请求计数回报(见 StorageSyncOptions);省略 = 不设预算 */
+    storage?: StorageSyncOptions;
     /** 增量备份的调用方用(见 IncrementalHooks);不传时与之前逐字节一致 */
     incremental?: IncrementalHooks;
   } = {}
@@ -777,9 +860,10 @@ export async function runBackup(
 
   log.step("Inspecting database…");
   const db = await inspectDatabase(config.databaseUrl, config.schemas);
+  // 授权、Auth 判断、manifest 用解析出来的 schema 名字;pg_dump 拿原样的模式(见 schema-patterns.ts)
   const serverMajor = majorOf(db.serverVersionNum);
   log.ok(
-    `Postgres ${db.serverVersion} — schema(s) ${config.schemas.join(", ")}: ` +
+    `Postgres ${db.serverVersion} — schema(s) ${schemaNamesText(db.schemas)}: ` +
       `${db.tables.length} tables, ` +
       `~${db.tables.reduce((n, t) => n + t.estimatedRows, 0).toLocaleString()} rows`
   );
@@ -809,13 +893,13 @@ export async function runBackup(
   // 授权在转储前后各读一次,只记两次都有的(为什么见 grantsHeldThroughout)。
   // 哪次读不到都让备份失败,不留一份缺授权记录的快照:恢复端把"没有记录"当成 2.9.0 之前的旧快照,
   // 按 Supabase 以前的默认授权开放 public,会把源库关着的表打开
-  const grantsBeforeDump = await readGrants(config.databaseUrl, config.schemas);
+  const grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
 
-  // Auth 用户另备一份(2.10.0 起,见 auth-backup.ts)。库调用方没传 = 关闭,下面走的就是之前的那条路,
-  // 参数、文件、manifest 都和之前一样。共享快照在转储前一刻才导出,尽量少占连接
+  // Auth 用户另备一份(2.10.0 起,见 auth-backup.ts)。库调用方没传 = 关闭:不另导 auth.dump、pg_dump 不带 --snapshot,
+  // manifest 里没有 auth 段。共享快照在转储前一刻才导出,尽量少占连接
   const authMode: AuthMode = config.auth ?? "off";
   const hooks = opts.incremental;
-  const authPlan = await planAuth(config, writer, authMode, hooks);
+  const authPlan = await planAuth(writer, authMode, db, config.databaseUrl, hooks);
   let auth: AuthSection | undefined = authPlan.kind === "settled" ? authPlan.section : undefined;
 
   log.step(`Dumping → ${writer.describe("dump.pgcustom")}`);
@@ -836,42 +920,79 @@ export async function runBackup(
     }));
   }
   log.ok(`Database dumped (${(bytes / 1024 / 1024).toFixed(1)} MB, sha256 ${sha256.slice(0, 12)}…)`);
-  if (auth) logAuthOutcome(auth, config.schemas);
+  if (auth) logAuthOutcome(auth, db.schemas);
 
-  const grants = grantsHeldThroughout(grantsBeforeDump, await readGrants(config.databaseUrl, config.schemas));
+  // 转储前解析的 schema 名字要在转储后还是同一份:中间有人建、删、改名了 schema,pg_dump 按它那一刻的样子导出,
+  // manifest 却记着之前的名字,两边对不上。pg_dump 的快照落在这两次解析之间,两次一样就说明它看到的也一样
+  const schemasAfterDump = await readSchemaNames(config.databaseUrl, config.schemas);
+  if (schemasAfterDump.join("\u0000") !== db.schemas.join("\u0000")) {
+    throw new Error(
+      `The schemas matching your patterns changed while the backup ran ` +
+        `(before: ${schemaNamesText(db.schemas)}; after: ${schemaNamesText(schemasAfterDump)}), ` +
+        `so this snapshot's manifest might not match its dump. Run the backup again.`
+    );
+  }
+  const grants = grantsHeldThroughout(grantsBeforeDump, await readGrants(config.databaseUrl, db.schemas));
 
-  // Storage 文件同步(源配置存在才做;否则只备数据库)
+  // Storage 文件同步(源配置存在才做;否则只备数据库)。2.12.0 起 Storage 失败不拖累数据库:
+  // 列不出来、读不了、写不进目标时这份快照照常完成,manifest 记 storageFailure,storage 为 null
   let storageResult: Manifest["storage"] = null;
+  let storageFailure: Manifest["storageFailure"];
   if (config.supabaseStorage && storageFiles) {
     log.step("Syncing Storage files…");
-    const synced = await syncStorage(config.supabaseStorage, {
-      client: storageFiles.s3,
-      bucket: storageFiles.bucket,
-      base: storageFiles.base, // syncStorage 内部会加 /storage/<bucket>/<key>
-    });
-    // v2 bucket 属性采集,通道 = 已有的只读库连接(per-file 元数据已随 GetObject
-    // 响应在 syncStorage 内原子捕获)。失败只降级不报错:storage schema 读不到
-    // (如收紧的 backup_reader 角色)时,manifest 缺 buckets 字段,恢复端把缺失
-    // 如实标 not captured(PRD §5.1.3)。
-    let bucketAttrs: BucketAttrs[] | undefined;
+    let synced: Awaited<ReturnType<typeof syncStorage>> | null = null;
     try {
-      bucketAttrs = await inspectBucketAttrs(config.databaseUrl, synced.buckets);
-    } catch (error) {
-      log.warn(
-        `Bucket attributes not captured (${(error as Error).message}); ` +
-          `this manifest will record them as absent — restore will say so instead of guessing.`
+      synced = await syncStorage(
+        config.supabaseStorage,
+        {
+          client: storageFiles.s3,
+          bucket: storageFiles.bucket,
+          base: storageFiles.base, // syncStorage 内部会加 /storage/<bucket>/<key>
+        },
+        opts.storage
       );
+    } catch (error) {
+      if (!(error instanceof StorageSyncError)) throw error;
+      storageFailure = { reason: error.message };
+      log.warn(`Storage files were not backed up this time: ${error.message}. The database backup itself is complete.`);
     }
-    storageResult = {
-      ...(bucketAttrs ? { buckets: bucketAttrs } : {}),
-      fileCount: synced.fileCount,
-      totalBytes: synced.totalBytes,
-      files: synced.files,
-    };
-    log.ok(
-      `Storage synced (${synced.fileCount} files, ` +
-        `${(synced.totalBytes / 1024 / 1024).toFixed(1)} MB)`
-    );
+    if (synced) {
+      // v2 bucket 属性采集,通道 = 已有的只读库连接(per-file 元数据已随 GetObject
+      // 响应在 syncStorage 内原子捕获)。失败只降级不报错:storage schema 读不到
+      // (如收紧的 backup_reader 角色)时,manifest 缺 buckets 字段,恢复端把缺失
+      // 如实标 not captured(PRD §5.1.3)。
+      let bucketAttrs: BucketAttrs[] | undefined;
+      try {
+        bucketAttrs = await inspectBucketAttrs(config.databaseUrl, synced.buckets);
+      } catch (error) {
+        log.warn(
+          `Bucket attributes not captured (${(error as Error).message}); ` +
+            `this manifest will record them as absent — restore will say so instead of guessing.`
+        );
+      }
+      storageResult = {
+        ...(bucketAttrs ? { buckets: bucketAttrs } : {}),
+        fileCount: synced.fileCount,
+        totalBytes: synced.totalBytes,
+        files: synced.files,
+        ...(synced.vanished.length ? { vanished: synced.vanished } : {}),
+        ...(synced.partial ? { partial: synced.partial } : {}),
+      };
+      log.ok(
+        `Storage synced (${synced.fileCount} files, ` +
+          `${(synced.totalBytes / 1024 / 1024).toFixed(1)} MB)`
+      );
+      if (synced.vanished.length) {
+        log.step(`  ${synced.vanished.length} file(s) were deleted in the project while we copied; nothing to back up for those.`);
+      }
+      if (synced.partial) {
+        const why = synced.partial.notCopied.map((n) => `${n.count} ${STORAGE_REASON_TEXT[n.reason]}`).join(", ");
+        log.warn(
+          `Storage copy is partial: ${synced.partial.copied} of ${synced.partial.total} files (not copied: ${why}). ` +
+            `The database backup itself is complete.`
+        );
+      }
+    }
   }
 
   const manifest: Manifest = {
@@ -884,7 +1005,7 @@ export async function runBackup(
     database: {
       serverVersion: db.serverVersion,
       pgDumpVersion: pgd.raw,
-      schemas: config.schemas,
+      schemas: db.schemas,
       tableCount: db.tables.length,
       estimatedRowTotal: db.tables.reduce((n, t) => n + t.estimatedRows, 0),
       tables: db.tables,
@@ -895,6 +1016,8 @@ export async function runBackup(
     // 关闭时不写这个字段:manifest 与之前逐字节一致
     ...(auth ? { auth } : {}),
     storage: storageResult,
+    // 只在失败时写:没失败的 manifest 与之前逐字节一致
+    ...(storageFailure ? { storageFailure } : {}),
   };
 
   // RECOVERY.md(PRD §5.9.2.1)先于 manifest 落桶:manifest 是快照的"完成标记"

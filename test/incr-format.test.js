@@ -16,6 +16,7 @@ const chainId = "00000000-0000-4000-8000-000000000001";
 const source = { projectRef: "abcdefghijklmnopqrst", databaseOid: 1, generation: "example-generation" };
 const namespace = { endpoint: "", bucket: "backups", prefix: "", project: "demo" };
 const base = { name: "point-0", manifestKey: "demo/point-0/manifest.json", manifestSha256: sha256 };
+const baseCatalogRef = { key: "demo/.incr/meta/point-0/catalog.json.gz", sha256 };
 const file = (name) => ({ key: `demo/point-1/${name}`, sha256 });
 
 function manifest() {
@@ -24,7 +25,7 @@ function manifest() {
     chain: {
       chainId, depth: 1, cursor: "9007199254740993", snapshotXmax: "9007199254740999",
       source, namespace, hashVersion: 1, formats: { digests: "decimal-string-v1", colhash: 1 },
-      parent: { ...base, cursor: "9007199254740992" }, base,
+      parent: { ...base, cursor: "9007199254740992" }, base: { ...base, catalog: baseCatalogRef },
       meta: { schema: file("schema"), catalog: file("catalog"), digests: file("digests") },
     },
     database: { schemas: ["public"], tableCount: 2, grants: [], extensions: [] },
@@ -36,7 +37,13 @@ function manifest() {
       { oid: 11, mode: "full", full: { ...file("11.full"), count: 1, columns: ["id"] }, reason: "new_table" },
     ],
     sequences: file("sequences"),
-    auth: { status: "included", dump: file("auth.dump") },
+    auth: {
+      status: "included", dump: { ...file("auth.dump"), bytes: 9, format: "custom" },
+      rows: { users: 1, identities: 1 }, passwordHashes: { none: 0, portable: 1, encrypted: 0, unrecognized: 0 },
+      triggers: [{ table: "users", name: "on_auth_user_created", functionSchema: "public", functionName: "handle_new_user", enabled: "O" }],
+      policies: [{ table: "users", name: "self", functionSchemas: ["auth"] }],
+      anonymousUsers: 0, ssoUsers: 0, mfaUsers: null,
+    },
     dump: null,
     storage: { location: { base: "demo/point-1" }, fileCount: 1, totalBytes: 7, files: [{ ...file("storage/example"), bucket: "avatars", bytes: 7 }] },
   };
@@ -183,7 +190,7 @@ test("manifest 拒绝十进制字段中的 JSON number 和大小写、长度不�
     const badRef = manifest();
     badRef.chain.base = { ...badRef.chain.base, manifestSha256: invalid };
     assertMalformed(parseIncrementalManifest, badRef, "chain.base.manifestSha256");
-    badRef.chain.base = base;
+    badRef.chain.base = { ...base, catalog: baseCatalogRef };
     badRef.sequences.sha256 = invalid;
     assertMalformed(parseIncrementalManifest, badRef, "sequences.sha256");
   }
@@ -318,4 +325,63 @@ test("row counts in digests cannot be negative; signed hash sums can", () => {
   assertMalformed(parseDigests, negativeTruthCount, "n");
   // pk1/pk2 和删除桶号本来就有符号
   assert.doesNotThrow(() => parseDigests(JSON.stringify(digests)));
+});
+
+test("OIDs are 32-bit and nonzero in manifests, catalogs and digests alike", () => {
+  for (const oid of [0, 2 ** 32]) {
+    const m = manifest();
+    m.tables[1].oid = oid;
+    assertMalformed(parseIncrementalManifest, m, "tables[1].oid");
+    const c = catalog();
+    c.tables[0].oid = oid;
+    assertMalformed(parseCatalog, c, "tables[0].oid");
+  }
+  assertMalformed(parseDigests, { ...digests, tables: { 0: digests.tables[10] } }, `tables["0"]`);
+});
+
+test("a big-column file only appears in points that declare the column-hash format", () => {
+  const m = manifest();
+  delete m.chain.formats.colhash;
+  assertMalformed(parseIncrementalManifest, m, "tables[0].big");
+  delete m.tables[0].big;
+  assert.equal(parseIncrementalManifest(JSON.stringify(m)).tables[0].big, undefined);
+});
+
+test("an included Auth section is checked as strictly as in v2", () => {
+  for (const drop of ["rows", "passwordHashes", "triggers", "policies", "anonymousUsers", "ssoUsers", "mfaUsers"]) {
+    const m = manifest();
+    delete m.auth[drop];
+    assertMalformed(parseIncrementalManifest, m, `auth.${drop}`);
+  }
+  const m = manifest();
+  m.auth.dump.format = "plain";
+  assertMalformed(parseIncrementalManifest, m, "auth.dump.format");
+  const badTrigger = manifest();
+  badTrigger.auth.triggers[0].enabled = "X";
+  assertMalformed(parseIncrementalManifest, badTrigger, "auth.triggers[0].enabled");
+  const badPolicy = manifest();
+  badPolicy.auth.policies[0].functionSchemas = [""];
+  assertMalformed(parseIncrementalManifest, badPolicy, "auth.policies[0].functionSchemas[0]");
+  // MFA 人数:null(没法数)或非负整数都行,别的值拒绝
+  for (const count of [0, 3]) {
+    const counted = manifest();
+    counted.auth.mfaUsers = count;
+    assert.equal(parseIncrementalManifest(JSON.stringify(counted)).auth.mfaUsers, count);
+  }
+  for (const count of [-1, 1.5, "3"]) {
+    const bad = manifest();
+    bad.auth.mfaUsers = count;
+    assertMalformed(parseIncrementalManifest, bad, "auth.mfaUsers");
+  }
+  // 其他状态照旧宽松:读端当作没有 Auth
+  assert.equal(parseIncrementalManifest(JSON.stringify({ ...manifest(), auth: { status: "skipped", reason: "future-reason" } })).auth.status, "skipped");
+});
+
+test("every point pins the base catalog in chain.base", () => {
+  const m = manifest();
+  delete m.chain.base.catalog;
+  assertMalformed(parseIncrementalManifest, m, "chain.base.catalog");
+  const n = manifest();
+  n.chain.base.catalog = { key: "x" };
+  assertMalformed(parseIncrementalManifest, n, "chain.base.catalog");
 });

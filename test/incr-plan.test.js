@@ -47,11 +47,14 @@ function makeCatalog(oids) {
 
 function makeChain(length, {
   tablesAt = (i) => [rows(i, 10)], baseOids = [10], targetOids, changeManifest, changeBase, staging = false,
-  objectRoot = root,
+  objectRoot = root, renameAtBase,
 } = {}) {
   const texts = new Map();
   const locate = (key) => objectRoot + key.slice(root.length);
-  const catalogs = new Map([[locate(catalogKey(0)), makeCatalog(baseOids)]]);
+  const baseCatalog = makeCatalog(baseOids);
+  // 表在基线之后改过名、换过 schema:基线目录里还是旧名字
+  if (renameAtBase) Object.assign(baseCatalog.tables.find((t) => t.oid === renameAtBase.oid), renameAtBase.as);
+  const catalogs = new Map([[locate(catalogKey(0)), baseCatalog]]);
   const status = new Map();
   const statusReads = [];
   const catalogReads = [];
@@ -60,7 +63,8 @@ function makeChain(length, {
   binding.namespace.prefix = objectRoot.split("/").slice(0, -1).join("/");
   const nameAt = (i) => staging && i > 0 ? `2026-01-0${i}T00-00-00-000Z` : pointName(i);
   const keyAt = (i) => locate(staging && i > 0
-    ? `${root}/.incr/staging/${nameAt(i)}-attempt-1/manifest.pending.json`
+    // 和写端一样:staging 下按正常目录的相对路径放
+    ? `${root}/.incr/staging/${nameAt(i)}-attempt-1/${nameAt(i)}/manifest.json`
     : manifestKey(i));
   const baseManifest = {
     schemaVersion: 2, tool: "backupdrill-cli", toolVersion: "1.0.0",
@@ -77,6 +81,8 @@ function makeChain(length, {
   changeBase?.(baseManifest);
   const baseText = `${JSON.stringify(baseManifest, null, 2)}\n`.replaceAll(`"${root}/`, `"${objectRoot}/`);
   const base = { name: pointName(0), manifestKey: keyAt(0), manifestSha256: sha(baseText) };
+  // 链上的点记着基线目录(经目标 manifest 的 sha256 核到)
+  const baseCatalogRef = file(locate(catalogKey(0)));
   texts.set(base.manifestKey, baseText);
   texts.set(locate(descriptorKey), JSON.stringify({ chainId, base, cursor: cursor(0), ...binding }));
   const last = length - 1;
@@ -87,8 +93,10 @@ function makeChain(length, {
       schemaVersion: 3, kind: "incremental",
       chain: {
         chainId, depth: i, cursor: cursor(i), snapshotXmax: cursor(i + 100),
-        ...structuredClone(binding), hashVersion: 1, formats: { digests: "decimal-string-v1" },
-        parent: { ...parent, cursor: cursor(i - 1) }, base: { ...base },
+        ...structuredClone(binding), hashVersion: 1,
+        // 有大字段文件的点声明按列哈希格式
+        formats: { digests: "decimal-string-v1", ...(tables.some((t) => t.big) ? { colhash: 1 } : {}) },
+        parent: { ...parent, cursor: cursor(i - 1) }, base: { ...base, catalog: { ...baseCatalogRef } },
         meta: {
           schema: file(`${root}/.incr/meta/${pointName(i)}/schema.pgcustom`),
           catalog: file(locate(catalogKey(i))),
@@ -108,8 +116,10 @@ function makeChain(length, {
     catalogs.set(locate(catalogKey(i)), makeCatalog(i === last && targetOids ? targetOids : tables.map(({ oid }) => oid)));
     parent = { name: nameAt(i), manifestKey: keyAt(i), manifestSha256: sha(text) };
   }
+  const manifestReads = [];
   const src = {
     async readManifestText(key) {
+      manifestReads.push(key);
       if (!texts.has(key)) throw Object.assign(new Error(key), { name: "NotFound" });
       return texts.get(key);
     },
@@ -128,8 +138,10 @@ function makeChain(length, {
     return catalogs.get(ref.key);
   };
   return {
-    manifests, texts, statusReads, catalogReads, src,
-    plan: (targetSha = parent.manifestSha256) => planRestore(src, parent.manifestKey, targetSha, catalogOf),
+    manifests, texts, statusReads, catalogReads, manifestReads, src, keyAt, descriptor: locate(descriptorKey),
+    trusted: { prefix: binding.namespace.prefix, project: binding.namespace.project },
+    plan: (targetSha = parent.manifestSha256, trusted = { prefix: binding.namespace.prefix, project: binding.namespace.project }) =>
+      planRestore(src, parent.manifestKey, targetSha, catalogOf, trusted),
     setStatus(i, state, reason, failedObjects = []) {
       const point = nameAt(i);
       status.set(point, { point, state, reason, failedObjects, updatedAt: "2026-01-01T00:00:00.000Z" });
@@ -150,7 +162,8 @@ for (const length of [6, 13]) {
     assert.equal(plan.base, pointName(0));
     assert.deepEqual(plan.chain, Array.from({ length }, (_, i) => pointName(i)));
     assert.deepEqual(chain.statusReads, plan.chain);
-    assert.deepEqual(chain.catalogReads, [file(catalogKey(length - 1)), { key: catalogKey(0), sha256: null }]);
+    // 基线目录按链上 chain.base.catalog 记的 sha256 读
+    assert.deepEqual(chain.catalogReads, [file(catalogKey(length - 1)), file(catalogKey(0))]);
     assert.deepEqual(plan.tables.map(({ oid }) => oid), [10]);
     assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", baseSchema: "public", baseName: "items" });
     assert.deepEqual(plan.tables[0].replay.map(({ point }) => point), plan.chain.slice(1));
@@ -167,7 +180,7 @@ test("空前缀时与现有写端一样以 / 开头拼键,不另做猜测", asyn
   const chain = makeChain(3, { objectRoot: "/demo" });
   const plan = await chain.plan();
   assert.equal(plan.tables[0].start.kind, "base");
-  assert.deepEqual(chain.catalogReads.at(-1), { key: `/demo/.incr/meta/${pointName(0)}/catalog.json.gz`, sha256: null });
+  assert.deepEqual(chain.catalogReads.at(-1), file(`/demo/.incr/meta/${pointName(0)}/catalog.json.gz`));
 });
 
 function chainWithFull() {
@@ -180,7 +193,13 @@ function chainWithFull() {
       return tables;
     },
     changeManifest(manifest, i) {
-      if (i >= 4) manifest.auth = { status: "included", dump: artifact(i, "auth.dump") };
+      if (i >= 4) {
+        manifest.auth = {
+          status: "included", dump: { ...artifact(i, "auth.dump"), bytes: 9, format: "custom" },
+          rows: { users: 1, identities: 0 }, passwordHashes: { none: 0, portable: 1, encrypted: 0, unrecognized: 0 },
+          triggers: [], policies: [], anonymousUsers: 0, ssoUsers: 0, mfaUsers: null,
+        };
+      }
     },
   });
 }
@@ -190,7 +209,6 @@ test("中间 full 裁剪旧增量与其辅助文件,新表和删表按目标目�
   const plan = await chain.plan(null);
   const byOid = new Map(plan.tables.map((table) => [table.oid, table]));
   assert.deepEqual([...byOid.keys()], [10, 13, 12]);
-  assert.deepEqual(plan.dropped, [11]);
   assert.deepEqual(byOid.get(10).start, { point: pointName(3), kind: "full", file: full(3, 10, "shape_changed").full });
   assert.deepEqual(byOid.get(10).replay.map(({ point }) => point), [pointName(4), pointName(5)]);
   assert.deepEqual(byOid.get(10).replay[0].big, artifact(4, "10.big"));
@@ -412,3 +430,118 @@ test("从基线起步的表带上基线时的 schema 和表名,改名后仍能�
   const plan = await chain.plan();
   assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", baseSchema: "public", baseName: "items" });
 });
+
+test("the caller's project folder is the only one the planner reads from", async () => {
+  // 目标不在信任的项目目录下:一个字节都不读
+  const chain = makeChain(3);
+  await refusal(chain.plan(undefined, { prefix: "example", project: "other" }), "parent_mismatch", "not a point manifest in the trusted project");
+  assert.deepEqual(chain.manifestReads, []);
+  // 链绑定的是另一个项目(目标键在信任目录下,但 manifest 说自己属于别处)
+  const foreign = makeChain(3, { changeManifest: (m) => { m.chain.namespace.project = "other"; } });
+  await refusal(foreign.plan(null), "parent_mismatch", "chain bound to another project");
+  // 父引用指向别的项目:读之前就拒绝
+  const escaping = makeChain(3, { changeManifest: (m, i) => { if (i === 2) m.chain.parent.manifestKey = "example/other/point-1/manifest.json"; } });
+  await refusal(escaping.plan(null), "parent_mismatch");
+  assert.ok(!escaping.manifestReads.some((key) => key.startsWith("example/other/")));
+});
+
+test("a staged target is planned only with its committed sha256", async () => {
+  const chain = makeChain(3, { staging: true });
+  await refusal(chain.plan(null), "sha_mismatch", "a staged target needs its committed sha256");
+  assert.equal((await chain.plan()).chain.length, 3);
+});
+
+test("offline status on planning metadata blocks the restore too", async () => {
+  for (const pick of [(c) => c.descriptor, (c) => c.keyAt(1), (c) => c.keyAt(0)]) {
+    const chain = makeChain(3);
+    chain.setStatus(1, "unavailable", "missing_object", [pick(chain)]);
+    await refusal(chain.plan(), "unavailable_dependency", pick(chain));
+  }
+});
+
+test("each replayed entry says whether it is plain changed rows or column-hashed", async () => {
+  const chain = makeChain(3, { tablesAt: (i) => [rows(i, 10, i === 2)] });
+  const plan = await chain.plan();
+  assert.deepEqual(plan.tables[0].replay.map(({ point, format }) => [point, format]), [[pointName(1), "rows"], [pointName(2), "colhash"]]);
+});
+
+test("extra fields in base.json are not read, even a malformed catalog", async () => {
+  const chain = makeChain(3);
+  const descriptor = JSON.parse(chain.texts.get(chain.descriptor));
+  chain.texts.set(chain.descriptor, JSON.stringify({ ...descriptor, base: { ...descriptor.base, catalog: null } }));
+  assert.equal((await chain.plan()).chain.length, 3);
+});
+
+test("the base catalog comes from the chain, must be the base's own, and must agree along the chain", async () => {
+  // 目标点把基线目录指到别的点的目录
+  const elsewhere = makeChain(3, { changeManifest: (m, i) => { if (i === 2) m.chain.base.catalog = file(catalogKey(1)); } });
+  await refusal(elsewhere.plan(), "parent_mismatch");
+  // 只有目标点改了基线目录的 sha256:和祖先对不上
+  const disagreeing = makeChain(3, { changeManifest: (m, i) => { if (i === 2) m.chain.base.catalog.sha256 = "f".repeat(64); } });
+  await refusal(disagreeing.plan(), "parent_mismatch", pointName(1));
+  // 链上一致地指向别的目录:不是基线自己的
+  const consistent = makeChain(3, { changeManifest: (m) => { m.chain.base.catalog = file(catalogKey(1)); } });
+  await refusal(consistent.plan(), "parent_mismatch", "not the base's catalog");
+});
+
+test("a v3 Storage location must be the target point's own directory", async () => {
+  const storageAt = (base) => (m, i) => {
+    if (i === 2) m.storage = { location: { base }, fileCount: 0, totalBytes: 0, files: [] };
+  };
+  // 目标点自己的发布目录
+  assert.equal((await makeChain(3, { changeManifest: storageAt(`${root}/point-2`) }).plan()).chain.length, 3);
+  // staging 里的目标:它已提交的 staging 目录,或它将来的发布目录
+  const staged = "2026-01-02T00-00-00-000Z";
+  for (const base of [`${root}/.incr/staging/${staged}-attempt-1/${staged}`, `${root}/${staged}`]) {
+    assert.equal((await makeChain(3, { staging: true, changeManifest: storageAt(base) }).plan()).chain.length, 3, base);
+  }
+  // 同一项目里别的点、项目目录本身、别的项目:都拒绝
+  for (const base of [`${root}/point-1`, root, `${root}/point-2/storage`, "example/other/point-2"]) {
+    await refusal(makeChain(3, { changeManifest: storageAt(base) }).plan(), "parent_mismatch", "storage is not in the target point's own directory");
+  }
+});
+
+test("a published point under a prefix that contains .incr/staging is not mistaken for a staged one", async () => {
+  const chain = makeChain(3, { objectRoot: "tenant/.incr/staging/demo" });
+  assert.equal((await chain.plan(null)).chain.length, 3);
+});
+
+test("a table renamed after the base starts from the base under its old name", async () => {
+  const chain = makeChain(3, { renameAtBase: { oid: 10, as: { schema: "legacy", name: "old_items" } } });
+  const plan = await chain.plan();
+  assert.deepEqual(plan.tables[0].start, { point: pointName(0), kind: "base", baseSchema: "legacy", baseName: "old_items" });
+});
+
+test("only the two writer layouts name a point; empty segments, dot segments and stray staging paths are refused before reading", async () => {
+  const staged = makeChain(3, { staging: true });
+  const good = staged.keyAt(2);
+  assert.match(good, /\.incr\/staging\/2026-01-02T00-00-00-000Z-attempt-1\/2026-01-02T00-00-00-000Z\/manifest\.json$/);
+  const crafted = [
+    good.replace("/.incr/staging/", "/.incr//staging/"),                    // 重复斜杠
+    good.replace(`${root}/`, `${root}//`),                                    // 项目目录后空段
+    good.replace("/.incr/staging/", "/x/.incr/staging/"),                     // staging 段出现在别处
+    good.replace("-attempt-1/2026-01-02T00-00-00-000Z/", "/"),                // 少了尝试令牌那一层
+    good.replace("2026-01-02T00-00-00-000Z-attempt-1", "2026-01-09T00-00-00-000Z-attempt-1"), // 令牌目录和点名对不上
+    good.replace("2026-01-02T00-00-00-000Z-attempt-1", "2026-01-02T00-00-00-000Z-"),          // 空令牌
+    `${root}/./point-2/manifest.json`,
+    `${root}/point-1/../point-2/manifest.json`,
+    `${root}/point-2/sub/manifest.json`,
+  ];
+  for (const key of crafted) {
+    const reads = [];
+    const src = { readManifestText: async (k) => { reads.push(k); throw Object.assign(new Error(k), { name: "NotFound" }); }, readStatus: async () => null };
+    await assert.rejects(planRestore(src, key, "a".repeat(64), async () => { throw new Error("no catalog"); }, staged.trusted),
+      (error) => error instanceof ChainRefusal && error.reason === "parent_mismatch", key);
+    assert.deepEqual(reads, [], `${key} must not be read`);
+  }
+  // 父引用指向这些位置同样在读之前拒绝
+  for (const bad of crafted.slice(0, 3)) {
+    const chain = makeChain(3, { staging: true, changeManifest: (m, i) => { if (i === 2) m.chain.parent.manifestKey = bad; } });
+    await refusal(chain.plan(), "parent_mismatch", "not a point manifest");
+    assert.ok(!chain.manifestReads.includes(bad));
+  }
+  // 工件 key 里有空段或 .. 也不读
+  const dotted = makeChain(3, { changeManifest: (m, i) => { if (i === 2) m.sequences.key = `${root}/point-2//sequences.sql`; } });
+  await refusal(dotted.plan(null), "parent_mismatch", "outside");
+});
+

@@ -140,7 +140,7 @@ async function fixture(dir, url) {
   const records = (copy) => copy ? copy.split("\n").slice(0, -1) : [];
   const baseCatalog = await catalogOfSource(url);
   const baseDumpRef = await dump(`${root}/point-0/dump.pgcustom`, false);
-  await save(`${root}/.incr/meta/point-0/catalog.json.gz`, gzipSync(JSON.stringify(baseCatalog)));
+  const baseCatalogRef = await save(`${root}/.incr/meta/point-0/catalog.json.gz`, gzipSync(JSON.stringify(baseCatalog)));
   const baseManifest = {
     schemaVersion: 2, tool: "backupdrill-cli", toolVersion: "1.0.0", createdAt: "2026-01-01T00:00:00.000Z",
     projectName: "Demo", sourceProjectRef: source.projectRef,
@@ -248,14 +248,15 @@ async function fixture(dir, url) {
   const manifest = {
     schemaVersion: 3, kind: "incremental", database: { schemas: ["public"], tableCount: tables.length, grants: [], extensions: [] },
     chain: { chainId, depth: 1, cursor: "20", snapshotXmax: "21", source, namespace, hashVersion: 1,
-      formats: { digests: "decimal-string-v1" }, parent: { ...base, cursor: "10" }, base,
+      formats: { digests: "decimal-string-v1" }, parent: { ...base, cursor: "10" }, base: { ...base, catalog: baseCatalogRef },
       meta: { schema: schemaRef, catalog: catalogRef, digests: digestsRef } },
     tables, sequences: sequencesRef, auth: null, dump: null, storage: null,
   };
   const targetRef = await save(`${root}/point-1/manifest.json`, JSON.stringify(manifest));
   const plan = await planRestore({
     readManifestText: (key) => readFile(paths.get(key), "utf8"), readStatus: async () => null,
-  }, targetRef.key, targetRef.sha256, async (ref) => parseCatalog(gunzipSync(await readFile(await inputs.localPath(ref))).toString("utf8")));
+  }, targetRef.key, targetRef.sha256, async (ref) => parseCatalog(gunzipSync(await readFile(await inputs.localPath(ref))).toString("utf8")),
+  { prefix: namespace.prefix, project: namespace.project });
   return { plan, targetCatalog, inputs, schemaRef, sequencesRef, baseDumpRef, sequenceNames, save };
 }
 

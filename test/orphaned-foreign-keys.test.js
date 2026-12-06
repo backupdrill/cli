@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
@@ -151,10 +151,10 @@ test("orphanCountSql:被引用的是分区表时带上分区;MATCH FULL 把部�
   assert.match(full, /where \(c\."x" is not null or c\."y" is not null\) and \(not \(c\."x" is not null and c\."y" is not null\) or not exists/);
 });
 
-async function startPostgres(ids) {
+async function startPostgres(ids, image = "postgres:17-alpine") {
   const { stdout } = await x("docker", [
     "run", "-d", "--rm", "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=pw",
-    "-p", "127.0.0.1:0:5432", "postgres:17-alpine",
+    "-p", "127.0.0.1:0:5432", image,
   ]);
   const id = stdout.trim();
   ids.push(id);
@@ -635,6 +635,110 @@ test(
       const relaxed = await sql(targetUrl, "select count(*)::int as n from pg_constraint where conname = 'children_parent_id_fkey'");
       assert.equal(relaxed.rows[0].n, 0, "the key was not relaxed to NOT VALID");
     } finally {
+      for (const id of ids) await x("docker", ["rm", "-fv", id]).catch(() => {});
+      rmSync(work, { recursive: true, force: true });
+    }
+  }
+);
+
+// PostgreSQL 11 的镜像不在本机就跳过,不在测试里顺手拉镜像
+const hasPg11Image = canRun && (await x("docker", ["image", "inspect", "postgres:11-alpine"]).then(() => true, () => false));
+
+test(
+  "PostgreSQL 11 target: a key with orphaned rows is added NOT VALID instead of failing on the generated-column check",
+  { skip: hasPg11Image ? false : "requires Docker + pg_dump + a local postgres:11-alpine image", timeout: 300_000 },
+  async () => {
+    // 外键第一次加失败(23503)后要查键列里有没有生成列;那一列(attgenerated)12 才有,11 上查了就把恢复事务弄坏。
+    // 恢复到 11 要用 16 及以下的 pg_restore(17 会发 SET transaction_timeout,BackupDrill 直接拒绝):
+    // 用 11 镜像自带的 pg_dump / pg_restore,经 docker exec 跑,工作目录挂进同一路径
+    const ids = [];
+    const work = mkdtempSync(join(tmpdir(), "bd-orphan-fk-pg11-"));
+    const previous = { tmp: process.env.TMPDIR, restore: process.env.BACKUPDRILL_PG_RESTORE };
+    try {
+      const [sourcePort, targetPort] = await Promise.all([startPostgres(ids, "postgres:11-alpine"), startPostgres(ids, "postgres:11-alpine")]);
+      const tools = (await x("docker", ["run", "-d", "--rm", "-v", `${work}:${work}`, "--entrypoint", "sleep", "postgres:11-alpine", "600"])).stdout.trim();
+      ids.push(tools);
+      const sourceUrl = `postgresql://postgres:pw@127.0.0.1:${sourcePort}/postgres`;
+      const targetUrl = `postgresql://postgres:pw@localhost:${targetPort}/postgres`;
+      await sql(
+        sourceUrl,
+        `create table public.orders (id int primary key);
+         create table public.order_items (id int primary key, order_id int references public.orders(id));
+         insert into public.orders select generate_series(1, 3);
+         insert into public.order_items select g, (g % 3) + 1 from generate_series(1, 9) g;
+         set session_replication_role = replica;
+         delete from public.orders where id = 2;
+         set session_replication_role = origin;`
+      );
+      const dumpPath = join(work, "source.pgcustom");
+      const viaHost = (url) => url.replace(/@(127\.0\.0\.1|localhost):/, "@host.docker.internal:");
+      await x("docker", ["exec", tools, "pg_dump", "--format=custom", "--no-owner", "--no-privileges", "--schema=public", "--dbname", viaHost(sourceUrl), "-f", dumpPath]);
+      const wrapper = join(work, "pg_restore");
+      writeFileSync(
+        wrapper,
+        [
+          "#!/bin/bash",
+          "args=()",
+          'for a in "$@"; do a="${a//@localhost:/@host.docker.internal:}"; args+=("${a//@127.0.0.1:/@host.docker.internal:}"); done',
+          `exec docker exec -i -e PGPASSWORD -e LC_ALL=C ${tools} pg_restore "\${args[@]}"`,
+          "",
+        ].join("\n")
+      );
+      chmodSync(wrapper, 0o755);
+      process.env.BACKUPDRILL_PG_RESTORE = wrapper;
+      process.env.TMPDIR = work; // 恢复把转储复制到临时目录再交给 pg_restore,这个目录要在容器里也看得到
+      const buf = readFileSync(dumpPath);
+      const manifest = {
+        schemaVersion: 2,
+        tool: "backupdrill-cli",
+        toolVersion: "test",
+        createdAt: "2026-12-06T00:00:00.000Z",
+        projectName: "pg11",
+        database: {
+          serverVersion: (await sql(sourceUrl, "show server_version")).rows[0].server_version,
+          pgDumpVersion: (await x("docker", ["exec", tools, "pg_dump", "--version"])).stdout.trim(),
+          schemas: ["public"],
+          tableCount: 2,
+          estimatedRowTotal: 11,
+          tables: [
+            { schema: "public", name: "order_items", estimatedRows: 9 },
+            { schema: "public", name: "orders", estimatedRows: 2 },
+          ],
+          extensions: [],
+        },
+        dump: { key: "backupdrill/pg11/snap/dump.pgcustom", format: "custom", bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex") },
+        storage: null,
+      };
+      const store = {
+        createSnapshot: async () => {
+          throw new Error("read-only test store");
+        },
+        openSnapshot: async () => ({
+          name: "snap",
+          readManifest: async () => JSON.stringify(manifest),
+          downloadDump: async (_m, dest) => {
+            copyFileSync(dumpPath, dest);
+            return { bytes: buf.length, sha256: manifest.dump.sha256 };
+          },
+          storageFiles: () => null,
+        }),
+      };
+      const config = { databaseUrl: sourceUrl, projectName: "pg11", schemas: ["public"], storage: { bucket: "unused" } };
+      const result = await runRestore(config, { store, targetDatabaseUrl: targetUrl, confirmTarget: "localhost" });
+      assert.equal(result.restoredToDatabase, true);
+      assert.equal(result.databaseVerified, true);
+      assert.deepEqual(
+        (result.orphanedForeignKeys ?? []).map((o) => [o.constraint, o.orphanRows]),
+        [["order_items_order_id_fkey", 3]]
+      );
+      const constraints = await sql(targetUrl, "select conname, convalidated from pg_constraint where contype = 'f' order by 1");
+      assert.deepEqual(constraints.rows, [{ conname: "order_items_order_id_fkey", convalidated: false }]);
+      assert.equal((await sql(targetUrl, "select count(*)::int as n from public.order_items")).rows[0].n, 9);
+    } finally {
+      for (const [key, value] of [["TMPDIR", previous.tmp], ["BACKUPDRILL_PG_RESTORE", previous.restore]]) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
       for (const id of ids) await x("docker", ["rm", "-fv", id]).catch(() => {});
       rmSync(work, { recursive: true, force: true });
     }

@@ -33,8 +33,11 @@ export interface PlannedTable {
   start:
     | { point: string; kind: "base"; baseSchema: string; baseName: string }
     | { point: string; kind: "full"; file: FullEntry["full"] };
-  /** 起点之后要回放的 rows,带列清单和不等桶(回放 SQL 要用) */
-  replay: Array<{ point: string; rows: RowsEntry["rows"]; pk: RowsEntry["pk"]; big?: FileRef }>;
+  /**
+   * 起点之后要回放的 rows,带列清单和不等桶(回放 SQL 要用)。format:按列哈希的表(点声明了 chain.formats.colhash、
+   * 条目带大字段文件 big)回放要按这种格式读;其余是普通的变化行 rows
+   */
+  replay: Array<{ point: string; format: "rows" | "colhash"; rows: RowsEntry["rows"]; pk: RowsEntry["pk"]; big?: FileRef }>;
 }
 
 export interface RestorePlan {
@@ -43,7 +46,6 @@ export interface RestorePlan {
   chain: string[];
   tables: PlannedTable[];
   dependencies: FileRef[];
-  dropped: number[];
 }
 
 export class ChainRefusal extends Error {
@@ -66,12 +68,30 @@ function point(name: string, manifest: IncrementalManifest): Point {
   return { name, manifest, tables: new Map(manifest.tables.map((table) => [table.oid, table])) };
 }
 
-function pointNameOf(key: string): string | undefined {
-  const parts = key.split("/");
-  const directory = parts.at(-2);
-  if (parts.at(-4) !== ".incr" || parts.at(-3) !== "staging") return directory;
-  // 托管端能读已提交但未发布的点。状态按 UTC 点名查,尝试令牌只区分上传目录。
-  return /^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)-.+$/.exec(directory ?? "")?.[1];
+/**
+ * key 在项目目录下的路径段。不在项目目录下,或者有空段(`//`)、`.`、`..` 的,一律不认(返回 null):
+ * key 来自桶里的 manifest,规划只读严格落在这个项目目录里的对象
+ */
+export function projectSegments(key: string, projectRoot: string): string[] | null {
+  if (!key.startsWith(`${projectRoot}/`)) return null;
+  const segments = key.slice(projectRoot.length + 1).split("/");
+  return segments.some((segment) => segment === "" || segment === "." || segment === "..") ? null : segments;
+}
+
+/**
+ * 一个点的 manifest 在项目目录下的位置,只认两种布局(和写端一致),"是不是 staging"和点名都从这一处来:
+ * - 已发布:`<点名>/manifest.json`
+ * - 已提交未发布:`.incr/staging/<点名>-<尝试令牌>/<点名>/manifest.json`(staging 下按正常目录的相对路径放)
+ */
+export function locatePoint(key: string, projectRoot: string): { name: string; staged: boolean } | null {
+  const segments = projectSegments(key, projectRoot);
+  if (!segments || segments.at(-1) !== "manifest.json") return null;
+  if (segments.length === 2) return { name: segments[0], staged: false };
+  if (segments.length === 5 && segments[0] === ".incr" && segments[1] === "staging" &&
+      segments[2].startsWith(`${segments[3]}-`) && segments[2].length > segments[3].length + 1) {
+    return { name: segments[3], staged: true };
+  }
+  return null;
 }
 
 function checkSha(actual: string, expected: string, key: string): void {
@@ -111,6 +131,13 @@ function checkBinding(actual: ChainRef | ChainBase, expected: ChainRef, key: str
   checkSha(actual.base.manifestSha256, expected.base.manifestSha256, key);
 }
 
+/** 链上的点(已经过格式校验)都记着同一份基线目录;base.json 只记基线身份和游标,不比这一项 */
+function checkBaseCatalog(actual: ChainRef, expected: ChainRef, key: string): void {
+  if (actual.base.catalog.key !== expected.base.catalog.key || actual.base.catalog.sha256 !== expected.base.catalog.sha256) {
+    throw new ChainRefusal("parent_mismatch", key);
+  }
+}
+
 function checkCursor(actual: string, expected: string, key: string): void {
   if (actual !== expected) throw new ChainRefusal("cursor_mismatch", key);
 }
@@ -121,22 +148,22 @@ function checkDepth(actual: number, expected: number, key: string): void {
 
 /** newest:这个位置的工件这个 CLI 认识的最高版本(基线 2、增量 3) */
 function parseAncestor<T>(parse: (text: string) => T, text: string, key: string, newest: number): T {
-  // 先只读版本号:版本比这个 CLI 新就提示升级,不说成链被篡改(不依赖报错文本)
-  const version = manifestVersionOf(text);
-  if (version !== null && version > newest) {
-    throw new ChainRefusal("unsupported_version", `${key}: ${new UnsupportedManifestVersion(version, newest).message}`);
-  }
   try {
     return parse(text);
   } catch (error) {
+    // 解析失败时才看版本号:版本比这个 CLI 新就提示升级,不说成链被篡改(不依赖报错文本)
+    const version = error instanceof UnsupportedManifestVersion ? error.version : manifestVersionOf(text);
+    if (version !== null && version > newest) {
+      throw new ChainRefusal("unsupported_version", `${key}: ${new UnsupportedManifestVersion(version, newest).message}`);
+    }
     // 哈希匹配也不代表对象就是这个位置要求的格式,保留解析器给的字段路径。
     throw new ChainRefusal("parent_mismatch", `${key}: ${(error as Error).message}`);
   }
 }
 
 async function readChain(
-  src: ChainSource, target: Point, targetKey: string, metaRoot: string,
-): Promise<{ points: Point[]; base: Manifest }> {
+  src: ChainSource, target: Point, targetKey: string, metaRoot: string, locate: (key: string) => { name: string; staged: boolean } | null,
+): Promise<{ points: Point[]; base: Manifest; readKeys: string[] }> {
   const binding = target.manifest.chain;
   const points = [target];
   const keys = new Set([targetKey]);
@@ -145,12 +172,17 @@ async function readChain(
   for (;;) {
     const parent = child.parent;
     const key = parent.manifestKey;
-    if (keys.has(key) || names.has(parent.name) || pointNameOf(key) !== parent.name ||
+    // manifest 是从桶里来的数据:父引用必须是这个项目目录里一个点的 manifest,读之前就核对
+    const located = locate(key);
+    if (!located) throw new ChainRefusal("parent_mismatch", `${key}: not a point manifest in the trusted project`);
+    if (keys.has(key) || names.has(parent.name) || located.name !== parent.name ||
         (key === binding.base.manifestKey) !== (parent.name === binding.base.name)) {
       throw new ChainRefusal("parent_mismatch", key);
     }
 
     const isBase = key === binding.base.manifestKey;
+    // 基线就是那天的全量,只会在正常目录里
+    if (isBase && located.staged) throw new ChainRefusal("parent_mismatch", `${key}: a base is never staged`);
     if (isBase) checkDepth(child.depth, 1, key);
     else if (child.depth <= 1) throw new ChainRefusal("depth_mismatch", key);
 
@@ -172,11 +204,12 @@ async function readChain(
       const descriptor = parseAncestor(parseChainBase, baseText, baseKey, Number.MAX_SAFE_INTEGER);
       checkBinding(descriptor, binding, baseKey);
       checkCursor(descriptor.cursor, parent.cursor, baseKey);
-      return { points, base };
+      return { points, base, readKeys: [...keys, key, baseKey] };
     }
 
     const manifest = parseAncestor(parseIncrementalManifest, text, key, 3);
     checkBinding(manifest.chain, binding, key);
+    checkBaseCatalog(manifest.chain, binding, key);
     checkDepth(manifest.chain.depth, child.depth - 1, key);
     checkCursor(manifest.chain.cursor, parent.cursor, key);
     keys.add(key);
@@ -190,26 +223,45 @@ async function readChain(
  * targetManifestKey 可指向已发布目录,或托管端已提交的 staging 目录。
  * readManifestText 也读取同一命名空间下的 base.json,以便核对基线游标。
  * catalogOf 负责校验工件 SHA-256 并解析目录,缺工件时报 NotFound。
- * 基线 catalog 只有固定路径,故 catalogOf 此时收到 sha256: null 表示格式未记录哈希。
+ * 基线 catalog 的引用和 sha256 来自链上每个点的 chain.base.catalog(链上必须一致)。给了 targetManifestSha256 才核验
+ * 目标 manifest 本身;已发布的目标可以不给(staging 里的目标必须给),这时信任的是读到的这份目标 manifest;
+ * base.json 只用来核对基线身份和基线的游标。
+ * trusted:调用方自己的配置里这个项目在桶里的位置(前缀和项目目录)。链绑定的命名空间必须和它一致,
+ * 每个要读的 key(目标、祖先、base.json、状态文件、工件)都先核对落在这个项目目录下再读。
  */
 export async function planRestore(
   src: ChainSource,
   targetManifestKey: string,
   targetManifestSha256: string | null,
-  /** sha256 为 null 表示这份目录没有记录哈希(基线的目录只有固定路径),适配器不做哈希核对 */
-  catalogOf: (meta: { key: string; sha256: string | null }) => Promise<Catalog>,
+  /** 校验 sha256 后解析目录;规划读的目录都带期望的 sha256 */
+  catalogOf: (meta: { key: string; sha256: string }) => Promise<Catalog>,
+  trusted: { prefix: string; project: string },
 ): Promise<RestorePlan> {
+  // 与现有写端完全相同的拼法(snapshot-store.ts、worker 的恢复与盘点):空前缀时键以 "/" 开头,不另做猜测
+  const projectRoot = `${trusted.prefix}/${trusted.project}`;
+  const metaRoot = `${projectRoot}/.incr`;
+  const insideProject = (key: string) => projectSegments(key, projectRoot) !== null;
+  const locate = (key: string) => locatePoint(key, projectRoot);
+  const located = locate(targetManifestKey);
+  if (!located) throw new ChainRefusal("parent_mismatch", `${targetManifestKey}: not a point manifest in the trusted project`);
+  const targetName = located.name;
+  // 提交了还没发布的点在 staging 里,谁都能往那儿写:必须带提交时记下的 sha256 才能拿它当目标
+  if (located.staged && targetManifestSha256 === null) throw new ChainRefusal("sha_mismatch", `${targetManifestKey}: a staged target needs its committed sha256`);
   const text = await readDependency(targetManifestKey, () => src.readManifestText(targetManifestKey));
   if (targetManifestSha256 !== null) checkSha(hashText(text), targetManifestSha256, targetManifestKey);
-  const targetName = pointNameOf(targetManifestKey);
-  if (!targetName) throw new ChainRefusal("parent_mismatch", targetManifestKey);
   const target = point(targetName, parseAncestor(parseIncrementalManifest, text, targetManifestKey, 3));
   const { chain: binding } = target.manifest;
-  const { prefix, project } = binding.namespace;
-  // 与现有写端完全相同的拼法(snapshot-store.ts、worker 的恢复与盘点):空前缀时键以 "/" 开头,不另做猜测
-  const projectRoot = `${prefix}/${project}`;
-  const metaRoot = `${projectRoot}/.incr`;
-  const { points, base } = await readChain(src, target, targetManifestKey, metaRoot);
+  if (binding.namespace.prefix !== trusted.prefix || binding.namespace.project !== trusted.project) {
+    throw new ChainRefusal("parent_mismatch", `${targetManifestKey}: chain bound to another project`);
+  }
+  const { points, base, readKeys } = await readChain(src, target, targetManifestKey, metaRoot, locate);
+  // v3 的 Storage 文件按 storage.location.base 定位:只能是目标点自己的目录(发布目录,或它已提交的 staging 目录),
+  // 不能借它读别的项目,也不能指到同项目的别的点(文件缺失、校验和不符会拖到真正恢复时才发现)
+  const storageBase = (target.manifest.storage as { location?: { base?: string } } | null)?.location?.base;
+  const ownDirectories = [`${projectRoot}/${targetName}`, targetManifestKey.slice(0, targetManifestKey.lastIndexOf("/"))];
+  if (storageBase !== undefined && !ownDirectories.includes(storageBase)) {
+    throw new ChainRefusal("parent_mismatch", `${storageBase}: storage is not in the target point's own directory`);
+  }
   const baseName = binding.base.name;
   const chain = [baseName, ...points.map(({ name }) => name).reverse()];
 
@@ -226,9 +278,8 @@ export async function planRestore(
     if (status.state !== "ok") unavailable.push(status);
   }
 
-  // 所有要读的工件都必须在这条链绑定的项目目录下:manifest 是"从桶里来的数据",
+  // 所有要读的工件都必须在这个项目目录下:manifest 是"从桶里来的数据",
   // 不能借它让持有多项目读权限的凭据读到别的项目(交叉审查)
-  const insideProject = (key: string) => key.startsWith(`${projectRoot}/`) && !key.split("/").some((seg) => seg === "." || seg === "..");
   for (const { manifest } of points) {
     for (const ref of [manifest.chain.meta.schema, manifest.chain.meta.catalog, manifest.chain.meta.digests, manifest.sequences]) {
       if (!insideProject(ref.key)) throw new ChainRefusal("parent_mismatch", `${ref.key}: outside ${projectRoot}`);
@@ -254,7 +305,9 @@ export async function planRestore(
     else dependencies.set(ref.key, ref);
   }
 
-  const baseCatalog = { key: `${metaRoot}/meta/${baseName}/catalog.json.gz`, sha256: null };
+  // 基线目录的引用和 sha256 来自链上的点(经目标 manifest 的 sha256 核到),必须就在基线自己的元数据目录里
+  const baseCatalog = binding.base.catalog;
+  if (baseCatalog.key !== `${metaRoot}/meta/${baseName}/catalog.json.gz`) throw new ChainRefusal("parent_mismatch", `${baseCatalog.key}: not the base's catalog`);
   let baseTables: Map<number, { schema: string; name: string }> | undefined;
   for (const { oid } of catalog.tables) {
     let start: PlannedTable["start"] | undefined;
@@ -268,7 +321,9 @@ export async function planRestore(
       }
       if (entry?.mode === "rows") {
         const { rows, pk, big } = entry;
-        replay.push({ point: current.name, rows, pk, ...(big === undefined ? {} : { big }) });
+        // 按列哈希只用在大字段表上:同一个点里其余表照常是变化行。带大字段文件的条目按列哈希格式回放
+        // (格式解析已保证只有声明了 colhash 的点才会有大字段文件)
+        replay.push({ point: current.name, format: big === undefined ? "rows" : "colhash", rows, pk, ...(big === undefined ? {} : { big }) });
         dependOn(rows);
         dependOn(pk);
         if (big) dependOn(big);
@@ -297,18 +352,12 @@ export async function planRestore(
     if (!insideProject(ref.key)) throw new ChainRefusal("parent_mismatch", `${ref.key}: outside ${projectRoot}`);
   }
 
+  // 规划时读过的元数据(目标和祖先的 manifest、基线 manifest、base.json、用来定起点的基线目录)失效同样不能恢复
+  const metadata = new Set([...readKeys, ...(baseTables !== undefined ? [baseCatalog.key] : [])]);
   for (const status of unavailable) {
-    // 基线目录在规划时已读,回放不再下载;如果用它决定了起点,仍要检查其离线状态。
-    const failed = status.failedObjects.find((key) => dependencies.has(key) || (baseTables !== undefined && key === baseCatalog.key));
+    const failed = status.failedObjects.find((key) => dependencies.has(key) || metadata.has(key));
     if (failed !== undefined) throw new ChainRefusal("unavailable_dependency", `${status.point}: ${failed}`);
   }
 
-  // dropped 只报告中间增量点里出现过的 OID;基线独有的表不影响按目标目录建表。
-  const dropped = new Set<number>();
-  for (const { manifest } of points.slice(1).reverse()) {
-    for (const { oid } of manifest.tables) {
-      if (!targetOids.has(oid)) dropped.add(oid);
-    }
-  }
-  return { target: targetName, base: baseName, chain, tables, dependencies: [...dependencies.values()], dropped: [...dropped] };
+  return { target: targetName, base: baseName, chain, tables, dependencies: [...dependencies.values()] };
 }

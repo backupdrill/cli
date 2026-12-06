@@ -536,7 +536,7 @@ export async function restoreWithAuth(opts: {
     return `pg_restore stopped while writing out ${what} (${code === null ? "killed by a signal" : `exit code ${code}`}): ${firstRestoreError(genStderr)}`;
   };
 
-  // 带 Auth 的快照里 schemas 全是普通名字(备份端 authInSchemas 保证),按 pg_dump 的规则规范化后才是真正的 schema 名;
+  // 带 Auth 的快照里 schemas 全是普通名字(备份端 planAuth 保证),按 pg_dump 的规则规范化后才是真正的 schema 名;
   // plainSchemaName 只放行 [a-z0-9_],拼进 SQL 字面量是安全的
   const schemaNames = opts.schemas.map((name) => plainSchemaName(name)).filter((name): name is string => name !== null);
   const schemaArray = `array[${schemaNames.map((name) => `'${name}'`).join(", ")}]::text[]`;

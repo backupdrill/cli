@@ -24,7 +24,11 @@ export interface ChainRef {
   hashVersion: 1;
   formats: { digests: "decimal-string-v1"; colhash?: 1 };
   parent: { name: string; manifestKey: string; manifestSha256: string; cursor: string };
-  base: { name: string; manifestKey: string; manifestSha256: string };
+  /**
+   * 基线。catalog:基线目录的引用和 sha256——基线的 v2 manifest 不记它,写进链上每个点,经目标 manifest 的 sha256
+   * (调用方从自己的库里给)一路核到,不依赖桶里可被替换的 base.json
+   */
+  base: { name: string; manifestKey: string; manifestSha256: string; catalog: FileRef };
   meta: { schema: FileRef; catalog: FileRef; digests: FileRef };
 }
 
@@ -226,7 +230,8 @@ function checkChain(value: unknown): void {
   if (formats.colhash !== undefined) oneOf(formats.colhash, "chain.formats.colhash", [1]);
   const parent = manifestRef(chain.parent, "chain.parent");
   decimal(parent.cursor, "chain.parent.cursor");
-  manifestRef(chain.base, "chain.base");
+  const base = manifestRef(chain.base, "chain.base");
+  requireFile(base.catalog, "chain.base.catalog");
   const meta = requireObject(chain.meta, "chain.meta");
   requireFile(meta.schema, "chain.meta.schema");
   requireFile(meta.catalog, "chain.meta.catalog");
@@ -239,14 +244,21 @@ function dataFile(value: unknown, path: string): void {
   requireNames(ref.columns, `${path}.columns`);
 }
 
-function uniqueOid(value: unknown, path: string, seen: Set<number>): void {
+/** PostgreSQL 的 OID:32 位无符号、不为 0。manifest、目录、摘要三种格式共用这一个检查 */
+function requireOid(value: unknown, path: string): number {
   const oid = requireCount(value, path);
+  if (oid === 0 || oid > 0xffffffff) malformed(path, "a PostgreSQL OID");
+  return oid;
+}
+
+function uniqueOid(value: unknown, path: string, seen: Set<number>): void {
+  const oid = requireOid(value, path);
   // 规划按 OID 查找,重复条目会让其中一个镜像被静默覆盖。
   if (seen.has(oid)) malformed(path, "a unique OID");
   seen.add(oid);
 }
 
-function checkTable(value: unknown, path: string, seen: Set<number>): void {
+function checkTable(value: unknown, path: string, seen: Set<number>, colhash: boolean): void {
   const table = requireObject(value, path);
   uniqueOid(table.oid, `${path}.oid`, seen);
   oneOf(table.mode, `${path}.mode`, ["rows", "full"]);
@@ -254,7 +266,11 @@ function checkTable(value: unknown, path: string, seen: Set<number>): void {
     dataFile(table.rows, `${path}.rows`);
     const pk = requireFile(table.pk, `${path}.pk`);
     requireArray(pk.buckets, `${path}.pk.buckets`).forEach((bucket, i) => decimal(bucket, `${path}.pk.buckets[${i}]`));
-    if (table.big !== undefined) requireFile(table.big, `${path}.big`);
+    if (table.big !== undefined) {
+      // 大字段文件是按列哈希格式的一部分:点没声明这个格式就不该有它,回放也不知道按哪种格式读
+      if (!colhash) malformed(`${path}.big`, "absent unless chain.formats.colhash is set");
+      requireFile(table.big, `${path}.big`);
+    }
   } else {
     dataFile(table.full, `${path}.full`);
     oneOf(table.reason, `${path}.reason`, FULL_REASONS);
@@ -280,9 +296,12 @@ export function manifestVersionOf(json: string): number | null {
 }
 
 export function parseIncrementalManifest(json: string): IncrementalManifest {
-  const version = manifestVersionOf(json);
-  if (version !== null && version > 3) throw new UnsupportedManifestVersion(version, 3);
-  return readJson(json, "manifest.json", checkIncrementalManifest);
+  return readJson(json, "manifest.json", (m) => {
+    // 版本比这个 CLI 新:提示升级,不当成损坏(和其余校验在同一次解析里做)
+    const version = m.schemaVersion;
+    if (typeof version === "number" && Number.isSafeInteger(version) && version > 3) throw new UnsupportedManifestVersion(version, 3);
+    return checkIncrementalManifest(m);
+  });
 }
 
 function checkIncrementalManifest(m: Record<string, unknown>): IncrementalManifest {
@@ -295,7 +314,8 @@ function checkIncrementalManifest(m: Record<string, unknown>): IncrementalManife
   requireArray(db.grants, "database.grants");
   requireArray(db.extensions, "database.extensions");
   const seen = new Set<number>();
-  requireArray(m.tables, "tables").forEach((table, i) => checkTable(table, `tables[${i}]`, seen));
+  const colhash = (m.chain as { formats: { colhash?: unknown } }).formats.colhash === 1;
+  requireArray(m.tables, "tables").forEach((table, i) => checkTable(table, `tables[${i}]`, seen, colhash));
   requireFile(m.sequences, "sequences");
   oneOf(m.dump, "dump", [null]);
 
@@ -307,8 +327,37 @@ function checkIncrementalManifest(m: Record<string, unknown>): IncrementalManife
     requireName(auth.status, "auth.status");
     if (auth.reason !== undefined) requireString(auth.reason, "auth.reason");
     if (auth.status === "included") {
+      // 和 v2 的 assertAuthSection 一样严格:included 会驱动往目标的 auth 表写数据,错型、缺字段要在这里拦下
       const dump = requireFile(auth.dump, "auth.dump");
-      if (dump.format !== undefined) oneOf(dump.format, "auth.dump.format", ["custom"]);
+      requireCount(dump.bytes, "auth.dump.bytes");
+      oneOf(dump.format, "auth.dump.format", ["custom"]);
+      const rows = requireObject(auth.rows, "auth.rows");
+      requireCount(rows.users, "auth.rows.users");
+      requireCount(rows.identities, "auth.rows.identities");
+      const hashes = requireObject(auth.passwordHashes, "auth.passwordHashes");
+      for (const kind of ["none", "portable", "encrypted", "unrecognized"]) requireCount(hashes[kind], `auth.passwordHashes.${kind}`);
+      // 恢复时的提醒要用这几个数(匿名用户、SSO 用户;MFA 读不到时是 null)
+      requireCount(auth.anonymousUsers, "auth.anonymousUsers");
+      requireCount(auth.ssoUsers, "auth.ssoUsers");
+      if (auth.mfaUsers !== null) requireCount(auth.mfaUsers, "auth.mfaUsers");
+      requireArray(auth.triggers, "auth.triggers").forEach((entry, i) => {
+        const trigger = requireObject(entry, `auth.triggers[${i}]`);
+        for (const field of ["table", "name", "functionSchema", "functionName"]) requireName(trigger[field], `auth.triggers[${i}].${field}`);
+        oneOf(trigger.enabled, `auth.triggers[${i}].enabled`, ["O", "D", "R", "A"]);
+        if (trigger.dependencySchemas !== undefined) requireNames(trigger.dependencySchemas, `auth.triggers[${i}].dependencySchemas`);
+      });
+      if (auth.grants !== undefined) {
+        requireArray(auth.grants, "auth.grants").forEach((entry, i) => {
+          const grant = requireObject(entry, `auth.grants[${i}]`);
+          for (const field of ["table", "grantee", "privilege"]) requireName(grant[field], `auth.grants[${i}].${field}`);
+        });
+      }
+      requireArray(auth.policies, "auth.policies").forEach((entry, i) => {
+        const policy = requireObject(entry, `auth.policies[${i}]`);
+        requireName(policy.table, `auth.policies[${i}].table`);
+        requireName(policy.name, `auth.policies[${i}].name`);
+        requireNames(policy.functionSchemas, `auth.policies[${i}].functionSchemas`);
+      });
     }
   }
   if (m.storage !== null) {
@@ -412,7 +461,7 @@ function record<T>(
 
 function checkOidKey(key: string, path: string): void {
   const oid = decimal(key, path);
-  if (oid < 0n || oid > 0xffffffffn) malformed(path, "a PostgreSQL OID");
+  if (oid <= 0n || oid > 0xffffffffn) malformed(path, "a PostgreSQL OID");
 }
 
 function bucketSums(value: unknown, path: string): Record<string, BucketSum> {

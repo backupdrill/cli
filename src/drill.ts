@@ -960,13 +960,17 @@ async function verifyStorage(
     sample.length === files.length
       ? `all ${files.length} files`
       : `random sample of ${sample.length} of ${files.length} files`;
+  // 部分复制的快照(2.12.0):抽样只在已复制的文件里做,结论照旧;覆盖范围写在最前面,先于"all"
+  const partial = manifest.storage?.partial;
+  const coverage = partial ? `backup copied ${partial.copied} of ${partial.total} Storage files; ` : "";
   return {
     name: "storage file integrity",
     pass: mismatches.length === 0,
     detail:
-      mismatches.length === 0
+      coverage +
+      (mismatches.length === 0
         ? `${scope} match their manifest checksums`
-        : `${mismatches.length} failed in ${scope}: ${mismatches.slice(0, 5).join(", ")}`,
+        : `${mismatches.length} failed in ${scope}: ${mismatches.slice(0, 5).join(", ")}`),
   };
 }
 
@@ -1316,6 +1320,22 @@ export async function runDrill(
       };
     }
 
+    // 这份快照里 Storage 没备上(整体失败),或一个文件也没复制进来:报告里写明,不影响演练结论
+    // (演练验的是快照里有的东西能不能恢复)
+    // (打勾的是"不影响演练结论",名字本身就说没验,扫一眼不会读成"Storage 验过了")
+    if (manifest.storageFailure) {
+      preChecks.push({
+        name: "storage verification skipped",
+        pass: true,
+        detail: `Storage backup failed (${manifest.storageFailure.reason})`,
+      });
+    } else if (manifest.storage?.partial && manifest.storage.files.length === 0) {
+      preChecks.push({
+        name: "storage verification skipped",
+        pass: true,
+        detail: `the backup copied 0 of ${manifest.storage.partial.total} Storage files`,
+      });
+    }
     // Storage 文件完整性(备份含 Storage 时才校验)
     if (manifest.storage && manifest.storage.files.length) {
       await opts.supervision?.observe({ phase: "storage" });
