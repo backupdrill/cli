@@ -844,7 +844,7 @@ ${intro}
   (pg_dump custom format, ${mb(manifest.dump.bytes)} MB, sha256 \`${manifest.dump.sha256}\`)
   - schemas: ${db.schemas.map(markdownSchemaName).join(", ")} — ${db.tableCount} tables, ~${db.estimatedRowTotal.toLocaleString("en-US")} rows at backup time
   - source PostgreSQL ${db.serverVersion}, archive written by ${db.pgDumpVersion} — restore with pg_restore ${requiredRestoreMajor} or newer (the archive format follows the dump tool, not the server)
-  - before running any \`pg_restore\` or \`psql\` command below, check \`pg_restore --version\` (and \`psql --version\`): use a PostgreSQL client package of at least ${PATCHED_CLIENT_LIST} in its series, or a 19+ release. Older pg_restore (CVE-2026-116314, fixed November 2026) and psql (CVE-2026-18408, fixed August 2026) let a tampered archive run code on your machine
+  - before running any \`pg_restore\` or \`psql\` command below, check \`pg_restore --version\` (and \`psql --version\`): use a PostgreSQL client package of at least ${PATCHED_CLIENT_LIST} in its series, or a 19+ release. Before the November 2026 fix (CVE-2026-116314), a crafted archive could run code on your machine through pg_restore; the August 2026 fix (CVE-2026-18408) closed a separate way to run code through psql during a restore
 ${
   extensions.length
     ? `  - extensions required: ${extensions.map((e) => `${e.name} (schema "${e.schema}")`).join(", ")}`

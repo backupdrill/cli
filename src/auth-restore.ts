@@ -479,6 +479,13 @@ export async function restoreWithAuth(opts: {
   /** 把一个 pg_restore -f - 的输出整段喂给 psql。返回生成端的失败原因;psql 先退出了返回 null(由 psql 的报错说明) */
   const generate = async (list: string, archivePath: string, what: string): Promise<string | null> => {
     if (interrupted()) return "interrupted";
+    // 每次启动前都查一遍实际要用的 pg_restore(和开头那次之间,PATH 或安装可能变了)
+    try {
+      await guardArchiveTool("pg_restore", pgRestore, libpqChildEnv());
+    } catch (error) {
+      return (error as Error).message;
+    }
+    if (interrupted()) return "interrupted";
     const gen = spawn(pgRestore, ["--no-owner", "--no-privileges", "-f", "-", `--use-list=${list}`, archivePath], {
       stdio: ["ignore", "pipe", "pipe"],
       env: libpqChildEnv(),

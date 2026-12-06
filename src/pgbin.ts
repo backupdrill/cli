@@ -87,9 +87,9 @@ export function unpatchedClientProblem(tool: "pg_restore" | "psql", version: [nu
   const oldestFixed = Math.min(...Object.keys(PATCHED_CLIENT_MINIMUMS).map(Number));
   return (
     `${tool} ${versionText(version)} is older than the PostgreSQL client BackupDrill needs to open a backup: ` +
-    `at least ${PATCHED_CLIENT_LIST} in its series, or a ${PATCHED_FROM_MAJOR}+ release. Older pg_restore ` +
-    `(CVE-2026-116314, fixed November 2026) and psql (CVE-2026-18408, fixed August 2026) let a tampered backup ` +
-    `file run code on this machine` +
+    `at least ${PATCHED_CLIENT_LIST} in its series, or a ${PATCHED_FROM_MAJOR}+ release. Before the November 2026 ` +
+    `fix (CVE-2026-116314), a crafted archive could run code on this machine through pg_restore; the August 2026 ` +
+    `fix (CVE-2026-18408) closed a separate way to run code through psql during a restore` +
     (version[1] < 0 ? "; prereleases don't count" : version[0] < oldestFixed ? `; PostgreSQL ${version[0]} gets no fix` : "")
   );
 }
@@ -102,7 +102,7 @@ export async function pgRestoreProblem(env?: NodeJS.ProcessEnv): Promise<string 
   const bin = resolvePgRestoreBin();
   const version = await localToolVersion(bin, env);
   if (!version) {
-    return `couldn't read the pg_restore version (${bin} --version), so it can't be checked for the security fixes BackupDrill needs`;
+    return `BackupDrill couldn't read the version from \`${bin} --version\`. Set BACKUPDRILL_PG_RESTORE to a pg_restore that meets the PostgreSQL client version requirements, then try again`;
   }
   return unpatchedClientProblem("pg_restore", version);
 }
@@ -151,11 +151,13 @@ export function restoreToolTargetBlocker(
   requiredMajor: number
 ): string | null {
   if (!restoreToolBreaksOnTarget(toolMajor, targetMajor)) return null;
-  // 退路只给带安全修复的旧客户端:13 及更早没有修复,不推荐
-  const patchedMinor = PATCHED_CLIENT_MINIMUMS[targetMajor];
+  // 退路只给带安全修复的旧客户端:目标是 14–16 时用同主版本的修复版;目标是 13 及更早(这些客户端没有修复)时,
+  // 用读得了这份归档的修复版 16(PostgreSQL 11 目标的恢复测试就是用 16.16 跑的)
+  const fallbackMajor = targetMajor >= 14 ? targetMajor : 16;
+  const patchedMinor = PATCHED_CLIENT_MINIMUMS[fallbackMajor];
   const olderClient =
-    requiredMajor <= targetMajor && patchedMinor !== undefined
-      ? ` or point BACKUPDRILL_PG_RESTORE at a pg_restore ${targetMajor}.${patchedMinor} or newer in that series (this archive only needs v${requiredMajor})`
+    requiredMajor <= fallbackMajor && patchedMinor !== undefined
+      ? ` or point BACKUPDRILL_PG_RESTORE at a pg_restore ${fallbackMajor}.${patchedMinor} or newer in that series (this archive only needs v${requiredMajor})`
       : "";
   return (
     `local pg_restore is v${toolMajor}, which sends SET transaction_timeout — a setting PostgreSQL ` +
@@ -185,8 +187,8 @@ export async function guardArchiveTool(tool: "pg_restore" | "psql", bin: string,
   const version = await localToolVersion(bin, env);
   if (!version) {
     throw new Error(
-      `couldn't read the ${tool} version (${bin} --version), so it can't be checked for the November 2026 security fixes; ` +
-        `not opening the backup with it`
+      `BackupDrill couldn't read the version from \`${bin} --version\`. Set ${tool === "psql" ? "BACKUPDRILL_PSQL" : "BACKUPDRILL_PG_RESTORE"} ` +
+        `to a ${tool} that meets the PostgreSQL client version requirements, then try again`
     );
   }
   const problem = unpatchedClientProblem(tool, version);

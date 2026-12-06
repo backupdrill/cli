@@ -404,8 +404,9 @@ async function scanDumpData(bin: string, dumpPath: string, scans: Scan[], client
     }
   }
   const args = ["--data-only", "-f", "-"];
-  for (const schema of schemas) args.push("-n", schema);
-  for (const name of names) args.push("-t", name);
+  // 名字和选项写在同一个参数里:Debian 的 pg_wrapper 会先解析参数,单独的名字可能被它当成自己的选项
+  for (const schema of schemas) args.push(`--schema=${schema}`);
+  for (const name of names) args.push(`--table=${name}`);
   args.push(dumpPath);
 
   const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: libpqChildEnv() });

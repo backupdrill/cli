@@ -23,7 +23,7 @@ This CLI gets your database into a bucket **you** control, with a manifest you c
 - Node.js ≥ 20
 - A source database on PostgreSQL 11 or newer (12 or newer for a separate `auth.dump`, see `BACKUPDRILL_AUTH` below). `backup` checks the version before it creates a snapshot.
 - `pg_dump` whose **major version ≥ your Supabase Postgres version** (Supabase runs PG 15–17). On macOS: `brew install libpq` then add it to `PATH`, or point `BACKUPDRILL_PG_DUMP` at the binary. The CLI checks this and refuses to run a mismatched dump.
-- For `drill` and `restore` (including `--dry-run` and `--finish`), a `pg_restore` (and, for Auth users, a `psql` from the same package) of at least 14.25, 15.20, 16.16, 17.12 or 18.7 in its series, or a 19+ release. Older pg_restore (CVE-2026-116314, fixed November 2026) and psql (CVE-2026-18408, fixed August 2026) let a tampered backup file run code on the machine that opens it. The CLI checks the version of the binaries it runs and refuses older ones before opening an archive. PostgreSQL 13 clients get no fix.
+- For `drill` and `restore` (including `--dry-run` and `--finish`), a `pg_restore` (and, for Auth users, a `psql` from the same package) of at least 14.25, 15.20, 16.16, 17.12 or 18.7 in its series, or a 19+ release. Before the November 2026 fix (CVE-2026-116314), a crafted archive could run code on the machine through `pg_restore`; the August 2026 fix (CVE-2026-18408) closed a separate way to run code through `psql` during a restore. The CLI checks the version of the binaries it runs and refuses older ones before opening an archive. PostgreSQL 13 clients get no fix.
 
 ## Install
 
@@ -297,7 +297,7 @@ o/bKiIz+Fq8=
 PEM
 ```
 
-Then write `database.list`, the archive's list without the `CREATE SCHEMA` entries for schemas the target already has (`public`, the ones you created for extensions, and the ones a new project comes with). The block uses `psql` to ask the target which schemas it has: when the terminal pauses, type the target's database password and press Enter (nothing shows while you type, and the password stays out of the URL, the command line and your shell history). Go on only if it prints `database.list is ready`; if it fails, fix the error and run it again:
+Before running the first `pg_restore` command below, check `pg_restore --version` and `psql --version` against the client versions under [Requirements](#requirements). Then write `database.list`, the archive's list without the `CREATE SCHEMA` entries for schemas the target already has (`public`, the ones you created for extensions, and the ones a new project comes with). The block uses `psql` to ask the target which schemas it has: when the terminal pauses, type the target's database password and press Enter (nothing shows while you type, and the password stays out of the URL, the command line and your shell history). Go on only if it prints `database.list is ready`; if it fails, fix the error and run it again:
 
 ```bash
 (

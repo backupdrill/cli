@@ -37,7 +37,7 @@ test("拒绝理由:写明要升到哪个版本、为什么;13 说没有修复", 
   assert.equal(unpatchedClientProblem("pg_restore", [17, 12]), null);
   const old = unpatchedClientProblem("pg_restore", [17, 11]);
   assert.ok(old.startsWith(`pg_restore 17.11 is older than the PostgreSQL client BackupDrill needs to open a backup: at least ${PATCHED_CLIENT_LIST} in its series, or a 19+ release.`));
-  assert.match(old, /pg_restore \(CVE-2026-116314, fixed November 2026\) and psql \(CVE-2026-18408, fixed August 2026\) let a tampered backup file run code on this machine$/);
+  assert.match(old, /Before the November 2026 fix \(CVE-2026-116314\), a crafted archive could run code on this machine through pg_restore; the August 2026 fix \(CVE-2026-18408\) closed a separate way to run code through psql during a restore$/);
   assert.doesNotMatch(old, /gets no fix/);
   assert.match(unpatchedClientProblem("psql", [13, 22]), /^psql 13\.22 is older .*; PostgreSQL 13 gets no fix$/);
   // 预发布版一律不算(CVE-2026-116314 的修复到 19 RC2 才有)
@@ -97,9 +97,10 @@ test("本机工具检查:pg_restore 或 psql 没有修复就拒绝,版本读不�
 
     // 读不到版本:不放行(fail-closed)
     process.env.BACKUPDRILL_PG_RESTORE = join(dir, "missing-pg_restore");
-    assert.match(await pgRestoreProblem(), /^couldn't read the pg_restore version/);
+    assert.match(await pgRestoreProblem(), /^BackupDrill couldn't read the version from `.*missing-pg_restore --version`\. Set BACKUPDRILL_PG_RESTORE to a pg_restore/);
     const { guardArchiveTool } = await import("../dist/pgbin.js");
-    await assert.rejects(guardArchiveTool("pg_restore", join(dir, "missing-pg_restore")), /couldn't read the pg_restore version/);
+    await assert.rejects(guardArchiveTool("pg_restore", join(dir, "missing-pg_restore")), /Set BACKUPDRILL_PG_RESTORE to a pg_restore/);
+    await assert.rejects(guardArchiveTool("psql", join(dir, "missing-psql")), /Set BACKUPDRILL_PSQL to a psql/);
   } finally {
     if (saved.r === undefined) delete process.env.BACKUPDRILL_PG_RESTORE; else process.env.BACKUPDRILL_PG_RESTORE = saved.r;
     if (saved.p === undefined) delete process.env.BACKUPDRILL_PSQL; else process.env.BACKUPDRILL_PSQL = saved.p;
@@ -182,9 +183,12 @@ test("本机工具检查:pg_restore 或 psql 没有修复就拒绝,版本读不�
         };
         const calls = join(work, "calls.log");
         const fake = join(work, "pg_restore");
+        // 假 pg_restore 报本机 pg_dump 同一个主版本、但低于修复版的小版本:归档读得了,只因为安全版本被拒
+        const hostMajor = Number((await x(pgDump, ["--version"])).stdout.match(/\(PostgreSQL\)\s+(\d+)/)[1]);
+        const unpatched = `${hostMajor}.${(PATCHED_CLIENT_MINIMUMS[hostMajor] ?? 1) - 1}`;
         writeFileSync(
           fake,
-          `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\nif [ "$1" = "--version" ]; then echo "pg_restore (PostgreSQL) 17.11 (Ubuntu 17.11-1.pgdg24.04+1)"; exit 0; fi\nexec "${realPgRestore}" "$@"\n`
+          `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\nif [ "$1" = "--version" ]; then echo "pg_restore (PostgreSQL) ${unpatched} (Ubuntu ${unpatched}-1.pgdg24.04+1)"; exit 0; fi\nexec "${realPgRestore}" "$@"\n`
         );
         chmodSync(fake, 0o755);
         process.env.BACKUPDRILL_PG_RESTORE = fake;
@@ -193,11 +197,11 @@ test("本机工具检查:pg_restore 或 psql 没有修复就拒绝,版本读不�
 
         await assert.rejects(
           runRestore(config, { store, targetDatabaseUrl: targetUrl, dryRun: true }),
-          /pg_restore 17\.11 is older than the PostgreSQL client BackupDrill needs/
+          new RegExp(`pg_restore ${unpatched.replace(".", "\\.")} is older than the PostgreSQL client BackupDrill needs`)
         );
         await assert.rejects(
           runRestore(config, { store, targetDatabaseUrl: targetUrl, confirmTarget: "localhost" }),
-          /pg_restore 17\.11 is older than the PostgreSQL client BackupDrill needs/
+          new RegExp(`pg_restore ${unpatched.replace(".", "\\.")} is older than the PostgreSQL client BackupDrill needs`)
         );
         const invocations = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean) : [];
         assert.ok(invocations.length > 0, "the version was checked");
@@ -216,7 +220,10 @@ test("本机工具检查:pg_restore 或 psql 没有修复就拒绝,版本读不�
 test("版本不兼容时的退路只推荐带安全修复的旧客户端,13 及更早不推荐", async () => {
   const { restoreToolTargetBlocker } = await import("../dist/pgbin.js");
   assert.match(restoreToolTargetBlocker(17, 16, 15), /point BACKUPDRILL_PG_RESTORE at a pg_restore 16\.16 or newer in that series/);
+  // 13 及更早的客户端没有修复:退路是能读这份归档的修复版 16,不推荐 13
   const pg13 = restoreToolTargetBlocker(17, 13, 13);
-  assert.match(pg13, /Create the target on PostgreSQL 17 or newer\.$/);
-  assert.doesNotMatch(pg13, /BACKUPDRILL_PG_RESTORE/);
+  assert.match(pg13, /point BACKUPDRILL_PG_RESTORE at a pg_restore 16\.16 or newer in that series \(this archive only needs v13\)/);
+  assert.doesNotMatch(pg13, /pg_restore 13/);
+  // 归档要 17 才读得了时,退路不存在,只能换目标
+  assert.match(restoreToolTargetBlocker(17, 11, 17), /Create the target on PostgreSQL 17 or newer\.$/);
 });
