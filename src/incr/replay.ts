@@ -607,24 +607,26 @@ export async function replayChain(opts: {
     async function baselineCopy(tables: BaselineTable[], onTable: (relation: string | undefined) => void): Promise<void> {
       const path = await opts.inputs.localPath(opts.baseDumpRef, signal);
       const byOid = new Map<number, TocEntry[]>();
-      for (const entry of await list(path)) {
+      // pg_restore -l 按归档里的顺序列条目(dump 编号不代表这个顺序)
+      const listing = await list(path);
+      for (const entry of listing) {
         if (entry.type !== "TABLE DATA") continue;
         const candidates = byOid.get(entry.oid) ?? [];
         candidates.push(entry);
         byOid.set(entry.oid, candidates);
       }
       const remaining = new Map<string, BaselineTable>();
-      const selected = tables.map((table) => {
+      const wanted = new Set(tables.map((table) => {
         const { oid, start } = table;
         const entries = byOid.get(oid);
         if (entries?.length !== 1) throw new Error(`expected one TABLE DATA entry for ${qualified(start.baseSchema, start.baseName)} (OID ${oid})`);
         // TABLE DATA 带表 OID,COPY 头再核对基线的旧表名,目标用当前名字,因此改名也能回放。
         remaining.set(tableKey({ schema: start.baseSchema, name: start.baseName }), table);
         return entries[0];
-      });
-      // 流式上传的基线归档没有数据偏移,逐表起 pg_restore 会反复顺序读同一份归档。清单按归档里的顺序(TOC 编号)排:
-      // pg_restore 按清单顺序输出,顺序和归档不同时它得来回找,读一遍就做不到
-      selected.sort((a, b) => a.id - b.id);
+      }));
+      // 流式上传的基线归档没有数据偏移,逐表起 pg_restore 会反复顺序读同一份归档。清单按 pg_restore -l 列出的原顺序写:
+      // pg_restore 按清单顺序输出,顺序和归档不同时它得跳过后面还要的数据块再回头找,读一遍就做不到
+      const selected = listing.filter((entry) => wanted.has(entry));
       await listFile(selected);
       const env = libpqChildEnv();
       // 基线归档来自客户的桶:没有安全修复的 pg_restore 不启动(和 pgRestoreOutput 同一道检查)

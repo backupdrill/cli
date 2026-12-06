@@ -377,6 +377,23 @@ process.exitCode = restored.status || (args.includes("-a") ? 71 : 0);
       await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /loading baseline images for \d+ tables: pg_restore exited \(71\)/);
       await assertEmpty();
     });
+    await t.test("基线 COPY 装到一半失败时,报错指向正在装的那张表(用现在的名字)并整体回滚", async () => {
+      // 改名前叫 items 的那张表:基线里的第一行数据改坏
+      const wrapper = join(dir, "pg-restore-bad-base.mjs");
+      await writeFile(wrapper, `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { encoding: "utf8", maxBuffer: 1 << 30 });
+let out = restored.stdout;
+if (args.includes("-a")) out = out.replace(/^(COPY public\\.items [^\\n]*\\n)[^\\n]*\\n/m, "$1not-a-uuid\\t1\\tbroken\\n");
+process.stdout.write(out);
+process.stderr.write(restored.stderr);
+process.exitCode = restored.status;
+`, { mode: 0o700 });
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }),
+        /loading baseline image for "public"\."renamed items": .*invalid input syntax for type uuid/);
+      await assertEmpty();
+    });
     await t.test("坏 rows 的 COPY 报错带表名并回滚全部对象", async () => {
       const plan = structuredClone(opts.plan);
       const events = opts.targetCatalog.tables.find(({ name }) => name === "events");
@@ -711,7 +728,8 @@ process.exitCode = restored.status;
       await writeFile(join(dir, "pg-restore-bin"), pgRestore);
       await writeFile(wrapper, `#!/bin/sh
 dir=$(dirname "$0")
-node -e 'require("node:fs").appendFileSync(process.argv[1], JSON.stringify(process.argv.slice(2)) + "\\n")' -- "$dir/pg-restore-args.jsonl" "$@" || exit 1
+node -e 'const fs = require("node:fs"); const args = process.argv.slice(2); const at = args.indexOf("-L");
+fs.appendFileSync(process.argv[1], JSON.stringify({ args, list: at < 0 ? null : fs.readFileSync(args[at + 1], "utf8") }) + "\\n")' -- "$dir/pg-restore-args.jsonl" "$@" || exit 1
 exec "$(cat "$dir/pg-restore-bin")" "$@"
 `, { mode: 0o700 });
       const baseline = opts.plan.tables.filter(({ start }) => start.kind === "base");
@@ -721,7 +739,12 @@ exec "$(cat "$dir/pg-restore-bin")" "$@"
       assert.deepEqual(await replayChain({ ...opts, pgRestoreBin: wrapper }), { tablesLoaded: 8, rowsReplayed: 12 });
       const basePath = await opts.inputs.localPath(opts.baseDumpRef);
       const calls = (await readFile(logPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
-      assert.equal(calls.filter((args) => args.includes("-a") && args.at(-1) === basePath).length, 1);
+      const dataReads = calls.filter(({ args }) => args.includes("-a") && args.at(-1) === basePath);
+      assert.equal(dataReads.length, 1);
+      // 清单按 pg_restore -l 列出的原顺序(归档里的顺序),不按 dump 编号排:否则流式归档要跳过再回头读
+      const ids = (text) => text.split("\n").filter(Boolean).map((line) => Number(line.split(";")[0]));
+      const archiveOrder = ids((await pgRestoreOutput(pgRestore, ["-l", "--", basePath])).stdout).filter((id) => ids(dataReads[0].list).includes(id));
+      assert.deepEqual(ids(dataReads[0].list), archiveOrder);
       for (const table of opts.targetCatalog.tables) {
         const query = `SELECT * FROM ONLY ${relation(table)}`;
         // 源库默认 escape、目标库默认 hex:两边用同一种 bytea 文本格式比较
