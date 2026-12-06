@@ -36,6 +36,12 @@ interface TocEntry {
  * pg_restore 17 起在脚本开头写 `SET transaction_timeout = 0;`,PG15/16 不认识这个参数;回放的 psql 遇错即停,
  * 往旧版本目标回放就会在第一步失败(2026-12-05 PG15 补测发现)。只对 17 以前的目标去掉,设成 0 等于默认值。
  */
+/** pg_restore 生成的脚本头里会出现的行:注释、空行、SET、set_config、\restrict 包装 */
+function isPrologueLine(line: string): boolean {
+  return line === "" || line.startsWith("--") || /^SET [a-z_]+ = [^;]*;$/.test(line) ||
+    /^SELECT pg_catalog\.set_config\('[a-z_]+', '[^']*', false\);$/.test(line) || /^\\(?:un)?restrict \S+$/.test(line);
+}
+
 export function withoutUnknownSettings(sql: string): string {
   // 只动 pg_restore 生成的开头那段会话设置(注释、空行、SET、set_config);对象定义、函数体和注释里同样的文本原样保留
   const lines = sql.split("\n");
@@ -45,9 +51,7 @@ export function withoutUnknownSettings(sql: string): string {
       lines.splice(i, 1);
       break;
     }
-    const prologue = line === "" || line.startsWith("--") || /^SET [a-z_]+ = [^;]*;$/.test(line) ||
-      /^SELECT pg_catalog\.set_config\('[a-z_]+', '[^']*', false\);$/.test(line) || /^\\(?:un)?restrict \S+$/.test(line);
-    if (!prologue) break;
+    if (!isPrologueLine(line)) break;
   }
   return lines.join("\n");
 }
@@ -55,7 +59,11 @@ export function withoutUnknownSettings(sql: string): string {
 // 写端(worker point-data.ts)的格式:名字不含反斜杠和换行时写成 '…',否则写成 E'…' 并只转义 \\、\r、\n;单引号一律双写
 const SEQ_LINE = /^SELECT pg_catalog\.setval\((?:'((?:[^'\\\r\n]|'')*)'|E'((?:[^'\\\r\n]|''|\\[\\rn])*)'), (-?\d{1,19}), (true|false)\);$/;
 const SEQ_PART = String.raw`(?:"(?:[^"\0]|"")+"|[a-z_][a-z0-9_$]*)`;
-const SEQ_NAME = new RegExp(String.raw`^${SEQ_PART}\.${SEQ_PART}$`);
+const SEQ_NAME = new RegExp(String.raw`^(${SEQ_PART})\.(${SEQ_PART})$`);
+/** PostgreSQL 的标识符最长 63 字节(NAMEDATALEN - 1);写端写的是真实的名字,不会更长 */
+const MAX_IDENTIFIER_BYTES = 63;
+const identifierBytes = (part: string) =>
+  Buffer.byteLength(part.startsWith('"') ? part.slice(1, -1).replace(/""/g, '"') : part, "utf8");
 
 /**
  * 解析工件契约里的 sequences.sql(每行一条 setval,见接口文档)。只接受写端会写出的这一种格式:
@@ -78,7 +86,12 @@ export function parseSequenceLine(line: string, lineNumber: number): SequenceRec
   const name = plain !== undefined
     ? plain.replace(/''/g, "'")
     : escaped.replace(/''|\\[\\rn]/g, (token) => ({ "''": "'", "\\\\": "\\", "\\r": "\r", "\\n": "\n" })[token]!);
-  if (!SEQ_NAME.test(name)) throw new Error(`sequences.sql line ${lineNumber} does not name a schema-qualified sequence`);
+  const parts = SEQ_NAME.exec(name);
+  if (!parts) throw new Error(`sequences.sql line ${lineNumber} does not name a schema-qualified sequence`);
+  // 名字每段不超过 63 字节,一行就有上限,一批 5,000 条拼出来的核对查询也就有上限
+  if (identifierBytes(parts[1]) > MAX_IDENTIFIER_BYTES || identifierBytes(parts[2]) > MAX_IDENTIFIER_BYTES) {
+    throw new Error(`sequences.sql line ${lineNumber} names an identifier longer than ${MAX_IDENTIFIER_BYTES} bytes`);
+  }
   const value = BigInt(digits);
   if (value < -(2n ** 63n) || value > 2n ** 63n - 1n) throw new Error(`sequences.sql line ${lineNumber}: value out of range`);
   return { qualified: name, value: value.toString(), isCalled: called === "true" };
@@ -398,10 +411,9 @@ async function endServerSession(databaseUrl: string, session: ServerSession, ide
 
 /** 回放读进内存的结构脚本和目录的上限(字符):归档来自客户的桶,不可信 */
 const REPLAY_OUTPUT_LIMIT = 64 * 1024 * 1024;
-/** sequences.sql 一行的上限(一条 setval,名字最长两段各 63 字节,加引号和转义也远小于它);每批核对、设置的条数 */
-const MAX_SEQUENCE_LINE_CHARS = 64 * 1024;
+/** sequences.sql 一行的上限(一条 setval,名字两段各最多 63 字节,加引号和转义也远小于它);每批核对、设置的条数 */
+const MAX_SEQUENCE_LINE_CHARS = 4 * 1024;
 const SEQUENCE_BATCH = 5_000;
-const SEQUENCE_BATCH_CHARS = 4 * 1024 * 1024;
 
 /**
  * 归档生成的 SQL 不直接交给 psql,而是放进一个 DO 块里 EXECUTE:里面的 COMMIT / ROLLBACK / END / PREPARE TRANSACTION
@@ -413,7 +425,13 @@ function guarded(script: string): string {
   if (!script.trim()) return "";
   // EXECUTE 先把整段解析完再逐条执行:脚本开头的 SET standard_conforming_strings 来不及影响字符串怎么解析
   // (带反斜杠的默认值会被悄悄改写)。照脚本自己声明的值,在 DO 块之前单独设好;只认 on / off
-  const declared = [...script.matchAll(/^SET standard_conforming_strings = ([^;\n]*);$/gm)].map((match) => match[1]);
+  // 只看 pg_restore 生成的脚本头(开头的注释、空行和会话设置):对象定义、注释正文里同样的文本不算
+  const declared: string[] = [];
+  for (const line of script.split("\n")) {
+    const setting = /^SET standard_conforming_strings = ([^;]*);$/.exec(line);
+    if (setting) declared.push(setting[1]);
+    else if (!isPrologueLine(line)) break;
+  }
   if (declared.some((value) => value !== "on" && value !== "off") || new Set(declared).size > 1) {
     throw new Error("the archive SQL sets standard_conforming_strings to something other than one plain on or off");
   }
@@ -824,16 +842,13 @@ END $bd$;
           }
         };
         let batch: SequenceRecord[] = [];
-        let batchChars = 0;
         let lineNumber = 0;
         for await (const line of readLines(path, signal, MAX_SEQUENCE_LINE_CHARS)) {
           batch.push(parseSequenceLine(line, ++lineNumber));
-          batchChars += line.length;
-          // 条数和字符数都封顶:核对查询把一批的名字都拼进去
-          if (batch.length >= SEQUENCE_BATCH || batchChars >= SEQUENCE_BATCH_CHARS) {
+          // 一行有上限(名字每段最多 63 字节),一批的核对查询也就有上限
+          if (batch.length >= SEQUENCE_BATCH) {
             await apply(batch);
             batch = [];
-            batchChars = 0;
           }
         }
         if (batch.length) await apply(batch);

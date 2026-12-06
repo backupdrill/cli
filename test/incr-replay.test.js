@@ -257,7 +257,7 @@ async function fixture(dir, url) {
     readManifestText: (key) => readFile(paths.get(key), "utf8"), readStatus: async () => null,
   }, targetRef.key, targetRef.sha256, async (ref) => parseCatalog(gunzipSync(await readFile(await inputs.localPath(ref))).toString("utf8")),
   { prefix: namespace.prefix, project: namespace.project });
-  return { plan, targetCatalog, inputs, schemaRef, sequencesRef, baseDumpRef, sequenceNames, save };
+  return { plan, targetCatalog, inputs, schemaRef, sequencesRef, baseDumpRef, sequenceNames, save, dumpSchema: (key) => dump(key, true) };
 }
 
 async function setupSource(url) {
@@ -309,7 +309,7 @@ test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体�
     const target = `${host}/replay_target`;
     const databaseUrl = target.replace("postgres@", "postgres:replay-test@");
     await setupSource(src);
-    const { sequenceNames, save, ...inputs } = await fixture(dir, src);
+    const { sequenceNames, save, dumpSchema, ...inputs } = await fixture(dir, src);
     const opts = { ...inputs, databaseUrl, pgRestoreBin: pgRestore, psqlBin: psql, commit: true, target: "sandbox" };
     const assertEmpty = async () => assert.equal((await sql(target, `SELECT relname FROM pg_class
       WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','m','S','v')`)).trim(), "");
@@ -572,6 +572,32 @@ process.exitCode = restored.status;
         await fresh.drop();
       }
     });
+    await t.test("注释正文里写着 SET standard_conforming_strings 的合法归档照常回放", async () => {
+      // 多行表注释里的同样文本不是会话设置:只看 pg_restore 生成的脚本头
+      await sql(src, "COMMENT ON TABLE public.plain IS E'notes\\nSET standard_conforming_strings = off;\\nend'");
+      try {
+        const fresh = await freshTarget("replay_comment");
+        try {
+          const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-commented.pgcustom`);
+          assert.deepEqual(await replayChain({ ...opts, schemaRef, databaseUrl: fresh.databaseUrl, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+        } finally {
+          await fresh.drop();
+        }
+      } finally {
+        await sql(src, "COMMENT ON TABLE public.plain IS NULL");
+      }
+    });
+    await t.test("目标库设了很短的语句超时,耗时更长的归档语句照样回放", async () => {
+      // 归档 SQL 在一个 DO 块里执行:块一开始计时器就开了,块里的 SET statement_timeout = 0 关不掉它,要在开事务前关
+      const fresh = await freshTarget("replay_timeout");
+      try {
+        await sql(`${host}/postgres`, "ALTER DATABASE replay_timeout SET statement_timeout = '300ms'");
+        const pgRestoreBin = await evilRestore("pg-restore-slow", "SELECT pg_sleep(1);");
+        assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, databaseUrl: fresh.databaseUrl, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
+      } finally {
+        await fresh.drop();
+      }
+    });
     await t.test("序列文件超过一批时分批核对、设置;后面一批不通过时整笔回滚", async () => {
       const filler = "SELECT pg_catalog.setval('public.example_seq', 10, true);\n".repeat(5_000);
       const fresh = await freshTarget("replay_batches");
@@ -647,6 +673,10 @@ test("序列文件只认写端的两种字面量写法,其他一律拒绝", () =
     "\nSELECT pg_catalog.setval('public.a', 1, true);\n",
     "select pg_catalog.setval('public.a', 1, true);\n",
   ]) assert.throws(() => parseSequenceFile(bad), /sequences\.sql line \d/, JSON.stringify(bad));
+  // 名字每段最多 63 字节(PostgreSQL 的上限):63 个字母可以,64 个不行;多字节字符按字节算
+  assert.equal(parseSequenceFile(`SELECT pg_catalog.setval('public.${"a".repeat(63)}', 1, true);\n`).length, 1);
+  assert.throws(() => parseSequenceFile(`SELECT pg_catalog.setval('public.${"a".repeat(64)}', 1, true);\n`), /longer than 63 bytes/);
+  assert.throws(() => parseSequenceFile(`SELECT pg_catalog.setval('"${"雪".repeat(22)}".s', 1, true);\n`), /longer than 63 bytes/);
 });
 
 test("SET transaction_timeout from a newer pg_restore is dropped so older targets accept the script", async () => {
