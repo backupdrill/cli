@@ -327,6 +327,7 @@ ${SAVE_CA_STEP}
 \`\`\`bash
 (
   set -euo pipefail
+  umask 077
   rm -f restore.sql
 ${databaseListLines(false).join("\n")}
 ${authObjects.length ? `  pg_restore -l auth.dump > "$work/auth.full.list"
