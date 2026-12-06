@@ -603,7 +603,8 @@ export async function replayChain(opts: {
     }
 
     type BaselineTable = { oid: number; start: Extract<PlannedTable["start"], { kind: "base" }>; relation: string };
-    async function baselineCopy(tables: BaselineTable[], onTable: (relation: string) => void): Promise<void> {
+    /** onTable:开始装某张表时给出它的名字,装完给 undefined(表与表之间、全部装完后的报错不归到某一张表) */
+    async function baselineCopy(tables: BaselineTable[], onTable: (relation: string | undefined) => void): Promise<void> {
       const path = await opts.inputs.localPath(opts.baseDumpRef, signal);
       const byOid = new Map<number, TocEntry[]>();
       for (const entry of await list(path)) {
@@ -621,7 +622,9 @@ export async function replayChain(opts: {
         remaining.set(tableKey({ schema: start.baseSchema, name: start.baseName }), table);
         return entries[0];
       });
-      // 流式上传的基线归档没有数据偏移,逐表起 pg_restore 会反复顺序读同一份归档。
+      // 流式上传的基线归档没有数据偏移,逐表起 pg_restore 会反复顺序读同一份归档。清单按归档里的顺序(TOC 编号)排:
+      // pg_restore 按清单顺序输出,顺序和归档不同时它得来回找,读一遍就做不到
+      selected.sort((a, b) => a.id - b.id);
       await listFile(selected);
       const env = libpqChildEnv();
       // 基线归档来自客户的桶:没有安全修复的 pg_restore 不启动(和 pgRestoreOutput 同一道检查)
@@ -645,8 +648,9 @@ export async function replayChain(opts: {
           await send(copyFrom(target.relation, columns));
         }, send, async () => {
           await send(COPY_END);
-          // psql 异步执行 COPY,确认这一张装完再换表,出错时才知道是哪一张。
-          await barrier();
+          // psql 异步执行 COPY,确认这一张装完再换表,出错时才知道是哪一张;顺带核对还在回放事务里(和逐表一步时一样)
+          if ((await barrier()) !== openXid) throw new Error("the archive ended the replay transaction");
+          onTable(undefined);
           tablesLoaded++;
         });
         const missing = remaining.values().next().value;

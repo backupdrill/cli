@@ -374,7 +374,7 @@ const args = process.argv.slice(2);
 const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { stdio: "inherit" });
 process.exitCode = restored.status || (args.includes("-a") ? 71 : 0);
 `, { mode: 0o700 });
-      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /loading baseline image for "public"\."[^"]+": pg_restore exited \(71\)/);
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin: wrapper }), /loading baseline images for \d+ tables: pg_restore exited \(71\)/);
       await assertEmpty();
     });
     await t.test("坏 rows 的 COPY 报错带表名并回滚全部对象", async () => {
