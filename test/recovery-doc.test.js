@@ -175,3 +175,56 @@ test("手册:只备 public 时写明先搬 auth.users;转储自带 auth 时不�
   );
   assert.doesNotMatch(withAuth, /\*\*before\*\* restoring/);
 });
+
+test("renderRunbook:桶的手册和 renderRecoveryDoc 逐字相同;Google Drive 版只换文件位置、不给 CLI", async () => {
+  const { renderRunbook } = await import("../dist/recovery-doc.js");
+  const bucketSource = { kind: "bucket", bucket: ctx.bucket, endpoint: ctx.endpoint, region: ctx.region, prefix: ctx.prefix };
+  assert.equal(
+    renderRunbook(manifest, { snapshot: ctx.snapshot, projectName: ctx.projectName, source: bucketSource }),
+    renderRecoveryDoc(manifest, ctx)
+  );
+  const dbOnly = { ...manifest, storage: null };
+  const drive = renderRunbook(dbOnly, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "drive", folderPath: "BackupDrill/a`b (1a2b)/x" } });
+  // 文件夹路径是用户起的项目名拼出来的,带反引号也不能把格式弄断
+  assert.ok(drive.includes("This file sits in the same Google Drive folder as the backup it describes:\n`` BackupDrill/a`b (1a2b)/x ``."));
+  assert.ok(drive.includes("- **Database dump**: `dump.pgcustom` in this folder"));
+  assert.ok(drive.includes("- **Storage files**: none. Google Drive backups contain the database only."));
+  assert.ok(drive.includes("- **Machine-readable inventory**: `manifest.json` in this folder"));
+  assert.ok(drive.includes("3. Download `dump.pgcustom` from this Google Drive folder, then verify it:"));
+  // 开源 CLI 读不了 Drive:不给 CLI 一节、不给 backupdrill restore,也没有 Storage 一节
+  assert.ok(!drive.includes("## Easiest path") && !drive.includes("## The BackupDrill CLI"));
+  assert.doesNotMatch(drive, /backupdrill restore/);
+  assert.ok(!drive.includes("## Restore Storage files"));
+  // 第 4 步和桶的一样(单事务、证书、清单),只少了 CLI 那一句
+  const step4 = (doc) => doc.slice(doc.indexOf("4. Restore the database"), doc.indexOf("\n5. Set the grants"));
+  const bucketStep4 = step4(renderRecoveryDoc(dbOnly, ctx));
+  assert.ok(bucketStep4.includes(" `backupdrill restore` can add such a\nkey as `NOT VALID`"));
+  assert.equal(
+    step4(drive),
+    bucketStep4.replace(/ `backupdrill restore` can add such a\nkey as `NOT VALID`[\s\S]*?and keys it can't match to the archive's list\./, "")
+  );
+});
+
+test("renderRunbook:带 Auth 的快照在 Google Drive 里写文件夹里的文件名,单事务脚本和桶的同一份", async () => {
+  const { renderRunbook, authRecoveryText } = await import("../dist/recovery-doc.js");
+  const withAuth = {
+    ...manifest,
+    storage: null,
+    auth: {
+      status: "included",
+      dump: { key: "backupdrill/demo/s/auth.dump", format: "custom", bytes: 10, sha256: "y" },
+      rows: { users: 1, identities: 1 },
+      passwordHashes: { none: 1, portable: 0, encrypted: 0, unrecognized: 0 },
+      anonymousUsers: 0,
+      ssoUsers: 0,
+      mfaUsers: 0,
+      triggers: [],
+      policies: [],
+    },
+  };
+  const drive = renderRunbook(withAuth, { snapshot: ctx.snapshot, projectName: "demo", source: { kind: "drive", folderPath: "f" } });
+  const folder = authRecoveryText(withAuth, { kind: "folder", name: "Google Drive folder" });
+  assert.ok(drive.includes(folder.included.restoreSteps));
+  assert.ok(drive.includes("3. Download `dump.pgcustom` and `auth.dump` from this\n   Google Drive folder"));
+  assert.doesNotMatch(drive, /backupdrill restore/);
+});

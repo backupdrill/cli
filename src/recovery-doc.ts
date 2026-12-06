@@ -43,6 +43,20 @@ export interface RecoveryDocContext {
   projectName: string;
 }
 
+/**
+ * 手册里的归档放在哪。bucket = S3 兼容桶(CLI 和 worker 的自有桶);drive = 托管 worker 的 Google Drive 目标,
+ * 手册就在备份文件夹里,文件写名字不写对象键;开源 CLI 读不了 Drive,不给 CLI 命令
+ */
+export type RecoveryDocSource =
+  | { kind: "bucket"; bucket: string; endpoint?: string; region?: string; prefix: string }
+  | { kind: "drive"; folderPath: string };
+
+export interface RunbookContext {
+  snapshot: string;
+  projectName: string;
+  source: RecoveryDocSource;
+}
+
 function quoteSqlIdent(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
@@ -341,6 +355,20 @@ recreates \`public\`, and the grants Supabase put on it go with it.
 }
 
 export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): string {
+  return renderRunbook(manifest, {
+    snapshot: ctx.snapshot,
+    projectName: ctx.projectName,
+    source: { kind: "bucket", bucket: ctx.bucket, endpoint: ctx.endpoint, region: ctx.region, prefix: ctx.prefix },
+  });
+}
+
+/**
+ * RECOVERY.md 的唯一一份渲染:S3 桶和 Google Drive 共用同一套步骤和注意事项,只有"文件在哪、怎么拿、有没有 CLI"
+ * 按来源不同。worker 的 Drive 版直接调这里,不再各写一份
+ */
+export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
+  const source = ctx.source;
+  const onDrive = source.kind === "drive";
   const base = manifest.dump.key.replace(/\/dump\.pgcustom$/, "");
   const db = manifest.database;
   const extensions = db.extensions ?? [];
@@ -373,22 +401,23 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
     : "-- (this snapshot records no extensions)";
 
   // Auth 用户(2.10.0 起):没有 auth 字段的快照,下面用到的三段都和以前一样
-  const authText = authRecoveryText(manifest, { kind: "bucket" });
+  const authText = authRecoveryText(manifest, onDrive ? { kind: "folder", name: "Google Drive folder" } : { kind: "bucket" });
   const auth = authText.included;
 
   // 2.0 形态:凭据只经环境变量(argv 对全机器可见);写入需要键入目标 ref 确认。
   // DB-only 快照不出现 Storage 凭据与旗标——不为用不上的能力索要宽权限 key
-  const cliRestoreCommand = [
+  // Drive 没有 CLI 命令(开源 CLI 读不了 Drive),这条只给桶
+  const cliRestoreCommand = source.kind !== "bucket" ? "" : [
     `read -rs BACKUPDRILL_TARGET_DATABASE_URL && export BACKUPDRILL_TARGET_DATABASE_URL   # hidden prompt`,
     ...(storage
       ? [`read -rs BACKUPDRILL_TARGET_SERVICE_ROLE_KEY && export BACKUPDRILL_TARGET_SERVICE_ROLE_KEY`]
       : []),
     `backupdrill restore \\`,
     `  --snapshot ${shellQuote(ctx.snapshot)} \\`,
-    `  --bucket ${shellQuote(ctx.bucket)} \\`,
-    ...(ctx.endpoint ? [`  --endpoint ${shellQuote(ctx.endpoint)} \\`] : []),
-    ...(ctx.region ? [`  --region ${shellQuote(ctx.region)} \\`] : []),
-    `  --prefix ${shellQuote(ctx.prefix)} \\`,
+    `  --bucket ${shellQuote(source.bucket)} \\`,
+    ...(source.endpoint ? [`  --endpoint ${shellQuote(source.endpoint)} \\`] : []),
+    ...(source.region ? [`  --region ${shellQuote(source.region)} \\`] : []),
+    `  --prefix ${shellQuote(source.prefix)} \\`,
     `  --project-name ${shellQuote(ctx.projectName)} \\`,
     `  --database \\`,
     ...(storage ? [`  --target-supabase-url https://<target-ref>.supabase.co \\`] : []),
@@ -405,7 +434,7 @@ snapshot**. After restoring, reconfigure them by hand.
 `
     : `Supabase **Auth users/sessions, secret values, Edge Function code and most
 platform settings are NOT in this snapshot**. After restoring, reconfigure them
-by hand. This is a database + Storage snapshot, not a full project image.
+by hand. ${onDrive ? "This is a database snapshot" : "This is a database + Storage snapshot"}, not a full project image.
 ${
   db.schemas.includes("auth")
     ? ""
@@ -425,20 +454,24 @@ After the block in step 4 that writes \`database.list\`, delete the matching
 \`COMMENT <schema> CONSTRAINT <name> ON <table>\` line of any key that has a comment,
 before running the restore. Then add the keys back once the users exist, or as \`NOT VALID\` if some rows will
 never have one. If PostgreSQL rejects \`NOT VALID\` on a partitioned table, leave
-that key out until every row points to an existing user.
+that key out until every row points to an existing user.${
+        onDrive
+          ? ""
+          : `
 The CLI command under "Easiest path" below, run with \`--dry-run\` added (it needs
 \`--database\` and the target connection string), checks those keys against the
 new project: look for \`references outside the backup\` in its output. It reports
 missing \`auth.users\` references for the keys PostgreSQL checks during the
 restore, with row counts where it has them, and warns about checks it couldn't
-complete.
+complete.`
+      }
 Triggers on \`auth.users\` aren't in this snapshot either; recreate them afterwards.
 `
 }`;
 
   const restoreSteps = auth
     ? auth.restoreSteps
-    : `3. Download \`${manifest.dump.key}\` from this bucket, then verify it:
+    : `3. Download \`${onDrive ? "dump.pgcustom" : manifest.dump.key}\` from this ${onDrive ? "Google Drive folder" : "bucket"}, then verify it:
 
 \`\`\`bash
 shasum -a 256 dump.pgcustom   # must print ${manifest.dump.sha256}
@@ -491,10 +524,14 @@ the new project doesn't have: copy those users in first, keeping their IDs (see
 table and key values in the error to see what the restore is missing. If you need
 the data before you can fix that, delete that key's \`FK CONSTRAINT\` line from
 \`database.list\` (and its \`COMMENT ... CONSTRAINT\` line, if the key has a
-comment), run the restore again, and add the key back after fixing the reference. \`backupdrill restore\` can add such a
+comment), run the restore again, and add the key back after fixing the reference.${
+        onDrive
+          ? ""
+          : ` \`backupdrill restore\` can add such a
 key as \`NOT VALID\` instead when the snapshot has both tables and their data,
 except keys involving partitioned tables, extension tables or generated columns,
-and keys it can't match to the archive's list. Do **not** use \`--clean\` against a Supabase project:
+and keys it can't match to the archive's list.`
+      } Do **not** use \`--clean\` against a Supabase project:
 it drops and recreates \`public\`, and the grants Supabase put on it go with it.
 `;
 
@@ -540,13 +577,19 @@ Storage files back and reconciles every one against the target.
 
   return `# BackupDrill recovery runbook — ${ctx.projectName} @ ${ctx.snapshot}
 
-This file was written next to the snapshot it describes and is **self-contained**:
+${
+    onDrive
+      ? `This file sits in the same Google Drive folder as the backup it describes:
+${markdownCode(source.folderPath)}. Everything below works with standard PostgreSQL tools,
+even if BackupDrill is unreachable.`
+      : `This file was written next to the snapshot it describes and is **self-contained**:
 even if BackupDrill (the service and the website) is unreachable, everything below
-works with standard PostgreSQL tools against this bucket alone.
+works with standard PostgreSQL tools against this bucket alone.`
+  }
 
 ## What this snapshot contains
 
-- **Database dump**: \`${manifest.dump.key}\`
+- **Database dump**: ${onDrive ? "`dump.pgcustom` in this folder" : `\`${manifest.dump.key}\``}
   (pg_dump custom format, ${mb(manifest.dump.bytes)} MB, sha256 \`${manifest.dump.sha256}\`)
   - schemas: ${db.schemas.map(markdownSchemaName).join(", ")} — ${db.tableCount} tables, ~${db.estimatedRowTotal.toLocaleString("en-US")} rows at backup time
   - source PostgreSQL ${db.serverVersion}, archive written by ${db.pgDumpVersion} — restore with pg_restore ${requiredRestoreMajor} or newer (the archive format follows the dump tool, not the server)
@@ -556,7 +599,9 @@ ${
     : "  - no extensions recorded"
 }
 - **Storage files**: ${
-    storage
+    onDrive
+      ? "none. Google Drive backups contain the database only."
+      : storage
       ? storage.partial
         ? `copied ${storage.partial.copied} of ${storage.partial.total} files (${mb(storage.totalBytes)} MB) to \`${base}/storage/<bucket>/<key>\`. ` +
           `See manifest.json for file checksums and \`storage.partial\` for skip counts by reason`
@@ -565,7 +610,7 @@ ${
         ? `not in this snapshot — copying them failed (${manifest.storageFailure.reason}); the database part is complete`
         : "none (database-only snapshot)"
   }
-${authText.contentsLine}- **Machine-readable inventory**: \`${base}/manifest.json\`
+${authText.contentsLine}- **Machine-readable inventory**: ${onDrive ? "`manifest.json` in this folder" : `\`${base}/manifest.json\``}
 
 ## Not covered — plan for these separately
 
@@ -598,12 +643,16 @@ ${sqlFence}sql
 ${grantsSql}
 ${sqlFence}
 
-## Restore Storage files
+${
+    onDrive
+      ? ""
+      : `## Restore Storage files
 
 Files live at \`${base}/storage/<original-bucket>/<original-key>\` in this
 bucket. Recreate each bucket in the target project, then re-upload the files
 ${storage?.buckets ? "(bucket attributes — public flag, size and MIME limits — are recorded in manifest.json under `storage.buckets`)" : "(bucket attributes were not captured for this snapshot; recreate buckets with the settings you know)"}.
 
-${cliSection}More: https://backupdrill.com/docs/restore
+${cliSection}`
+  }More: https://backupdrill.com/docs/restore
 `;
 }
