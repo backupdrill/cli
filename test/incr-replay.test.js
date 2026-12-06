@@ -15,9 +15,12 @@ import { extractCopyBlocks, parseSequenceFile, parseTocLine } from "../dist/incr
 import { pgRestoreOutput, quoteIdent } from "../dist/restore-engine.js";
 
 test("删除桶 SQL 与 worker 的文本契约一致", () => {
-  assert.equal(deleteBucketSql(['t."id"'], { kind: "int_shift20" }), '((t."id")::bigint >> 20)');
+  assert.equal(deleteBucketSql(['t."id"'], { kind: "int_shift20" }), '((t."id")::pg_catalog.int8 OPERATOR(pg_catalog.>>) 20::pg_catalog.int4)');
+  const part = (c) => `pg_catalog.octet_length(pg_catalog.format('%s'::pg_catalog.text, ${c})) OPERATOR(pg_catalog.||) ':'::pg_catalog.text ` +
+    `OPERATOR(pg_catalog.||) pg_catalog.format('%s'::pg_catalog.text, ${c})`;
   assert.equal(deleteBucketSql(['"a"', 't."b"'], { kind: "md5_4096" }),
-    `(('x' || substr(md5(concat_ws(',', octet_length(format('%s', "a")) || ':' || format('%s', "a"), octet_length(format('%s', t."b")) || ':' || format('%s', t."b"))), 1, 3))::bit(12)::int)::bigint`);
+    `(('x'::pg_catalog.text OPERATOR(pg_catalog.||) pg_catalog.substr(pg_catalog.md5(pg_catalog.concat_ws(','::pg_catalog.text, ` +
+    `${part('"a"')}, ${part('t."b"')})), 1::pg_catalog.int4, 3::pg_catalog.int4))::bit(12)::int)::bigint`);
   assert.throws(() => deleteBucketSql([], { kind: "md5_4096" }), /at least one/);
   assert.throws(() => deleteBucketSql(["a", "b"], { kind: "int_shift20" }), /one integer/);
 });
@@ -669,6 +672,35 @@ process.exitCode = restored.status;
       }
       await assertNoSideEffects();
     });
+    await t.test("恶意结构快照:在 public 里建同名的假函数、聚合、运算符并把它排到 pg_catalog 前面,回放自己的语句照样用系统的", async () => {
+      // 回放先执行来自客户备份的结构。结构里可以建 public.md5、public.count(*)、public.|| 这类同名对象,再改 search_path 让它们
+      // 顶替系统的:删除桶算错会删错行(结果却照样"成功"),序列核对里的 count 被顶替会放过"改目标库原有的序列"
+      const shadow = [
+        "CREATE FUNCTION public.md5(text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''000''::pg_catalog.text';",
+        "CREATE FUNCTION public.zero_count(bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT 0::pg_catalog.int8';",
+        "CREATE AGGREGATE public.count(*) (SFUNC = public.zero_count, STYPE = bigint, INITCOND = '0');",
+        "CREATE FUNCTION public.left_only(text, text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1';",
+        "CREATE OPERATOR public.|| (LEFTARG = text, RIGHTARG = text, FUNCTION = public.left_only);",
+        "SET search_path = public, pg_catalog;",
+      ].join("\n");
+      const pgRestoreBin = await evilRestore("pg-restore-shadow", shadow);
+      const fresh = await freshTarget("replay_shadow", "CREATE SCHEMA keep; CREATE SEQUENCE keep.outside_seq; SELECT setval('keep.outside_seq', 5);");
+      try {
+        const sequencesRef = await save(`${root}/point-1/evil-sequences-shadow.sql`, "SELECT pg_catalog.setval('keep.outside_seq', 999, true);\n");
+        await assert.rejects(replayChain({ ...opts, pgRestoreBin, sequencesRef, databaseUrl: fresh.databaseUrl, commit: false }),
+          /restoring sequences: sequences\.sql names a sequence that this replay did not create/);
+        assert.equal((await sql(fresh.url, "SELECT last_value FROM keep.outside_seq")).trim(), "5");
+        assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, databaseUrl: fresh.databaseUrl }), { tablesLoaded: 8, rowsReplayed: 12 });
+        // 删除照常按真的桶号做:每张表都和源库逐行相同
+        for (const table of opts.targetCatalog.tables) {
+          const query = `SELECT * FROM ONLY ${relation(table)}`;
+          const sorted = async (url) => (await sql(url, `SET bytea_output = hex; COPY (${query}) TO STDOUT`)).split("\n").sort();
+          assert.deepEqual(await sorted(fresh.url), await sorted(src), relation(table));
+        }
+      } finally {
+        await fresh.drop();
+      }
+    });
     await t.test("commit=false 执行完整回放后回滚", async () => {
       assert.deepEqual(await replayChain({ ...opts, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
       await assertEmpty();
@@ -790,7 +822,7 @@ let answered = false;
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   input += chunk;
-  const match = /select '(backupdrill-[0-9a-f-]+:)' \\|\\| \\(/.exec(input);
+  const match = /select '(backupdrill-[0-9a-f-]+:)'::pg_catalog\\.text OPERATOR\\(pg_catalog\\.\\|\\|\\) \\(/.exec(input);
   if (match && !answered) {
     answered = true;
     process.stdout.write(match[1] + "x".repeat(64 * 1024 * 1024 + 16) + "\\n");
