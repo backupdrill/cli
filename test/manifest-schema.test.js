@@ -32,6 +32,16 @@ test("更新格式的 manifest 必须明确拒绝,而不是硬解析", () => {
   );
 });
 
+test("旧 manifest 读端遇到增量 v3 仍给出升级提示", () => {
+  assert.throws(
+    () => parseManifest(JSON.stringify({ schemaVersion: 3, kind: "incremental", dump: null })),
+    {
+      message: "This snapshot's manifest uses schema version 3, but this BackupDrill understands up to 2. " +
+        "Upgrade the CLI (npm i -g backupdrill@latest) to read it.",
+    },
+  );
+});
+
 test("坏 JSON 报可读错误,不是裸 SyntaxError", () => {
   assert.throws(() => parseManifest("{not json"), /manifest\.json is not valid JSON/);
 });

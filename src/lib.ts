@@ -67,3 +67,29 @@ export type { AuthDrillReport } from "./auth-drill.js";
 export type { OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 export type { RestoreResult, RestoreAuthResult, RestoreStatus } from "./restore.js";
 export type { EgressPricing, EgressProjection } from "./estimate.js";
+
+export { parseDecimal, formatDecimal } from "./incr/digits.js";
+export {
+  parseIncrementalManifest,
+  parseCatalog,
+  parseDigests,
+  serializeDigests,
+  parsePointStatus,
+  parseChainBase,
+} from "./incr/format.js";
+export type {
+  IncrementalManifest,
+  FileRef,
+  ChainRef,
+  TableEntry,
+  FullReason,
+  Catalog,
+  CatalogTable,
+  Digests,
+  BucketSum,
+  TruthSum,
+  PointStatus,
+  ChainBase,
+} from "./incr/format.js";
+export { planRestore, ChainRefusal } from "./incr/plan.js";
+export type { ChainSource, PlannedTable, RestorePlan } from "./incr/plan.js";
