@@ -509,7 +509,22 @@ const CONSTRAINT_COMMENT = new RegExp(
     String.raw`(?:'[^']*(?:''[^']*)*'|E'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*'|NULL);(?:\n(?:--[^\r\n]*)?)*$`,
 );
 
-const ADDED_CONSTRAINT = new RegExp(String.raw`^ALTER (TABLE (?:ONLY )?|DOMAIN )(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) `, "gm");
+// 下面几个都只认归档条目最上面那一条语句(statementBody 去掉了 pg_restore 写的开头注释和会话设置):
+// 条目里别的语句、函数体、策略里的多行字符串里出现同样的文字都不算
+const ADDED_CONSTRAINT = new RegExp(String.raw`^ALTER (TABLE (?:ONLY )?|DOMAIN )(${IDENT})\.(${IDENT})\n    ADD CONSTRAINT (${IDENT}) `);
+const CREATED_INDEX = new RegExp(String.raw`^CREATE (?:UNIQUE )?INDEX (${IDENT}) ON (?:ONLY )?(${IDENT})\.(${IDENT}) `);
+// 触发器名和 ON 之间是事件清单:带引号的列名、WHEN 里的字符串都可以含分号,按记号整段跳过
+const TOKENS = String.raw`(?:"(?:[^"]|"")*"|'(?:[^']|'')*'|[^;"'])*?`;
+const CREATED_TRIGGER = new RegExp(String.raw`^CREATE (?:CONSTRAINT )?TRIGGER (${IDENT}) ${TOKENS} ON (${IDENT})\.(${IDENT}) `);
+const CREATED_POLICY = new RegExp(String.raw`^CREATE POLICY (${IDENT}) ON (${IDENT})\.(${IDENT})[ ;\n]`);
+const CREATED_RULE = new RegExp(String.raw`^CREATE RULE (${IDENT}) AS\n    ON [A-Z]+ TO (${IDENT})\.(${IDENT})[ ;\n]`);
+
+/** 归档条目生成的脚本去掉开头的注释、空行和会话设置之后的正文 */
+function statementBody(script: string): string {
+  const lines = script.split("\n");
+  const start = lines.findIndex((line) => line.includes("\r") || !isPrologueLine(line));
+  return start === -1 ? "" : lines.slice(start).join("\n");
+}
 
 /** 约束在跳过名单里的键:表约束和域约束分开(同一个 schema 里表和域可以同名) */
 export function constraintKey(on: "table" | "domain", schema: string, name: string, constraint: string): string {
@@ -518,31 +533,25 @@ export function constraintKey(on: "table" | "domain", schema: string, name: stri
 
 /** 一条 post-data 条目加的表约束或域约束(任何种类):用来认出跟着它一起跳过的约束注释 */
 export function addedConstraints(script: string): string[] {
-  return [...script.matchAll(ADDED_CONSTRAINT)].map(([, kind, schema, name, constraint]) =>
-    constraintKey(kind.startsWith("DOMAIN") ? "domain" : "table", unquoteIdent(schema), unquoteIdent(name), unquoteIdent(constraint)));
+  const m = ADDED_CONSTRAINT.exec(statementBody(script));
+  if (!m) return [];
+  const [, kind, schema, name, constraint] = m;
+  return [constraintKey(kind.startsWith("DOMAIN") ? "domain" : "table", unquoteIdent(schema), unquoteIdent(name), unquoteIdent(constraint))];
 }
-
-/** 约束注释所属的对象:表约束(on: "table")或域约束(on: "domain") */
-const CREATED_INDEX = new RegExp(String.raw`^CREATE (?:UNIQUE )?INDEX (${IDENT}) ON (?:ONLY )?(${IDENT})\.(${IDENT}) `, "gm");
-const CREATED_ON_TABLE = new RegExp(
-  String.raw`^CREATE (?:(CONSTRAINT )?TRIGGER (${IDENT}) [^;]*? ON (${IDENT})\.(${IDENT}) |POLICY (${IDENT}) ON (${IDENT})\.(${IDENT})|RULE (${IDENT}) AS\n    ON [A-Z]+ TO (${IDENT})\.(${IDENT}))`, "gm",
-);
 
 /**
  * 一条 post-data 条目建的对象(索引、触发器、策略、规则、表约束、域约束),写成和注释目标同一种键:
- * 这条条目在沙箱里按预期缺席跳过时,它们的注释也跟着跳过(注释在 post-data 和约束注释里都可能出现)
+ * 这条条目在沙箱里按预期缺席跳过时,它的注释也跟着跳过(注释在 post-data 和约束注释里都可能出现)
  */
 export function createdObjects(script: string): string[] {
+  const body = statementBody(script);
   const u = unquoteIdent;
-  return [
-    ...addedConstraints(script),
-    ...[...script.matchAll(CREATED_INDEX)].map(([, name, schema]) => ["index", u(schema), u(name)].join("\0")),
-    ...[...script.matchAll(CREATED_ON_TABLE)].map((m) => {
-      if (m[2]) return ["trigger", u(m[3]), u(m[4]), u(m[2])].join("\0");
-      if (m[5]) return ["policy", u(m[6]), u(m[7]), u(m[5])].join("\0");
-      return ["rule", u(m[9]), u(m[10]), u(m[8])].join("\0");
-    }),
-  ];
+  let m: RegExpExecArray | null;
+  if ((m = CREATED_INDEX.exec(body))) return [["index", u(m[2]), u(m[1])].join("\0")];
+  if ((m = CREATED_TRIGGER.exec(body))) return [["trigger", u(m[2]), u(m[3]), u(m[1])].join("\0")];
+  if ((m = CREATED_POLICY.exec(body))) return [["policy", u(m[2]), u(m[3]), u(m[1])].join("\0")];
+  if ((m = CREATED_RULE.exec(body))) return [["rule", u(m[2]), u(m[3]), u(m[1])].join("\0")];
+  return addedConstraints(script);
 }
 
 const LITERAL = String.raw`(?:'[^']*(?:''[^']*)*'|E'[^'\\]*(?:(?:''|\\[\s\S])[^'\\]*)*'|NULL)`;
@@ -563,6 +572,7 @@ export function commentTarget(script: string): string | null {
   return [m[3].toLowerCase(), u(m[5]), u(m[6]), u(m[4])].join("\0");
 }
 
+/** 约束注释所属的对象:表约束(on: "table")或域约束(on: "domain") */
 export function parseConstraintComment(script: string): { on: "table" | "domain"; schema: string; name: string; constraint: string } | null {
   // 单条归档脚本的正文必须只有这条 COMMENT,否则不能根据一个匹配的行跳过整条目。
   const lines = script.split("\n");
@@ -631,8 +641,8 @@ export function reconcileSql(table: Pick<CatalogTable, "schema" | "name" | "pkCo
   ) sums`;
 }
 
-/** 写端一张表最多 65,536 个删除桶(int_shift20 的上限,md5 是 4,096):回放出来的桶比这还多,不必聚合完就知道对不上 */
-export const MAX_RECONCILE_BUCKETS = 65_536;
+/** 写端一张表最多 262,144 个删除桶(worker 的 MAX_BUCKET_ROWS;md5 分桶最多 4,096):回放出来的桶比这还多,不必聚合完就知道对不上 */
+export const MAX_RECONCILE_BUCKETS = 262_144;
 
 /**
  * 序列核对:sequencesRegclasses 里有几条不是这次回放建的(目录行不由本事务写入、OID 不大于开事务时的下限、或者是开事务时就有的)。
@@ -912,32 +922,28 @@ export async function replayChain(opts: {
       });
       await step("preparing the drill sandbox", async () => {
         if (database.extensions.length) {
-          await send("CREATE TEMP TABLE pg_temp._bd_extensions (ordinal integer, name text, outcome text) ON COMMIT DROP;\n");
-          for (const [ordinal, { name, schema, version }] of database.extensions.entries()) {
+          for (const { name, schema, version } of database.extensions) {
             // 扩展各用一个子事务,装不上时外层回放仍可继续。标识符由服务端引用,manifest 里的值只作为字面量传入。
-            // 先按源库记的版本装;沙箱没有这个版本时退回默认版本并记下(全量演练也是按名字装默认版本,
-            // 版本差异真影响数据时,调用方的逐行核对会对不上)
+            // 先按源库记的版本装;沙箱没有这个版本时退回默认版本(全量演练也是按名字装默认版本)
             const exact = version === undefined ? "" : `
               BEGIN
                 EXECUTE pg_catalog.format('CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I VERSION %L CASCADE', ${literal(name)}, ${literal(schema)}, ${literal(version)});
                 RETURN;
-              EXCEPTION WHEN others THEN
-                INSERT INTO pg_temp._bd_extensions VALUES (${ordinal}, ${literal(name)}, 'other version');
+              EXCEPTION WHEN others THEN NULL;
               END;`;
             await send(`DO ${literal(`BEGIN
               EXECUTE pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', ${literal(schema)});${exact}
               EXECUTE pg_catalog.format('CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I CASCADE', ${literal(name)}, ${literal(schema)});
-            EXCEPTION WHEN others THEN
-              INSERT INTO pg_temp._bd_extensions VALUES (${ordinal}, ${literal(name)}, 'unavailable');
+            EXCEPTION WHEN others THEN NULL;
             END;`)};\n`);
           }
-          const outcomes = JSON.parse(await query(
-            "select coalesce(pg_catalog.json_agg(pg_catalog.json_build_array(name, outcome) order by ordinal), '[]') from pg_temp._bd_extensions",
-          )) as Array<[string, string]>;
-          result.unavailableExtensions = outcomes.filter(([, outcome]) => outcome === "unavailable").map(([name]) => name);
-          // 装不上的那条前面也可能记过"别的版本",以装不上为准
-          result.extensionsAtOtherVersions = outcomes
-            .filter(([name, outcome]) => outcome === "other version" && !result.unavailableExtensions.includes(name)).map(([name]) => name);
+          // 结果按装完以后沙箱里实际有什么来定,不按哪条语句成功:IF NOT EXISTS 遇到已经装着的(比如前一个扩展 CASCADE 带进来的)
+          // 也算成功,版本却可能不是源库的。版本差异真影响数据时,调用方的逐行核对会对不上
+          const installed = new Map(JSON.parse(await query(`select coalesce(pg_catalog.json_agg(pg_catalog.json_build_array(extname, extversion)), '[]')
+            from pg_catalog.pg_extension where extname OPERATOR(pg_catalog.=) any (ARRAY[${database.extensions.map(({ name }) => literal(name)).join(", ")}]::pg_catalog.text[])`)) as Array<[string, string]>);
+          result.unavailableExtensions = database.extensions.filter(({ name }) => !installed.has(name)).map(({ name }) => name);
+          result.extensionsAtOtherVersions = database.extensions
+            .filter(({ name, version }) => installed.has(name) && version !== undefined && installed.get(name) !== version).map(({ name }) => name);
         }
         await send(sandboxShimSql({ authFunctions: !database.schemas.includes("auth") }) + "\n");
       });

@@ -41,17 +41,24 @@ test("TOC 区分数据、主键候选、外键和独立 CHECK,保留含空格的
 });
 
 test("跳过的索引、触发器、策略、规则都认得出,它们的注释跟着跳过", () => {
-  const created = createdObjects([
+  // 每个条目一条语句:只认最上面那条
+  const created = [
     "CREATE INDEX profiles_auth_idx ON public.profiles USING btree (auth.valid((handle)::text));",
     'CREATE UNIQUE INDEX "Odd idx" ON ONLY "My Schema".t USING btree (x);',
     "CREATE TRIGGER audit AFTER INSERT OR UPDATE ON public.profiles FOR EACH ROW EXECUTE FUNCTION auth.audit();",
     'CREATE POLICY "owner only" ON public.profiles TO authenticated USING ((auth.uid() = id));',
     "CREATE RULE keep AS\n    ON DELETE TO public.profiles DO INSTEAD NOTHING;",
-  ].join("\n"));
+  ].flatMap((statement) => createdObjects(`--\n-- Name: x\n--\n\n${statement}\n`));
   assert.deepEqual(created, [
     "index\0public\0profiles_auth_idx", "index\0My Schema\0Odd idx",
     "trigger\0public\0profiles\0audit", "policy\0public\0profiles\0owner only", "rule\0public\0profiles\0keep",
   ]);
+  // 带引号的列名里有分号;策略的多行字符串里写着一行 CREATE INDEX:都只认条目最上面那条语句
+  assert.deepEqual(createdObjects('CREATE TRIGGER audit AFTER UPDATE OF "changed;at" ON public.profiles FOR EACH ROW WHEN ((new.note <> \'a;b\'::text)) EXECUTE FUNCTION auth.audit();\n'),
+    ["trigger\0public\0profiles\0audit"]);
+  assert.deepEqual(createdObjects("CREATE POLICY p ON public.profiles USING ((note <> 'x\nCREATE INDEX other_idx ON public.other USING btree (id)\n'::text));\n"),
+    ["policy\0public\0profiles\0p"]);
+  assert.deepEqual(createdObjects("SELECT 1;\nCREATE INDEX hidden ON public.t USING btree (x);\n"), []);
   for (const [comment, target] of [
     ["COMMENT ON INDEX public.profiles_auth_idx IS 'x';\n", "index\0public\0profiles_auth_idx"],
     ["COMMENT ON TRIGGER audit ON public.profiles IS 'x';\n", "trigger\0public\0profiles\0audit"],
@@ -778,6 +785,23 @@ process.exitCode = restored.status;
         await sql(src, "DROP INDEX public.profiles_auth_idx; DROP FUNCTION auth.valid(text);");
       }
     });
+    await t.test("调用 auth 函数的触发器(列名带分号)在沙箱里按预期缺席跳过,它的注释跟着跳过", async () => {
+      await sql(src, `CREATE FUNCTION auth.audit() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+        ALTER TABLE public.profiles ADD COLUMN "changed;at" timestamptz;
+        CREATE TRIGGER audit AFTER UPDATE OF "changed;at" ON public.profiles FOR EACH ROW EXECUTE FUNCTION auth.audit();
+        COMMENT ON TRIGGER audit ON public.profiles IS 'audited by auth';`);
+      try {
+        const schemaRef = await dumpSchema(`${root}/.incr/meta/point-1/schema-trigger-comment.pgcustom`);
+        // 加了一列:目录里的列清单跟着结构快照走,只看注释跟着触发器跳过,不提交
+        const targetCatalog = structuredClone(opts.targetCatalog);
+        const profiles = targetCatalog.tables.find(({ name }) => name === "profiles");
+        profiles.columns = [...profiles.columns, "changed;at"];
+        assert.deepEqual(await replayChain({ ...opts, schemaRef, targetCatalog, commit: false }), { ...replayResult, expectedSkips: replayResult.expectedSkips + 2 });
+        await assertEmpty();
+      } finally {
+        await sql(src, `DROP TRIGGER audit ON public.profiles; ALTER TABLE public.profiles DROP COLUMN "changed;at"; DROP FUNCTION auth.audit();`);
+      }
+    });
     await t.test("调用 auth 函数的域约束在沙箱里按预期缺席跳过,它的约束注释跟着跳过", async () => {
       await sql(src, `CREATE FUNCTION auth.valid(value text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
         CREATE DOMAIN public.handle AS text;
@@ -830,6 +854,13 @@ process.exitCode = restored.status;
       const database = { ...opts.database, extensions: [missing, ...opts.database.extensions] };
       assert.deepEqual(await replayChain({ ...opts, database, commit: false }),
         { ...replayResult, unavailableExtensions: [missing.name] });
+      await assertEmpty();
+      // 一个扩展 CASCADE 带进来的依赖已经装着(版本不是源库记的):IF NOT EXISTS 照样"成功",也要记下来
+      const earth = (await sql(target, "SELECT default_version FROM pg_available_extensions WHERE name = 'earthdistance'")).trim();
+      const cascaded = { ...opts.database, extensions: [...opts.database.extensions,
+        { name: "earthdistance", version: earth, schema: "extensions" }, { name: "cube", version: "0.9", schema: "extensions" }] };
+      assert.deepEqual(await replayChain({ ...opts, database: cascaded, commit: false }),
+        { ...replayResult, extensionsAtOtherVersions: ["cube"] });
       await assertEmpty();
       // 沙箱没有源库记的那个版本:退回默认版本装上,并记下来
       const otherVersion = { ...opts.database, extensions: opts.database.extensions.map((e) => (e.name === "citext" ? { ...e, version: "0.0.1" } : e)) };
@@ -923,6 +954,10 @@ process.exitCode = restored.status;
         assert.notEqual(await sql(fresh.url, "SET search_path = public, pg_catalog; SELECT md5('x')"), await sql(fresh.url, "SELECT md5('x')"),
           "the look-alike md5 is what an unqualified call would pick up");
         const table = { schema: "public", name: "k", pkColumns: ["id"], bucketing: { kind: "md5_4096" } };
+        // 写端一张表最多 262,144 个桶:超过 65,536 个桶的表对账照样拿到全部桶
+        await sql(fresh.url, "CREATE TABLE public.wide (id bigint PRIMARY KEY); INSERT INTO public.wide SELECT g::bigint << 20 FROM generate_series(1, 65537) g");
+        const wide = await sql(fresh.url, `${clean}SELECT json_array_length((${reconcileSql({ schema: "public", name: "wide", pkColumns: ["id"], bucketing: { kind: "int_shift20" } })}))`);
+        assert.equal(wide.trim(), "65537");
         const sums = await sql(fresh.url, hostile + reconcileSql(table));
         assert.equal(sums, await sql(fresh.url, clean + reconcileSql(table)));
         assert.ok(JSON.parse(sums).some(([, , pk1]) => pk1 !== "0"), "real hash sums are not all zero");
