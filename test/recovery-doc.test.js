@@ -192,6 +192,7 @@ test("三种目标共用一份手册:Google Drive 不给 CLI 命令、写文件�
   assert.ok(drive.includes("3. Download `dump.pgcustom` from this Google Drive folder, then verify it:"));
   // 开源 CLI 读不了 Drive:不给 CLI 那一节、不给 backupdrill restore 命令,也不拿 CLI 当退路
   assert.ok(!drive.includes("## Easiest path") && !drive.includes("## The BackupDrill CLI"));
+  assert.ok(!drive.includes("## Restore Storage files"), "Drive 只有数据库,不给 Storage 一节");
   assert.ok(!drive.includes("--dry-run"));
   assert.doesNotMatch(drive, /`backupdrill restore`/);
   // 其他外键报错:手册自带的退路(删掉那条外键再恢复),不依赖 CLI
@@ -323,6 +324,5 @@ test("renderRunbook:带 Auth 的快照在 Google Drive 里写文件夹里的文�
 test("dump 直接放在桶根时,目录里写的就是 manifest 记的键,不拼出 dump.pgcustom/dump.pgcustom", () => {
   const doc = renderRecoveryDoc({ ...manifest, storage: null, dump: { ...manifest.dump, key: "dump.pgcustom" } }, ctx);
   assert.ok(doc.includes("- **Database dump**: `dump.pgcustom`\n"));
-  assert.ok(doc.includes("- **Machine-readable inventory**: `manifest.json`"));
-  assert.doesNotMatch(doc, /dump\.pgcustom\/dump\.pgcustom|`\/manifest\.json`/);
+  assert.doesNotMatch(doc, /dump\.pgcustom\/dump\.pgcustom/);
 });

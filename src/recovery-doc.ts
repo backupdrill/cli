@@ -421,7 +421,14 @@ export type RecoveryDocDownloadSource = { kind: "download" };
 export interface RunbookContext {
   snapshot: string;
   projectName: string;
-  source: RecoveryDocSource | RecoveryDocDownloadSource;
+  source: RecoveryDocSource;
+}
+
+/** 托管存储下载用的上下文;RunbookContext 保持 2.13.0 的样子,下游原有的赋值和判断照样编译 */
+export interface DownloadRunbookContext {
+  snapshot: string;
+  projectName: string;
+  source: RecoveryDocDownloadSource;
 }
 
 /** 生成手册所需的非秘密快照坐标。刻意不收连接串/密钥类型——签名即防线。 */
@@ -447,13 +454,14 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
  * RECOVERY.md 全文。三种目标(自有桶、Google Drive、托管下载)共用这一份:恢复步骤、注意事项、授权 SQL
  * 完全相同,只有"文件在哪、怎么拿到"和 CLI 命令的来源参数不同。
  */
-export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
+export function renderRunbook(manifest: Manifest, ctx: RunbookContext | DownloadRunbookContext): string {
   const source = ctx.source;
-  // 快照目录;dump 直接放在桶根时为空串(拼路径时不留开头的斜杠)
-  const base = manifest.dump.key.includes("/") ? manifest.dump.key.replace(/\/dump\.pgcustom$/, "") : "";
+  // 快照目录,和 CLI 读 Storage 时一样从 dump 的键反推(snapshot-store storageBaseOf),写手册不能和读取各算各的
+  const base = manifest.dump.key.replace(/\/dump\.pgcustom$/, "");
   const db = manifest.database;
   const extensions = db.extensions ?? [];
-  const storage = manifest.storage;
+  // Google Drive 备份只有数据库:manifest 里即使带了 Storage 段,Drive 版也一律按没有 Storage 写,不自相矛盾
+  const storage = source.kind === "drive" ? null : manifest.storage;
   // 授权 SQL 里有取自源库的 schema 和对象名,可能带反引号:围栏比 SQL 里最长的一串反引号还长,名字关不掉它
   const grantsSql = recoveryGrantsSql(db);
   let longestBacktickRun = 0;
@@ -484,7 +492,7 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext): string {
   // 文件在哪:清单里怎么称呼一个文件,第 3 步怎么拿到 dump
   const fileRef = (name: string) =>
     source.kind === "bucket"
-      ? `\`${name === "dump.pgcustom" ? manifest.dump.key : base ? `${base}/${name}` : name}\``
+      ? `\`${name === "dump.pgcustom" ? manifest.dump.key : `${base}/${name}`}\``
       : source.kind === "download"
         ? `\`${ctx.snapshot}/${name}\``
         : `\`${name}\` in this folder`;
@@ -657,8 +665,10 @@ comment), run the restore again, and add the key back after fixing the reference
 it drops and recreates \`public\`, and the grants Supabase put on it go with it.
 `;
 
+  // 前面空一行:接在 --status 的列表后面时,不空行会被 Markdown 并进最后一条
   const storageResume = storage
     ? `
+
 If the Storage part is interrupted after the database restore committed, run the
 same command again without \`--database\`, skipping the line that reads
 \`BACKUPDRILL_TARGET_DATABASE_URL\`, to retry Storage alone. Files already in the

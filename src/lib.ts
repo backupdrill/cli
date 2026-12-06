@@ -12,7 +12,7 @@ export type { RestoreRecord, RestoreRecordStore, RestorePhase } from "./restore-
 // 只有"文件在哪、怎么拿到"不同。授权 SQL 和 Auth 用户那几段也单独导出(老调用方)
 export { recoveryGrantsSql } from "./grants.js";
 export { authRecoveryText, renderRunbook, renderRecoveryDoc } from "./recovery-doc.js";
-export type { AuthRecoveryText, RecoveryDocPlace, RecoveryDocSource, RecoveryDocDownloadSource, RunbookContext, RecoveryDocContext } from "./recovery-doc.js";
+export type { AuthRecoveryText, RecoveryDocPlace, RecoveryDocSource, RecoveryDocDownloadSource, RunbookContext, DownloadRunbookContext, RecoveryDocContext } from "./recovery-doc.js";
 // 身份判定三件套对外导出:托管 worker 用它们与 app 侧 shared 的副本做同规则回归(交叉审查)
 export { projectRefOf, assertNoHostOverride, libpqChildEnv } from "./restore-engine.js";
 export { sameDatabaseTarget } from "./restore.js";
