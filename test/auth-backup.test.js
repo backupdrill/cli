@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
@@ -443,6 +443,8 @@ test(
         assert.equal(existsSync(join(broken, "restore.sql")), false, "a failed generation leaves no restore.sql");
         const generated = await x("bash", ["-c", asWritten(generateBlock, targetUrl)], { cwd: dir });
         assert.match(generated.stdout, /restore\.sql is complete/);
+        // restore.sql 里有密码哈希和数据:只有自己能读,不随系统默认 umask 变成 0644
+        assert.equal(statSync(join(dir, "restore.sql")).mode & 0o777, 0o600);
 
         const restoreOnce = async () => {
           const run = await x("bash", ["-c", asWritten(restoreBlock, targetUrl)], { cwd: dir });
