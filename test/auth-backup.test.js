@@ -14,7 +14,7 @@ import pg from "pg";
 import { runBackup, mainDumpArgs, AUTH_TIMEOUTS } from "../dist/backup.js";
 import { restorableAuthObjects, manualAuthObjects, redactValues, quotedName } from "../dist/auth-backup.js";
 import { parseManifest } from "../dist/manifest.js";
-import { authRecoveryText, markdownCode, renderRecoveryDoc } from "../dist/recovery-doc.js";
+import { authRecoveryText, markdownCode, renderRecoveryDoc, renderRunbook } from "../dist/recovery-doc.js";
 import { AUTH_DDL, SETUP, sql, startPostgres } from "./auth-fixtures.js";
 
 const x = promisify(execFile);
@@ -82,6 +82,16 @@ test("RECOVERY.md never puts an object name into a shell command unless it is a 
   assert.ok(doc.includes("backupdrill restore \\"), "the CLI restore recipe is there");
   assert.match(doc, /backupdrill restore --status/);
   assert.match(doc, /backupdrill restore --finish --confirm-target <target-ref>/);
+});
+
+test("the Auth CLI section names 2.14.1 as the minimum for every source, like the hosted download script", () => {
+  const manifest = { ...baseManifest(), auth: includedAuth() };
+  const bucket = renderRecoveryDoc(manifest, { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
+  const download = renderRunbook(manifest, { snapshot: "s", projectName: "p", source: { kind: "download" } });
+  for (const doc of [bucket, download]) {
+    assert.match(doc, /`backupdrill restore` 2\.14\.1 and newer does step 4 for you/);
+    assert.doesNotMatch(doc, /2\.1[02]\.0 and newer/);
+  }
 });
 
 test("names from the catalog are shown safely: control characters escaped, Markdown never interpreted", () => {
