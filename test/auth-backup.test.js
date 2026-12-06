@@ -159,8 +159,11 @@ test("RECOVERY.md: an Auth backup skipped for a non-plain schema name doesn't cl
       ctx
     ),
   ]) {
-    assert.match(inDump, /this snapshot has no separate `auth.dump`\. The schema list selected `auth`, so the database dump may hold them\. Before restoring Auth users, run `pg_restore --list dump.pgcustom` and look for `TABLE DATA` entries for `auth.users` and `auth.identities`\./);
-    assert.match(inDump, /## Not covered — plan for these separately\n\nSecret values, Edge Function code and most platform settings are \*\*NOT in this\nsnapshot\*\*\. After restoring, reconfigure them by hand\.\n\n/);
+    assert.match(inDump, /this snapshot has no separate `auth.dump`\. The schema list selected `auth`, so the database dump may hold them\. To check, run `pg_restore --list dump.pgcustom` and look for `TABLE DATA` entries for `auth.users` and `auth.identities`\./);
+    assert.match(inDump, /## Not covered — plan for these separately\n\nSupabase \*\*Auth settings \(sign-in providers, SMTP, redirect URLs, email templates\),\nStorage access policies, secret values, Edge Function code and most platform settings are\nNOT in this snapshot\*\*\. After restoring, reconfigure them by hand\.\n\n/);
+    // 主 dump 带 auth schema:新项目自带 auth,手动和 CLI 都恢复不了,只给联系方式,不给会失败的命令
+    assert.match(inDump, /Email support@backupdrill\.com/);
+    assert.doesNotMatch(inDump, /--single-transaction|backupdrill restore \\/);
     assert.doesNotMatch(inDump, /Auth users\/sessions/);
     assert.doesNotMatch(inDump, /the database dump contains/);
     assert.equal(inDump.match(/pg_restore --list dump.pgcustom/g).length, 1, "one check, not two");
@@ -874,9 +877,19 @@ test("authRecoveryText: the Drive runbook gets the same Auth steps, naming files
   assert.match(folder.contentsLine, /^- \*\*Supabase Auth users\*\*: `auth\.dump` in this folder\n/);
   assert.match(folder.included.restoreSteps, /^3\. Download `dump\.pgcustom` and `auth\.dump` from this\n   Google Drive folder, then verify them:/);
   assert.match(bucket.included.restoreSteps, /^3\. Download `backupdrill\/p\/s\/dump\.pgcustom` and `backupdrill\/p\/s\/auth\.dump` from this\n   bucket,/);
-  // 下载那一句之后逐字相同:单事务脚本、空目标检查、清理待处理链接只有一份
-  const afterDownload = (text) => text.slice(text.indexOf("\n\n"));
+  // 下载那一句之后逐字相同:单事务脚本、空目标检查、清理待处理链接只有一份。唯一的不同是孤儿外键那句的去处:
+  // Drive 用户用不了 CLI,指向 support;桶的用户指向 backupdrill restore
+  const afterDownload = (text) =>
+    text
+      .slice(text.indexOf("\n\n"))
+      .replace("email support@backupdrill.com with the snapshot time and the constraint name from the error.", "<orphan-hint>")
+      .replace(
+        "`backupdrill restore` can add such a key as `NOT VALID` instead when the snapshot has both tables and their data, except keys involving partitioned tables, extension tables or generated columns, and keys it can't match to the archive's list.",
+        "<orphan-hint>"
+      );
   assert.equal(afterDownload(folder.included.restoreSteps), afterDownload(bucket.included.restoreSteps));
+  assert.match(folder.included.restoreSteps, /email support@backupdrill\.com/);
+  assert.match(bucket.included.restoreSteps, /`backupdrill restore` can add such a key as `NOT VALID`/);
   assert.equal(folder.included.notCovered, bucket.included.notCovered);
   // S3 版手册里用的就是 bucket 这一份
   const doc = renderRecoveryDoc(manifest, { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
