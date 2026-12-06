@@ -6,19 +6,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
+import { connectCancellable } from "../auth-backup.js";
 import { drainOrExit, firstPsqlError, transactionOutcome, type TargetIdentity } from "../auth-restore.js";
 import { MAX_COPY_HEADER, parseCopyHeader, parseCreateSchemas, parseForeignKeys, unquoteIdent } from "../dump-sql.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "../interrupt.js";
 import { isDeferrableForeignKey, notValidStatement, tableKey } from "../orphaned-foreign-keys.js";
 import { credentialSafeDbArgs, firstRestoreError, libpqChildEnv, pgRestoreOutput, quoteIdent, urlSslModeOf, withoutRestrictWrapper } from "../restore-engine.js";
+import { guardArchiveTool } from "../pgbin.js";
 import { dumpUrlFor, isSupabaseHost } from "../supabase-ca.js";
 import { deleteBucketSql } from "./bucket-sql.js";
 import { parseDecimal } from "./digits.js";
-import type { Catalog, FileRef } from "./format.js";
+import { sourceByteaOutput, type Catalog, type FileRef } from "./format.js";
 import type { PlannedTable, RestorePlan } from "./plan.js";
 
 export interface ReplayInputs {
-  localPath(ref: { key: string; sha256: string | null }): Promise<string>;
+  /** signal:回放被取消或截止时触发,下载要随之中止 */
+  localPath(ref: { key: string; sha256: string | null }, signal?: AbortSignal): Promise<string>;
 }
 
 interface TocEntry {
@@ -27,18 +30,6 @@ interface TocEntry {
   oid: number;
   type: string;
   description: string;
-}
-
-/** 导出端记下的会话设置(worker readSettings:固定键序的 JSON)里的 bytea_output */
-export function sourceByteaOutput(sessionSettings: string): "hex" | "escape" {
-  let value: unknown;
-  try {
-    value = (JSON.parse(sessionSettings) as { byteaOutput?: unknown }).byteaOutput;
-  } catch {
-    value = undefined;
-  }
-  if (value !== "hex" && value !== "escape") throw new Error("the catalog does not record the source bytea_output");
-  return value;
 }
 
 /**
@@ -231,11 +222,14 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     if (value !== "") lines.push(`${key}=${value}`);
   }
   await writeFile(serviceFile, lines.join("\n") + "\n", { mode: 0o600 });
+  const childEnv = libpqChildEnv({ ...env, PGSERVICE: service, PGSERVICEFILE: serviceFile, PGCLIENTENCODING: "UTF8" }, process.env, {
+    supabaseHost: isSupabaseHost(databaseUrl), urlSslMode: urlSslModeOf(url),
+  });
+  // 回放的 SQL 来自客户桶里的归档:和其他恢复路径一样,没有 2026 年安全修复的 psql 不启动
+  await guardArchiveTool("psql", bin, childEnv);
   throwIfInterrupted();
   const child = spawn(bin, ["-v", "ON_ERROR_STOP=1", "-X", "-q", "-A", "-t", "-w"], {
-    env: libpqChildEnv({ ...env, PGSERVICE: service, PGSERVICEFILE: serviceFile, PGCLIENTENCODING: "UTF8" }, process.env, {
-      supabaseHost: isSupabaseHost(databaseUrl), urlSslMode: urlSslModeOf(url),
-    }),
+    env: childEnv,
     stdio: ["pipe", "pipe", "pipe"],
   });
   const controller = new AbortController();
@@ -247,6 +241,8 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
   const restrictKey = randomUUID().replace(/-/g, "") + randomUUID().replace(/-/g, "");
   let reply: ((value: string | undefined) => void) | undefined;
   let inputFailed = false;
+  // 以标记开头、却超过上限的回复:不能静默丢掉(等回复的那一步会一直挂着),让当前查询直接失败
+  let oversized = false;
   const closed = childResult(child).then((result) => {
     controller.abort();
     reply?.(undefined);
@@ -261,7 +257,15 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     for (let newline = chunk.indexOf("\n"); newline !== -1; newline = chunk.indexOf("\n", start)) {
       if (!skipping) {
         const line = pending + chunk.slice(start, newline);
-        if (line.startsWith(marker)) reply?.(line.slice(marker.length));
+        if (line.startsWith(marker)) {
+          // 整行在这一块里收齐时也按上限算
+          if (line.length > MAX_REPLY_CHARS) {
+            oversized = true;
+            reply?.(undefined);
+          } else {
+            reply?.(line.slice(marker.length));
+          }
+        }
       }
       pending = "";
       skipping = false;
@@ -270,7 +274,12 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     if (skipping) return;
     pending += chunk.slice(start);
     const head = pending.slice(0, marker.length);
-    if (!marker.startsWith(head) || pending.length > MAX_REPLY_CHARS) {
+    const isReply = marker.startsWith(head);
+    if (!isReply || pending.length > MAX_REPLY_CHARS) {
+      if (isReply && pending.length >= marker.length) {
+        oversized = true;
+        reply?.(undefined);
+      }
       pending = "";
       skipping = true;
     }
@@ -291,6 +300,7 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     try {
       await send(sql);
       const value = await received;
+      if (oversized) throw new Error(`a query reply is larger than ${MAX_REPLY_CHARS} characters`);
       if (value === undefined) throw await psqlError();
       return value;
     } finally {
@@ -305,6 +315,59 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
     query: (sql: string) => exchange(`\nselect '${marker}' || (${sql})::text;\n`),
   };
 }
+
+/** 回放会话在服务器上的身份:pid 会被重用,配上会话开始时间(微秒)才认得准 */
+interface ServerSession { pid: number; startedUs: string }
+
+/** 取消后等服务器结束回放会话的时间:先取消当前语句,等不到再强制断开 */
+const CANCEL_WAIT_MS = 5_000;
+const TERMINATE_WAIT_MS = 5_000;
+
+/**
+ * 结束本地 psql 不等于服务器上的会话结束了:后端可能还在执行一条长语句、等锁,并一直拿着锁,
+ * 直到它下次读写客户端连接才发现客户端已经走了。另开一条连接,先 pg_cancel_backend(当前语句失败、事务回滚,
+ * 随后读到连接已断开就退出),等不到就 pg_terminate_backend。只动开事务时记下的那个会话(pid + 开始时间)。
+ */
+async function endServerSession(databaseUrl: string, session: ServerSession, identity: TargetIdentity | undefined): Promise<void> {
+  const giveUp = AbortSignal.timeout(CANCEL_WAIT_MS + TERMINATE_WAIT_MS + 25_000);
+  let client;
+  try {
+    client = await connectCancellable(databaseUrl, giveUp);
+  } catch {
+    return;
+  }
+  try {
+    if (identity) {
+      const { rows: [row] } = await client.query<{ oid: string }>("select oid::text from pg_database where datname = current_database()");
+      if (row.oid !== identity.databaseOid) return;
+    }
+    const ours = `pid = $1 and (extract(epoch from backend_start) * 1000000)::int8::text = $2`;
+    const alive = async () =>
+      (await client!.query<{ alive: boolean }>(`select exists (select from pg_stat_activity where ${ours}) as alive`,
+        [session.pid, session.startedUs])).rows[0].alive;
+    const waitGone = async (ms: number) => {
+      const until = Date.now() + ms;
+      while (await alive()) {
+        if (Date.now() >= until || giveUp.aborted) return false;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      return true;
+    };
+    if (!await alive()) return;
+    await client.query(`select pg_cancel_backend(pid) from pg_stat_activity where ${ours}`, [session.pid, session.startedUs]);
+    if (await waitGone(CANCEL_WAIT_MS)) return;
+    // 工件里的 SQL 可以接住取消(异常块里的 query_canceled),只能强制断开
+    await client.query(`select pg_terminate_backend(pid) from pg_stat_activity where ${ours}`, [session.pid, session.startedUs]);
+    await waitGone(TERMINATE_WAIT_MS);
+  } catch {
+    // 尽力而为:查不到、连不上时由服务器自己发现客户端已断开
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+/** 回放读进内存的结构脚本和目录的上限(字符):归档来自客户的桶,不可信 */
+const REPLAY_OUTPUT_LIMIT = 64 * 1024 * 1024;
 
 const qualified = (schema: string, name: string) => `${quoteIdent(schema)}.${quoteIdent(name)}`;
 const columnList = (columns: string[]) => columns.map(quoteIdent).join(", ");
@@ -352,9 +415,9 @@ export async function replayChain(opts: {
 }): Promise<{ tablesLoaded: number; rowsReplayed: number }> {
   // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
   const byteaOutput = sourceByteaOutput(opts.targetCatalog.sessionSettings);
-  const catalogByOid = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
+  const catalog = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
   for (const { oid, replay } of opts.plan.tables) {
-    const table = catalogByOid.get(oid);
+    const table = catalog.get(oid);
     if (!table) throw new Error(`OID ${oid} is missing from the target catalog`);
     if (!replay.length) continue;
     if (!table.pkColumns?.length || !table.bucketing || table.pkHasGenerated) {
@@ -379,7 +442,7 @@ export async function replayChain(opts: {
     const listPath = join(dir, "restore.list");
     const listFile = (entries: TocEntry[]) => writeFile(listPath, entries.map((entry) => entry.line).join("\n") + "\n");
     const offline = async (args: string[]) => {
-      const result = await pgRestoreOutput(opts.pgRestoreBin, args, { signal });
+      const result = await pgRestoreOutput(opts.pgRestoreBin, args, { signal, limit: REPLAY_OUTPUT_LIMIT });
       if (result.code !== 0) throw new Error(`pg_restore exited (${result.code ?? "signal"}): ${firstRestoreError(result.stderr)}`);
       return result.stdout;
     };
@@ -399,12 +462,13 @@ export async function replayChain(opts: {
         await barrier();
         return result;
       } catch (error) {
-        const why = signal.aborted ? await psql.psqlError() : error;
-        throw new Error(`${name}: ${(why as Error).message}`);
+        // 调用方叫停时报它给的原因(截止、取消),不只说 psql 退出了
+        const why = opts.signal?.aborted ? opts.signal.reason : signal.aborted ? await psql.psqlError() : error;
+        throw new Error(`${name}: ${why instanceof Error ? why.message : String(why)}`);
       }
     }
     async function gzipCopy(ref: FileRef, table: string, columns: string[]): Promise<void> {
-      const path = await opts.inputs.localPath(ref);
+      const path = await opts.inputs.localPath(ref, signal);
       await send(copyFrom(table, columns));
       await pipeline(createReadStream(path), createGunzip(), (data) => copyPayload(data, send, false), { signal });
       await send(COPY_END);
@@ -412,9 +476,12 @@ export async function replayChain(opts: {
 
     async function baselineCopy(path: string, entry: TocEntry, start: Extract<PlannedTable["start"], { kind: "base" }>, target: string): Promise<void> {
       await listFile([entry]);
+      const env = libpqChildEnv();
+      // 基线归档来自客户的桶:没有安全修复的 pg_restore 不启动(和 pgRestoreOutput 同一道检查)
+      await guardArchiveTool("pg_restore", opts.pgRestoreBin, env);
       throwIfInterrupted();
       const gen = spawn(opts.pgRestoreBin, ["-a", "-L", listPath, "-f", "-", "--", path], {
-        stdio: ["ignore", "pipe", "pipe"], env: libpqChildEnv(),
+        stdio: ["ignore", "pipe", "pipe"], env,
       });
       const result = childResult(gen);
       const stop = () => { gen.kill("SIGTERM"); };
@@ -441,15 +508,20 @@ export async function replayChain(opts: {
       await send(COPY_END);
     }
 
-    const catalog = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
     let tablesLoaded = 0;
     let rowsReplayed = 0;
     let xid: string | undefined;
     let identity: TargetIdentity | undefined;
+    let session: ServerSession | undefined;
     let commitSent = false;
     try {
       const target = await step("opening the replay transaction", async () => {
-        await send("BEGIN;\nSET LOCAL search_path = pg_catalog;\nSET client_encoding = 'UTF8';\n");
+        // 17+ 的目标:角色或库设了非零的 transaction_timeout 时,长回放会在 pg_restore 脚本把它设回 0 之前就被杀掉;
+        // 开事务前就设成 0(17 以前没有这个参数,WHERE 不成立时 set_config 不会执行)
+        await send("SELECT pg_catalog.set_config('transaction_timeout', '0', false) WHERE pg_catalog.current_setting('server_version_num')::int >= 170000;\n" +
+          "BEGIN;\nSET LOCAL search_path = pg_catalog;\nSET client_encoding = 'UTF8';\n" +
+          // 这张临时表的 OID 是开事务这一刻分配的:之后本事务建的序列 OID 都比它大,此前分配的(包括别的事务建了还没提交的)都比它小
+          "CREATE TEMP TABLE pg_temp._bd_oid_floor () ON COMMIT DROP;\n");
         const info = JSON.parse(await query(`select json_build_object(
           'databaseOid', (select oid::text from pg_database where datname = current_database()),
           'systemIdentifier', case when has_function_privilege('pg_control_system()', 'EXECUTE')
@@ -457,10 +529,15 @@ export async function replayChain(opts: {
           'version', current_setting('server_version_num')::int, 'encoding', current_setting('server_encoding'),
           'schemas', array(select nspname from pg_namespace),
           'views', array(select oid::int8 from pg_class where relkind = 'm'),
-          'sequences', array(select oid::int8 from pg_class where relkind = 'S'))`)) as TargetIdentity & {
-          version: number; encoding: string; schemas: string[]; views: number[]; sequences: number[];
+          'sequences', array(select oid::int8 from pg_class where relkind = 'S'),
+          'oidFloor', 'pg_temp._bd_oid_floor'::regclass::oid::int8,
+          'session', json_build_object('pid', pg_backend_pid(), 'startedUs',
+            (select (extract(epoch from backend_start) * 1000000)::int8::text from pg_stat_activity where pid = pg_backend_pid())))`)) as TargetIdentity & {
+          version: number; encoding: string; schemas: string[]; views: number[]; sequences: number[]; oidFloor: number;
+          session: { pid: number; startedUs: string | null };
         };
         identity = { databaseOid: info.databaseOid, systemIdentifier: info.systemIdentifier };
+        if (info.session.startedUs !== null) session = { pid: info.session.pid, startedUs: info.session.startedUs };
         olderTarget = info.version < 170000;
         if (Math.floor(info.version / 10000) !== Math.floor(opts.targetCatalog.serverVersionNum / 10000)) {
           throw new Error("the target PostgreSQL major version differs from the source; restore the baseline instead");
@@ -469,7 +546,7 @@ export async function replayChain(opts: {
         return info;
       });
       const schema = await step("reading the target schema archive", async () => {
-        const path = await opts.inputs.localPath(opts.schemaRef);
+        const path = await opts.inputs.localPath(opts.schemaRef, signal);
         return { path, entries: await list(path), post: await list(path, ["--section=post-data"]) };
       });
 
@@ -557,7 +634,7 @@ END $bd$;
             return;
           }
           if (!base) {
-            const path = await opts.inputs.localPath(opts.baseDumpRef);
+            const path = await opts.inputs.localPath(opts.baseDumpRef, signal);
             const byOid = new Map<number, TocEntry[]>();
             for (const entry of await list(path)) {
               if (entry.type !== "TABLE DATA") continue;
@@ -654,16 +731,21 @@ END $bd$;
         await send(await ddl(schema.path, constraintComments));
       });
       await step("restoring sequences", async () => {
-        const path = await opts.inputs.localPath(opts.sequencesRef);
+        const path = await opts.inputs.localPath(opts.sequencesRef, signal);
         // 序列文件来自客户的桶:不把原文送进 psql,解析成 (序列名, bigint, bool) 后自己生成语句,格式不符就中止
         const records = parseSequenceFile(await readFile(path, "utf8"));
-        // setval 不随回滚撤销:只许设置这次回放自己建出来的序列(pg_class 行由本事务写入),目标库原有的序列一个都不碰
+        // setval 不随回滚撤销:只许设置这次回放自己建出来的序列(pg_class 行由本事务写入),目标库原有的序列一个都不碰。
+        // 回放目标必须独占(托管恢复的目标是新的空项目,演练沙箱每次一个):回放期间别的会话新建、又被工件改过目录行的序列,
+        // 这里分不出来
         if (records.length) {
           const names = records.map(({ qualified }) => `${literal(qualified)}::pg_catalog.regclass`).join(", ");
-          // 开事务时记下的既有序列在本进程里,工件里的 SQL 改不到;既有序列的目录行在回放中被改过(比如 GRANT)也照样排除
+          // 开事务时记下的既有序列和 OID 下限在本进程里,工件里的 SQL 改不到:既有序列的目录行在回放中被改过(比如 GRANT)
+          // 照样排除;开事务时别的事务已经建了、还没提交(所以不在清单里)的序列,OID 比下限小,也排除
+          // (OID 计数器回绕时本次新建的序列也可能比下限小:那就拒绝,不会放过)
           const outside = await query(`select count(*) from unnest(ARRAY[${names}]) r(oid)
             left join pg_catalog.pg_class c on c.oid = r.oid and c.relkind = 'S'
               and c.xmin = pg_catalog.xid(pg_catalog.pg_current_xact_id())
+              and c.oid::int8 > ${target.oidFloor}
               and not (c.oid = any (${literal(`{${target.sequences.join(",")}}`)}::pg_catalog.oid[]))
             where c.oid is null`);
           if (outside !== "0") throw new Error("sequences.sql names a sequence that this replay did not create");
@@ -695,6 +777,8 @@ END $bd$;
       psql.child.kill("SIGTERM");
       psql.child.stdin.end();
       await psql.closed;
+      // 服务器上的会话可能还在执行、还拿着锁:另开连接结束它。已经发出 COMMIT 时不动它,只查提交结果
+      if (!commitSent && session) await endServerSession(opts.databaseUrl, session, identity);
       if (commitSent && xid) {
         const outcome = await transactionOutcome(opts.databaseUrl, xid, { identity });
         if (outcome === "committed") return { tablesLoaded, rowsReplayed };

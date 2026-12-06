@@ -138,7 +138,7 @@ function makeChain(length, {
     return catalogs.get(ref.key);
   };
   return {
-    manifests, texts, statusReads, catalogReads, manifestReads, src, keyAt, descriptor: locate(descriptorKey),
+    manifests, texts, statusReads, catalogReads, manifestReads, src, keyAt, catalogOf, descriptor: locate(descriptorKey),
     trusted: { prefix: binding.namespace.prefix, project: binding.namespace.project },
     plan: (targetSha = parent.manifestSha256, trusted = { prefix: binding.namespace.prefix, project: binding.namespace.project }) =>
       planRestore(src, parent.manifestKey, targetSha, catalogOf, trusted),
@@ -490,10 +490,19 @@ test("a v3 Storage location must be the target point's own directory", async () 
   };
   // 目标点自己的发布目录
   assert.equal((await makeChain(3, { changeManifest: storageAt(`${root}/point-2`) }).plan()).chain.length, 3);
-  // staging 里的目标:它已提交的 staging 目录,或它将来的发布目录
+  // staging 里的目标也记发布目录:同一份 manifest 发布前后都规划得通;记 staging 目录的拒绝
   const staged = "2026-01-02T00-00-00-000Z";
-  for (const base of [`${root}/.incr/staging/${staged}-attempt-1/${staged}`, `${root}/${staged}`]) {
-    assert.equal((await makeChain(3, { staging: true, changeManifest: storageAt(base) }).plan()).chain.length, 3, base);
+  assert.equal((await makeChain(3, { staging: true, changeManifest: storageAt(`${root}/${staged}`) }).plan()).chain.length, 3);
+  await refusal(makeChain(3, { staging: true, changeManifest: storageAt(`${root}/.incr/staging/${staged}-attempt-1/${staged}`) }).plan(),
+    "parent_mismatch", "storage is not in the target point's own directory");
+  // 同一份 manifest 字节:在 staging 里规划得通,原样发布到正式目录后也规划得通
+  const chain = makeChain(3, { staging: true, changeManifest: storageAt(`${root}/${staged}`) });
+  const stagedKey = chain.keyAt(2);
+  const text = chain.texts.get(stagedKey);
+  const publishedKey = `${root}/${staged}/manifest.json`;
+  chain.texts.set(publishedKey, text);
+  for (const key of [stagedKey, publishedKey]) {
+    assert.equal((await planRestore(chain.src, key, sha(text), chain.catalogOf, chain.trusted)).chain.length, 3, key);
   }
   // 同一项目里别的点、项目目录本身、别的项目:都拒绝
   for (const base of [`${root}/point-1`, root, `${root}/point-2/storage`, "example/other/point-2"]) {

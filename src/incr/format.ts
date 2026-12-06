@@ -394,20 +394,30 @@ export function parseCatalog(json: string): Catalog {
   return readJson(json, "catalog.json.gz", checkCatalog);
 }
 
+/** 导出端记下的会话设置(worker readSettings:固定键序的 JSON 对象文本)里的 bytea_output;解析目录和回放共用 */
+export function sourceByteaOutput(sessionSettings: string): "hex" | "escape" {
+  let settings: unknown;
+  try {
+    settings = JSON.parse(sessionSettings);
+  } catch {
+    settings = null;
+  }
+  const value = settings !== null && typeof settings === "object" && !Array.isArray(settings)
+    ? (settings as Record<string, unknown>).byteaOutput : undefined;
+  if (value !== "hex" && value !== "escape") throw new Error("the catalog does not record the source bytea_output");
+  return value;
+}
+
 function checkCatalog(c: Record<string, unknown>): Catalog {
   requireName(c.timezone, "timezone");
   requireName(c.lcMonetary, "lcMonetary");
   requireName(c.sessionSettings, "sessionSettings");
-  // worker readSettings 的格式:固定键序的 JSON 对象文本。回放要从里面取 bytea_output,坏目录在解析时就拒绝
-  let settings: unknown;
+  // 回放要从里面取 bytea_output,坏目录在解析时就拒绝
   try {
-    settings = JSON.parse(c.sessionSettings);
+    sourceByteaOutput(c.sessionSettings);
   } catch {
-    settings = null;
+    malformed("sessionSettings", "a settings object with byteaOutput hex or escape");
   }
-  const byteaOutput = settings !== null && typeof settings === "object" && !Array.isArray(settings)
-    ? (settings as Record<string, unknown>).byteaOutput : undefined;
-  if (byteaOutput !== "hex" && byteaOutput !== "escape") malformed("sessionSettings", "a settings object with byteaOutput hex or escape");
   requireName(c.datcollate, "datcollate");
   requireName(c.datctype, "datctype");
   requireCount(c.serverVersionNum, "serverVersionNum");

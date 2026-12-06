@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { deleteBucketSql, parseCatalog, planRestore, replayChain } from "../dist/lib.js";
 import { extractCopyData, parseSequenceFile, parseTocLine } from "../dist/incr/replay.js";
-import { quoteIdent } from "../dist/restore-engine.js";
+import { pgRestoreOutput, quoteIdent } from "../dist/restore-engine.js";
 
 test("删除桶 SQL 与 worker 的文本契约一致", () => {
   assert.equal(deleteBucketSql(['t."id"'], { kind: "int_shift20" }), '((t."id")::bigint >> 20)');
@@ -407,13 +407,98 @@ process.exitCode = restored.status;
       assert.deepEqual(await replayChain({ ...opts, pgRestoreBin, commit: false }), { tablesLoaded: 8, rowsReplayed: 12 });
       await assertNoSideEffects();
     });
-    await t.test("调用方的截止时间到了就结束 psql,整笔回滚", async () => {
-      // 工件里的 SQL 可以先把 statement_timeout 关掉,服务端的超时管不住;只能由调用方结束会话
+    // 服务器上除了查询用的这一条,目标库里没有别的会话,也没有谁拿着锁
+    const assertNoServerSession = async () => {
+      assert.equal((await sql(target, `SELECT count(*) FROM pg_stat_activity
+        WHERE datname = current_database() AND pid <> pg_backend_pid()`)).trim(), "0", "a replay session is still on the server");
+      assert.equal((await sql(target, `SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+        WHERE d.datname = current_database() AND l.pid <> pg_backend_pid()`)).trim(), "0", "a replay session still holds locks");
+    };
+    await t.test("调用方的截止时间到了就结束 psql 和服务器上的会话,整笔回滚", async () => {
+      // 工件里的 SQL 可以先把 statement_timeout 关掉,服务端的超时管不住;只能由调用方结束会话。
+      // 只结束本地 psql 不够:服务器上的后端还会把 pg_sleep 睡完、一直拿着锁
       const pgRestoreBin = await evilRestore("pg-restore-sleep", "SET statement_timeout = 0; SELECT pg_sleep(60);");
       const started = Date.now();
-      await assert.rejects(replayChain({ ...opts, pgRestoreBin, signal: AbortSignal.timeout(1500) }), /restoring pre-data/);
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin, signal: AbortSignal.timeout(1500) }), /restoring pre-data: .*timeout/i);
       assert.ok(Date.now() - started < 20_000, "the replay must stop soon after the deadline");
+      await assertNoServerSession();
       await assert.rejects(replayChain({ ...opts, signal: AbortSignal.abort() }), /abort/i);
+      await assertNoSideEffects();
+    });
+    await t.test("工件接住取消请求时,服务器上的会话被强制断开", async () => {
+      // 异常块里接住 query_canceled 的循环:pg_cancel_backend 结束不了它,只能 pg_terminate_backend
+      const pgRestoreBin = await evilRestore("pg-restore-swallow-cancel", "SET statement_timeout = 0; " +
+        "DO $evil$ BEGIN LOOP BEGIN PERFORM pg_sleep(60); EXCEPTION WHEN query_canceled THEN NULL; END; END LOOP; END $evil$;");
+      const started = Date.now();
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin, signal: AbortSignal.timeout(1500) }), /restoring pre-data/);
+      assert.ok(Date.now() - started < 30_000, "the replay must stop soon after the deadline");
+      await assertNoServerSession();
+      await assertNoSideEffects();
+    });
+    await t.test("下载工件时收到调用方的取消信号,挂住的下载随之结束", async () => {
+      let received;
+      const inputs = {
+        localPath(ref, signal) {
+          if (ref.key !== opts.schemaRef.key) return opts.inputs.localPath(ref, signal);
+          received = signal;
+          return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+        },
+      };
+      const started = Date.now();
+      await assert.rejects(replayChain({ ...opts, inputs, signal: AbortSignal.timeout(1500) }), /reading the target schema archive: .*timeout/i);
+      assert.ok(received instanceof AbortSignal, "the download gets the replay's signal");
+      assert.ok(Date.now() - started < 20_000, "the hung download must end soon after the deadline");
+      await assertNoServerSession();
+      await assertNoSideEffects();
+    });
+    await t.test("回放读归档输出时按回放自己的上限,超了就拒绝", async () => {
+      const path = await opts.inputs.localPath(opts.schemaRef);
+      await assert.rejects(pgRestoreOutput(pgRestore, ["-l", "--", path], { limit: 10 }), /larger than 10 characters/);
+      assert.equal((await pgRestoreOutput(pgRestore, ["-l", "--", path])).code, 0);
+    });
+    await t.test("开事务前别的事务建了、回放期间才提交的序列,被工件改过目录行也不许 setval", async () => {
+      await sql(target, "CREATE SCHEMA keep");
+      // 回放开事务之前,另一个会话建了序列但还没提交:回放开事务时看不到它
+      const other = execFile(psql, ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-d", target], options);
+      other.stdin.write("BEGIN;\nCREATE SEQUENCE keep.inflight;\nSELECT setval('keep.inflight', 5);\n");
+      const otherDone = new Promise((resolve) => other.on("close", resolve));
+      for (let attempt = 0; (await sql(target, "SELECT count(*) FROM pg_locks WHERE locktype = 'relation' AND mode = 'AccessExclusiveLock' AND NOT pid = pg_backend_pid()")).trim() === "0"; attempt++) {
+        assert.ok(attempt < 100, "the other session never created its sequence");
+        await delay(100);
+      }
+      const ready = join(dir, "inflight-ready");
+      const go = join(dir, "inflight-go");
+      // 生成 pre-data 时(回放已经开了事务)停下,等那个会话提交后,在结构快照里改那条序列的目录行
+      const wrapper = join(dir, "pg-restore-inflight.mjs");
+      await writeFile(wrapper, `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--section=pre-data")) {
+  writeFileSync(${JSON.stringify(ready)}, "");
+  while (!existsSync(${JSON.stringify(go)})) await new Promise((resolve) => setTimeout(resolve, 50));
+}
+const restored = spawnSync(${JSON.stringify(pgRestore)}, args, { encoding: "utf8", maxBuffer: 1 << 30 });
+let out = restored.stdout;
+if (args.includes("--section=pre-data")) out = out.replace(/^\\\\unrestrict \\S+$/m, (line) => "GRANT SELECT ON SEQUENCE keep.inflight TO PUBLIC;\\n" + line);
+process.stdout.write(out);
+process.stderr.write(restored.stderr);
+process.exitCode = restored.status;
+`, { mode: 0o700 });
+      try {
+        const sequencesRef = await save(`${root}/point-1/evil-sequences-5.sql`, "SELECT pg_catalog.setval('keep.inflight', 999, true);\n");
+        const replay = replayChain({ ...opts, pgRestoreBin: wrapper, sequencesRef, commit: false });
+        replay.catch(() => {});
+        while (!existsSync(ready)) await delay(50);
+        other.stdin.end("COMMIT;\n");
+        await otherDone;
+        await writeFile(go, "");
+        await assert.rejects(replay, /restoring sequences: sequences\.sql names a sequence that this replay did not create/);
+        assert.equal((await sql(target, "SELECT last_value FROM keep.inflight")).trim(), "5");
+      } finally {
+        other.kill();
+        await sql(target, "DROP SCHEMA keep CASCADE");
+      }
       await assertNoSideEffects();
     });
     await t.test("恶意结构快照:pg_restore 输出里夹带 \\! 元命令时被 \\restrict 拦下并中止", async () => {
@@ -514,10 +599,58 @@ test("SET transaction_timeout from a newer pg_restore is dropped so older target
 });
 
 test("回放按源库记下的 bytea_output 计算删除桶,设置缺失就拒绝", async () => {
-  const { sourceByteaOutput } = await import("../dist/incr/replay.js");
+  const { sourceByteaOutput } = await import("../dist/incr/format.js");
   assert.equal(sourceByteaOutput(JSON.stringify({ timezone: "UTC", byteaOutput: "escape" })), "escape");
   assert.equal(sourceByteaOutput(JSON.stringify({ byteaOutput: "hex" })), "hex");
   for (const bad of ["ISO, MDY,postgres,UTF8", "{}", JSON.stringify({ byteaOutput: "hex'; drop" })]) {
     assert.throws(() => sourceByteaOutput(bad), /bytea_output/);
+  }
+});
+
+test("计划里有按列哈希(.big)的点时,连库和下载之前就拒绝", async () => {
+  const calls = [];
+  const targetCatalog = {
+    sessionSettings: JSON.stringify({ byteaOutput: "hex" }),
+    tables: [{ oid: 1, schema: "public", name: "items", pkColumns: ["id"], bucketing: { kind: "int_shift20" }, pkHasGenerated: false }],
+  };
+  const plan = { tables: [{ oid: 1, start: { kind: "base", point: "p0" }, replay: [{ point: "p1", big: { key: "k", sha256: "a".repeat(64) } }] }] };
+  const ref = { key: "x", sha256: "a".repeat(64) };
+  await assert.rejects(replayChain({
+    plan, targetCatalog, inputs: { localPath: async (r) => { calls.push(r); throw new Error("downloaded"); } },
+    schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
+    pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false,
+  }), /column-hash \(\.big\) files are not supported/);
+  assert.deepEqual(calls, []);
+});
+
+test("以标记开头却超过上限的查询回复让这一步直接失败,不会一直等", { timeout: 30_000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "backupdrill-replay-oversize-"));
+  try {
+    // 假 psql:报一个有安全修复的版本;第一条带标记的查询回一行超长的回复,然后一直等着(不退出)
+    const fake = join(dir, "psql.mjs");
+    await writeFile(fake, `#!/usr/bin/env node
+if (process.argv.includes("--version")) { console.log("psql (PostgreSQL) 17.12"); process.exit(0); }
+let input = "";
+let answered = false;
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  input += chunk;
+  const match = /select '(backupdrill-[0-9a-f-]+:)' \\|\\| \\(/.exec(input);
+  if (match && !answered) {
+    answered = true;
+    process.stdout.write(match[1] + "x".repeat(64 * 1024 * 1024 + 16) + "\\n");
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`, { mode: 0o700 });
+    const ref = { key: "x", sha256: "a".repeat(64) };
+    await assert.rejects(replayChain({
+      plan: { tables: [] }, targetCatalog: { sessionSettings: JSON.stringify({ byteaOutput: "hex" }), tables: [] },
+      inputs: { localPath: async () => { throw new Error("not reached"); } },
+      schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
+      pgRestoreBin: "/nonexistent/pg_restore", psqlBin: fake, commit: false,
+    }), /opening the replay transaction: a query reply is larger than \d+ characters/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

@@ -9,7 +9,7 @@ import pg from "pg";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { Readable } from "node:stream";
 import { runBackup } from "../dist/backup.js";
 import { sql, startPostgres } from "./auth-fixtures.js";
 
@@ -142,7 +142,8 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
 
 test("a tap that falls behind is cut off on its own; the dump keeps flowing", async () => {
   const { feedTap, TAP_BUFFER_LIMIT } = await import("../dist/backup.js");
-  const tap = new PassThrough();
+  const copy = () => new Readable({ read() {} });
+  const tap = copy();
   const failed = new Promise((resolve) => tap.on("error", resolve));
   const chunk = Buffer.alloc(1024 * 1024);
   for (let written = 0; written <= TAP_BUFFER_LIMIT + 2 * chunk.length; written += chunk.length) feedTap(tap, chunk);
@@ -150,11 +151,27 @@ test("a tap that falls behind is cut off on its own; the dump keeps flowing", as
   assert.ok(tap.destroyed);
   feedTap(tap, chunk); // 断开之后再喂也不抛错
 
-  // 最后一块就越界时也要断开:写进去之后再算积压,不等下一块
-  const last = new PassThrough();
+  // 积压正好等于上限时不断开,多 1 字节就断开:每个字节只算一次
+  const exact = copy();
+  exact.on("error", () => {});
+  feedTap(exact, Buffer.alloc(TAP_BUFFER_LIMIT));
+  assert.ok(!exact.destroyed);
+  feedTap(exact, Buffer.alloc(1));
+  assert.ok(exact.destroyed);
+
+  // 最后一块就越界时也要断开:放进去之后再算积压,不等下一块
+  const last = copy();
   last.on("error", () => {});
   feedTap(last, Buffer.alloc(TAP_BUFFER_LIMIT + 1));
   assert.ok(last.destroyed);
+
+  // 读走的部分不算积压
+  const drained = copy();
+  drained.on("error", () => {});
+  feedTap(drained, Buffer.alloc(TAP_BUFFER_LIMIT));
+  drained.read(TAP_BUFFER_LIMIT);
+  feedTap(drained, Buffer.alloc(1024));
+  assert.ok(!drained.destroyed);
 });
 
 test("pgDumpConnection refuses URLs that would point pg_dump somewhere else", async () => {

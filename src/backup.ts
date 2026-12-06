@@ -1,6 +1,6 @@
 import { spawn, execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { PassThrough, Transform, type Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { promisify } from "node:util";
 import type { BackupConfig } from "./config.js";
 import { s3SnapshotStore, type DumpUpload, type SnapshotStore, type SnapshotWriter } from "./snapshot-store.js";
@@ -241,9 +241,10 @@ export interface IncrementalHooks {
 export const TAP_BUFFER_LIMIT = 64 * 1024 * 1024;
 
 /** 给一次主 dump 尝试开一个副本流;没有钩子时返回 undefined */
-function openTap(hooks: IncrementalHooks | undefined): PassThrough | undefined {
+function openTap(hooks: IncrementalHooks | undefined): Readable | undefined {
   if (!hooks?.tap) return undefined;
-  const copy = new PassThrough();
+  // 只有可读端的缓冲:积压就是还没被读走的字节数,每个字节只算一次(PassThrough 的两端缓冲会把同一块算两次)
+  const copy = new Readable({ read() {} });
   // 副本那一侧出错不能连累备份本身:错误只交给调用方自己的消费者
   copy.on("error", () => {});
   const fail = (error: unknown) => copy.destroy(error instanceof Error ? error : new Error(String(error)));
@@ -256,11 +257,11 @@ function openTap(hooks: IncrementalHooks | undefined): PassThrough | undefined {
   return copy;
 }
 
-/** 把一块主 dump 字节交给副本;写进去之后连同可读端的缓冲一起算积压,超限就只断开副本(最后一块也算) */
-export function feedTap(tap: PassThrough | undefined, chunk: Buffer): void {
+/** 把一块主 dump 字节交给副本;放进去之后按还没被读走的字节算积压,超限就只断开副本(最后一块也算) */
+export function feedTap(tap: Readable | undefined, chunk: Buffer): void {
   if (!tap || tap.destroyed) return;
-  tap.write(chunk);
-  if (tap.writableLength + tap.readableLength > TAP_BUFFER_LIMIT) {
+  tap.push(chunk);
+  if (tap.readableLength > TAP_BUFFER_LIMIT) {
     tap.destroy(new Error(`the incremental tap fell more than ${TAP_BUFFER_LIMIT} bytes behind the dump`));
   }
 }
@@ -314,7 +315,7 @@ async function streamPgDump(opts: {
    */
   rewrite?: (stdout: Readable) => Readable;
   /** 字节流副本(增量备份的在途解析用,见 IncrementalHooks.tap):成功才正常结束,失败带错结束 */
-  tap?: PassThrough;
+  tap?: Readable;
 }): Promise<{ bytes: number; sha256: string }> {
   const hash = createHash("sha256");
   let bytes = 0;
@@ -409,7 +410,7 @@ async function streamPgDump(opts: {
     const finished = Promise.all([dumpDone, upload.done]);
     finished.catch(() => {}); // 被叫停后它可能才失败,不能变成没人接的 rejection
     await Promise.race([finished, stopped]);
-    if (opts.tap && !opts.tap.destroyed) opts.tap.end();
+    if (opts.tap && !opts.tap.destroyed) opts.tap.push(null);
   } catch (error) {
     opts.tap?.destroy(error instanceof Error ? error : new Error(String(error)));
     dumpDone.catch(() => {}); // 没走到 Promise.all 时,被杀的 pg_dump 的退出也得有人接住
