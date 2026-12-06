@@ -396,30 +396,45 @@ test(
         const doc = renderRecoveryDoc(r.manifest, {
           snapshot: "snap", bucket: "b", region: "auto", prefix: "backupdrill", projectName: "runbook",
         });
-        // 第 4 步的两段 bash:先生成 restore.sql,再用一个事务执行
+        // 第 4 步的三段 bash:存证书、生成 restore.sql(会问目标库已有哪些 schema)、用一个事务执行
         const step4 = doc.slice(doc.indexOf("4. Restore the Auth users"));
         const blocks = [...step4.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
-        assert.equal(blocks.length >= 2, true, step4);
-        const dir = mkdtempSync(join(work, "runbook-"));
-        writeFileSync(join(dir, "dump.pgcustom"), r.files.get("dump.pgcustom"));
-        writeFileSync(join(dir, "auth.dump"), r.files.get("auth.dump"));
-        // 先拿一个坏掉的 auth.dump 试:任何一步失败都不能打印 complete
-        const broken = mkdtempSync(join(work, "runbook-broken-"));
-        writeFileSync(join(broken, "dump.pgcustom"), r.files.get("dump.pgcustom"));
-        writeFileSync(join(broken, "auth.dump"), r.files.get("auth.dump").subarray(0, 64));
-        const bad = await x("bash", ["-c", blocks[0]], { cwd: broken }).catch((e) => e);
-        assert.equal(/restore\.sql is complete/.test(bad.stdout ?? ""), false, "a failed generation must not say complete");
-        const generated = await x("bash", ["-c", blocks[0]], { cwd: dir });
-        assert.match(generated.stdout, /restore\.sql is complete/);
-
+        const certBlock = blocks.find((b) => b.includes("cat > supabase-ca.crt <<'PEM'"));
+        const generateBlock = blocks.find((b) => b.includes('echo "restore.sql is complete"'));
+        const restoreBlock = blocks.find((b) => b.includes("psql -X --single-transaction -v ON_ERROR_STOP=1"));
+        assert.ok(certBlock && generateBlock && restoreBlock, step4);
+        assert.ok(step4.indexOf(certBlock) < step4.indexOf(generateBlock), "证书在第一个连目标的块之前");
+        assert.doesNotMatch(generateBlock, /(?<!\/)database\.list/, "Auth 流程只用临时目录里的清单,不碰当前目录的 database.list");
+        assert.ok(generateBlock.includes('-L "$work/database.list"'));
         // 目标 = 一个新项目:平台建好的空 auth 两张表,public 是空的
         await sql(admin, "create database target");
         const targetUrl = `postgresql://postgres:pw@127.0.0.1:${port}/target`;
         await sql(targetUrl, AUTH_DDL);
-        const psqlLine = blocks[1].split("\n").find((l) => l.startsWith("psql "));
-        assert.match(psqlLine, /^psql -X --single-transaction -v ON_ERROR_STOP=1/);
-        const restoreOnce = () =>
-          x("psql", ["-X", "--single-transaction", "-v", "ON_ERROR_STOP=1", "--dbname", targetUrl, "-f", "restore.sql"], { cwd: dir });
+        // 照手册原样执行,只把连接串换成本地 Docker(本地没有 Supabase 的证书),隐藏输入换成空操作
+        const asWritten = (block, url) =>
+          block
+            .replace("IFS= read -rs PGPASSWORD || exit; export PGPASSWORD   # hidden prompt", "true")
+            .replaceAll("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt", url);
+        const dir = mkdtempSync(join(work, "runbook-"));
+        writeFileSync(join(dir, "dump.pgcustom"), r.files.get("dump.pgcustom"));
+        writeFileSync(join(dir, "auth.dump"), r.files.get("auth.dump"));
+        await x("bash", ["-c", certBlock], { cwd: dir });
+        assert.match(readFileSync(join(dir, "supabase-ca.crt"), "utf8"), /^-----BEGIN CERTIFICATE-----/);
+        // 先拿一个坏掉的 auth.dump 试:任何一步失败都不能打印 complete,也不留下 restore.sql
+        const broken = mkdtempSync(join(work, "runbook-broken-"));
+        writeFileSync(join(broken, "dump.pgcustom"), r.files.get("dump.pgcustom"));
+        writeFileSync(join(broken, "auth.dump"), r.files.get("auth.dump").subarray(0, 64));
+        const bad = await x("bash", ["-c", asWritten(generateBlock, targetUrl)], { cwd: broken }).catch((e) => e);
+        assert.equal(/restore\.sql is complete/.test(bad.stdout ?? ""), false, "a failed generation must not say complete");
+        assert.equal(existsSync(join(broken, "restore.sql")), false, "a failed generation leaves no restore.sql");
+        const generated = await x("bash", ["-c", asWritten(generateBlock, targetUrl)], { cwd: dir });
+        assert.match(generated.stdout, /restore\.sql is complete/);
+
+        const restoreOnce = async () => {
+          const run = await x("bash", ["-c", asWritten(restoreBlock, targetUrl)], { cwd: dir });
+          if (!/restore committed/.test(run.stdout)) throw new Error(run.stderr);
+          return run;
+        };
         await restoreOnce();
 
         const after = await sql(
