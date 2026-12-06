@@ -108,6 +108,40 @@ test("本机工具检查:pg_restore 或 psql 没有修复就拒绝,版本读不�
   }
 });
 
+test("查版本和启动是同一个二进制:查版本期间配置换成未修复的,启动的仍是查过的那个", async () => {
+  const { mkdtempSync, writeFileSync, chmodSync, rmSync, existsSync, readFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { tableDataInDump } = await import("../dist/restore-engine.js");
+  const dir = mkdtempSync(join(tmpdir(), "bd-pgbin-swap-"));
+  // A:查版本时慢一点(留出换配置的空档),报 17.12;其余调用记下参数
+  // B:没有修复,被叫到就记下来
+  const fake = (name, version, slow) => {
+    const path = join(dir, name);
+    writeFileSync(
+      path,
+      `#!/bin/sh\nif [ "$1" = "--version" ]; then ${slow ? "sleep 0.5; " : ""}echo "pg_restore (PostgreSQL) ${version}"; exit 0; fi\necho "$@" >> "${path}.log"\nexit 1\n`
+    );
+    chmodSync(path, 0o755);
+    return path;
+  };
+  const checked = fake("pg_restore-a", "17.12", true);
+  const unpatched = fake("pg_restore-b", "17.11", false);
+  const saved = process.env.BACKUPDRILL_PG_RESTORE;
+  try {
+    process.env.BACKUPDRILL_PG_RESTORE = checked;
+    const pending = tableDataInDump(join(dir, "dump.pgcustom"), "public", "items");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    process.env.BACKUPDRILL_PG_RESTORE = unpatched;
+    assert.equal(await pending, "unknown");
+    assert.equal(existsSync(`${unpatched}.log`), false, "the unpatched binary was never started");
+    assert.match(readFileSync(`${checked}.log`, "utf8"), /--data-only/);
+  } finally {
+    if (saved === undefined) delete process.env.BACKUPDRILL_PG_RESTORE; else process.env.BACKUPDRILL_PG_RESTORE = saved;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // 未打补丁的 pg_restore:dry-run 和正式恢复都不能用它打开归档。假 pg_restore 只把版本报成 17.11,
 // 并记下每次被调用的参数;除了查版本的 --version,一次都不该被叫到
 {
@@ -117,10 +151,13 @@ test("本机工具检查:pg_restore 或 psql 没有修复就拒绝,版本读不�
   const pgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
   const realPgRestore = pgDump.includes("/") ? pgDump.replace(/pg_dump$/, "pg_restore") : "pg_restore";
   const canRun = await x("docker", ["version"]).then(() => true, () => false) && (await x(pgDump, ["--version"]).then(() => true, () => false));
+  // 19 起没有"未修复"的小版本可假扮:这台机器的 pg_dump 是 19+ 时跳过
+  const hostMajor = canRun ? Number((await x(pgDump, ["--version"])).stdout.match(/\(PostgreSQL\)\s+(\d+)/)[1]) : null;
+  const hasUnpatchedRelease = hostMajor !== null && hostMajor in PATCHED_CLIENT_MINIMUMS;
 
   test(
     "未打补丁的 pg_restore:dry-run 和正式恢复都拒绝,而且除了 --version 一次都不启动它",
-    { skip: canRun ? false : "requires Docker + pg_dump", timeout: 180_000 },
+    { skip: !canRun ? "requires Docker + pg_dump" : !hasUnpatchedRelease ? "pg_dump 19+ has no unpatched release to fake" : false, timeout: 180_000 },
     async () => {
       const { mkdtempSync, writeFileSync, chmodSync, readFileSync, rmSync, copyFileSync, existsSync } = await import("node:fs");
       const { tmpdir } = await import("node:os");
@@ -184,8 +221,7 @@ test("本机工具检查:pg_restore 或 psql 没有修复就拒绝,版本读不�
         const calls = join(work, "calls.log");
         const fake = join(work, "pg_restore");
         // 假 pg_restore 报本机 pg_dump 同一个主版本、但低于修复版的小版本:归档读得了,只因为安全版本被拒
-        const hostMajor = Number((await x(pgDump, ["--version"])).stdout.match(/\(PostgreSQL\)\s+(\d+)/)[1]);
-        const unpatched = `${hostMajor}.${(PATCHED_CLIENT_MINIMUMS[hostMajor] ?? 1) - 1}`;
+        const unpatched = `${hostMajor}.${PATCHED_CLIENT_MINIMUMS[hostMajor] - 1}`;
         writeFileSync(
           fake,
           `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\nif [ "$1" = "--version" ]; then echo "pg_restore (PostgreSQL) ${unpatched} (Ubuntu ${unpatched}-1.pgdg24.04+1)"; exit 0; fi\nexec "${realPgRestore}" "$@"\n`

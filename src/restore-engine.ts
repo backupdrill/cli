@@ -369,13 +369,15 @@ export async function spawnPgRestore(
   if (interrupted()) throw new Error("interrupted; not starting pg_restore");
   // 调用方叫停(演练的 Auth 检查超时):已叫停就不起,起了就停掉。不传 signal 的调用方行为不变
   if (opts.signal?.aborted) throw new Error("stopped by the caller; not starting pg_restore");
-  await guardArchiveTool("pg_restore", bin, libpqChildEnv(extraEnv, process.env, opts));
+  // 查版本和真正运行用同一份环境(只算一次):两次之间环境变了,也不会查的是一个、跑的是另一个
+  const childEnv = libpqChildEnv(extraEnv, process.env, opts);
+  await guardArchiveTool("pg_restore", bin, childEnv);
   if (interrupted()) throw new Error("interrupted; not starting pg_restore");
   if (opts.signal?.aborted) throw new Error("stopped by the caller; not starting pg_restore");
   return new Promise((resolve, reject) => {
     const proc = spawn(bin, args, {
       stdio: ["ignore", "ignore", "pipe"],
-      env: libpqChildEnv(extraEnv, process.env, opts),
+      env: childEnv,
     });
     // `kill <pid>` 只发给 node 时 pg_restore 收不到;中断时由我们停掉它
     stopOnInterrupt(proc);
@@ -860,14 +862,15 @@ export async function pgRestoreOutput(
   // 调用方叫停同理;不传 signal 的调用方行为不变
   if (opts.signal?.aborted) throw new Error("stopped by the caller; not starting pg_restore");
   // 没有 2026-11 安全修复的 pg_restore 打开被篡改的归档会在本机执行代码:不启动
-  await guardArchiveTool("pg_restore", bin, libpqChildEnv());
+  const childEnv = libpqChildEnv();
+  await guardArchiveTool("pg_restore", bin, childEnv);
   if (interrupted()) throw new Error("interrupted; not starting pg_restore");
   if (opts.signal?.aborted) throw new Error("stopped by the caller; not starting pg_restore");
   return new Promise((resolve, reject) => {
     // 只读归档、不连库,但同样钉 C locale,和恢复子进程一致
     const proc = spawn(bin, args, {
       stdio: ["ignore", "pipe", "pipe"],
-      env: libpqChildEnv(),
+      env: childEnv,
     });
     stopOnInterrupt(proc);
     const stopOnAbort = () => proc.kill("SIGTERM");
@@ -1331,8 +1334,11 @@ export async function tableDataInDump(
 ): Promise<"rows" | "empty" | "unknown"> {
   if (interrupted()) return "unknown";
   // 没有安全修复(或读不到版本)的 pg_restore 不启动:按"查不清"处理
+  // 二进制和环境只取一次,查版本和启动用同一份
+  const bin = resolvePgRestoreBin();
+  const childEnv = libpqChildEnv();
   try {
-    await guardArchiveTool("pg_restore", resolvePgRestoreBin(), libpqChildEnv());
+    await guardArchiveTool("pg_restore", bin, childEnv);
   } catch {
     return "unknown";
   }
@@ -1341,9 +1347,9 @@ export async function tableDataInDump(
     // -n/-t 在 pg_restore 里是精确名,不是 pg_dump 那种模式;不连库,只往 stdout 出 SQL。
     // 和 pgRestoreOutput 一样钉 C locale
     const proc = spawn(
-      resolvePgRestoreBin(),
+      bin,
       ["--data-only", `--schema=${schema}`, `--table=${table}`, "--file=-", dumpPath],
-      { stdio: ["ignore", "pipe", "ignore"], env: libpqChildEnv() }
+      { stdio: ["ignore", "pipe", "ignore"], env: childEnv }
     );
     const forget = stopOnInterrupt(proc);
     const probe = copyDataProbe(schema, table);
@@ -1490,13 +1496,14 @@ async function countRowsInDumpOrThrow(dumpPath: string, signal?: AbortSignal): P
     // 不在这里再看一眼,起来的 pg_restore 就会把整份 dump 读完。这一眼和下面挂监听在同一拍里,中间没有空档
     if (signal?.aborted) return null;
     // 每次启动前都查一遍实际要用的二进制(和上面列目录那次之间,PATH 或安装可能变了)
-    await guardArchiveTool("pg_restore", bin, libpqChildEnv());
+    const childEnv = libpqChildEnv();
+    await guardArchiveTool("pg_restore", bin, childEnv);
     if (signal?.aborted) return null;
     return await new Promise((resolve) => {
       // 和 pgRestoreOutput 一样钉 C locale
       const proc = spawn(bin, ["--data-only", `--use-list=${listFile}`, "--file=-", dumpPath], {
         stdio: ["ignore", "pipe", "ignore"],
-        env: libpqChildEnv(),
+        env: childEnv,
       });
       const forget = stopOnInterrupt(proc);
       const counter = copyRowCounter();

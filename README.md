@@ -23,7 +23,7 @@ This CLI gets your database into a bucket **you** control, with a manifest you c
 - Node.js ≥ 20
 - A source database on PostgreSQL 11 or newer (12 or newer for a separate `auth.dump`, see `BACKUPDRILL_AUTH` below). `backup` checks the version before it creates a snapshot.
 - `pg_dump` whose **major version ≥ your Supabase Postgres version** (Supabase runs PG 15–17). On macOS: `brew install libpq` then add it to `PATH`, or point `BACKUPDRILL_PG_DUMP` at the binary. The CLI checks this and refuses to run a mismatched dump.
-- For `drill` and `restore` (including `--dry-run` and `--finish`), a `pg_restore` (and, for Auth users, a `psql` from the same package) of at least 14.25, 15.20, 16.16, 17.12 or 18.7 in its series, or a 19+ release. Before the November 2026 fix (CVE-2026-116314), a crafted archive could run code on the machine through `pg_restore`; the August 2026 fix (CVE-2026-18408) closed a separate way to run code through `psql` during a restore. The CLI checks the version of the binaries it runs and refuses older ones before opening an archive. PostgreSQL 13 clients get no fix.
+- For `drill` and database restores (including `restore --dry-run` and `--finish`), a `pg_restore` (and, for Auth users, a `psql` from the same package) of at least 14.25, 15.20, 16.16, 17.12 or 18.7 in its series, or a 19+ release. Before the November 2026 fix (CVE-2026-116314), a crafted archive could run code on the machine through `pg_restore`; the August 2026 fix (CVE-2026-18408) closed a separate way to run code through `psql` during a restore. The CLI checks the version of the binaries it runs and refuses older ones before opening an archive. PostgreSQL 13 clients get no fix.
 
 ## Install
 

@@ -415,7 +415,9 @@ export async function restoreWithAuth(opts: {
   const { url, env } = credentialSafeDbArgs(dumpUrlFor(opts.connString));
   const childEnv = libpqChildEnv(env, process.env, { supabaseHost: isSupabaseHost(opts.connString), urlSslMode: urlSslModeOf(url) });
   // psql 执行的是归档生成的 SQL:用它真正运行时的环境查版本
-  await guardArchiveTool("psql", resolvePsqlBin(), childEnv);
+  // 二进制只取一次:查版本的和下面启动的是同一个
+  const psqlBin = resolvePsqlBin();
+  await guardArchiveTool("psql", psqlBin, childEnv);
   if (interrupted()) return { transaction: "rolled_back", failure: "interrupted before anything was written", triggers: [] };
   // 开事务之前记下目标是哪个库:事后拿事务号问结果时先核对
   const identityClient = await connectPg(opts.connString);
@@ -426,7 +428,7 @@ export async function restoreWithAuth(opts: {
     await identityClient.end().catch(() => {});
   }
   // -X 不读用户的 psqlrc(它能改掉错误处理、把数据回显到终端);-A -t 只输出值,标记行原样可读
-  const psql = spawn(resolvePsqlBin(), ["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "--dbname", url], {
+  const psql = spawn(psqlBin, ["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "--dbname", url], {
     stdio: ["pipe", "pipe", "pipe"],
     env: childEnv,
   });
@@ -480,15 +482,16 @@ export async function restoreWithAuth(opts: {
   const generate = async (list: string, archivePath: string, what: string): Promise<string | null> => {
     if (interrupted()) return "interrupted";
     // 每次启动前都查一遍实际要用的 pg_restore(和开头那次之间,PATH 或安装可能变了)
+    const genEnv = libpqChildEnv();
     try {
-      await guardArchiveTool("pg_restore", pgRestore, libpqChildEnv());
+      await guardArchiveTool("pg_restore", pgRestore, genEnv);
     } catch (error) {
       return (error as Error).message;
     }
     if (interrupted()) return "interrupted";
     const gen = spawn(pgRestore, ["--no-owner", "--no-privileges", "-f", "-", `--use-list=${list}`, archivePath], {
       stdio: ["ignore", "pipe", "pipe"],
-      env: libpqChildEnv(),
+      env: genEnv,
     });
     const forget = stopOnInterrupt(gen);
     let genStderr = "";

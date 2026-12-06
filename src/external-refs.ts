@@ -391,7 +391,8 @@ async function comparisonPlan(
  * 多选出来的表按 COPY 头里的全名再筛一遍。
  */
 async function scanDumpData(bin: string, dumpPath: string, scans: Scan[], client: pg.Client): Promise<void> {
-  await guardArchiveTool("pg_restore", bin, libpqChildEnv());
+  const childEnv = libpqChildEnv();
+  await guardArchiveTool("pg_restore", bin, childEnv);
   const wanted = new Map<string, Scan[]>();
   const schemas = new Set<string>();
   const names = new Set<string>();
@@ -409,7 +410,7 @@ async function scanDumpData(bin: string, dumpPath: string, scans: Scan[], client
   for (const name of names) args.push(`--table=${name}`);
   args.push(dumpPath);
 
-  const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: libpqChildEnv() });
+  const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: childEnv });
   let stderr = "";
   proc.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
   const exited = new Promise<number | null>((resolve, reject) => {
