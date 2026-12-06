@@ -7,13 +7,13 @@ Back up a Supabase project to a bucket you own and prove the backup restores, by
 - `drill` restores a snapshot into a throwaway Postgres in Docker, checks that the tables and their data came back, and checksums a sample of the Storage files.
 - `restore` puts a snapshot into a new, empty Supabase project, after a dry run and only once you confirm the target.
 
-The agent runs every command as `npx -y backupdrill@2.11.2`, so the CLI version stays fixed.
+The agent runs every command as `npx -y backupdrill@2.14.1`, so the CLI version stays fixed.
 
 ## What you need
 
 - A shell the agent can use, such as Claude Code. In a chat with no terminal, the agent can explain the commands but not run them.
 - Node.js 20 or newer.
-- `pg_dump` and `pg_restore` version 17, which handle Supabase's Postgres 15 to 17. On macOS: `brew install libpq@17` (plain `libpq` is now 18, whose dumps can contain SQL that Postgres 17 rejects).
+- `pg_dump`, `pg_restore` and `psql` version 17, at least 17.12, which handle Supabase's Postgres 15 to 17. On macOS: `brew install libpq@17` (plain `libpq` is now 18, whose dumps can contain SQL that Postgres 17 rejects).
 - Docker, for `drill`.
 - A bucket on AWS S3, Cloudflare R2 or Backblaze B2, with a key that can list, read and write objects in it.
 

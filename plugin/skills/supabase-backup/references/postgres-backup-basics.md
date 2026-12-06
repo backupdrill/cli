@@ -8,7 +8,7 @@ Read this when the user asks what Supabase already backs up for them, wants a pl
 - **Pro and Team:** daily backups, kept 7 days on Pro and 14 on Team, restorable from the dashboard. On the physical backup process that current projects use they can't be downloaded. Point-in-time recovery is a paid add-on: about $100/month per project for 7 days of history.
 - **Storage files are not in any database backup.** A database restore brings back the `storage.objects` rows, which only point at files. The files themselves need a separate copy (the CLI copies them once the Storage S3 keys are set).
 
-Every backup taken from outside the project counts as egress on the user's Supabase bill. Free includes 5 GB a month, shared with whatever the app already serves. Run `backupdrill estimate --plan free` for an upper-bound estimate of the project's backup egress. As a rough guide, if each run transfers 500 MB (the Free database limit), weekly backups use about 2 GB a month and daily ones about 15 GB, three times the allowance.
+Every backup taken from outside the project counts as egress on the user's Supabase bill. Free includes 5 GB a month, shared with whatever the app already serves. Run `npx -y backupdrill@2.14.1 estimate --plan free` for an upper-bound estimate of the project's backup egress. As a rough guide, if each run transfers 500 MB (the Free database limit), weekly backups use about 2 GB a month and daily ones about 15 GB, three times the allowance.
 
 ## Use the Session pooler connection string
 
@@ -18,6 +18,7 @@ In the dashboard, **Connect** → **Session pooler**: port 5432, user `postgres.
 
 - `pg_dump`'s major version must be at least the server's. Supabase runs Postgres 15 to 17, so a version 17 client covers all of them. Check with `pg_dump --version`.
 - `pg_restore` must be at least as new as the `pg_dump` that wrote the archive. Archives from `pg_dump` 18 can contain SQL that Postgres 17 rejects, so stay on 17 unless the project runs something newer.
+- Use a `pg_restore` and `psql` with the 2026 security fixes: at least 14.25, 15.20, 16.16, 17.12 or 18.7 in their series, or 19+. Older ones can run code on this machine from a tampered archive. Check `pg_restore --version` before the first command that opens an archive.
 
 ## A plain backup
 

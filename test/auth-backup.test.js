@@ -159,8 +159,12 @@ test("RECOVERY.md: an Auth backup skipped for a non-plain schema name doesn't cl
       ctx
     ),
   ]) {
-    assert.match(inDump, /this snapshot has no separate `auth.dump`\. The schema list selected `auth`, so the database dump may hold them\. Before restoring Auth users, run `pg_restore --list dump.pgcustom` and look for `TABLE DATA` entries for `auth.users` and `auth.identities`\./);
-    assert.match(inDump, /## Not covered — plan for these separately\n\nSecret values, Edge Function code and most platform settings are \*\*NOT in this\nsnapshot\*\*\. After restoring, reconfigure them by hand\.\n\n/);
+    assert.match(inDump, /this snapshot has no separate `auth.dump`\. The schema list selected `auth`, so the database dump may hold them\. To check, run `pg_restore --list dump.pgcustom` and look for `TABLE DATA` entries for `auth.users` and `auth.identities`\./);
+    assert.match(inDump, /## Not covered — plan for these separately\n\nSupabase \*\*Auth settings \(sign-in providers, SMTP, redirect URLs, email templates\),\nStorage access policies, secret values, Edge Function code and most platform settings aren't\nin this snapshot\*\*\. In the new project, re-enter your secrets and redeploy your Edge\nFunctions from your copies\. Reapply any other project settings your app depends on,\nand set up your sign-in providers, SMTP, redirect URLs and email templates again\. Recreate your policies on `storage\.objects`\.\n\n/);
+    // 主 dump 带 auth schema:步骤照给,第 4 步开头如实说新项目自带 auth、撞表就回滚、CLI 会停,给联系方式
+    assert.match(inDump, /This snapshot's schema list includes `auth`\. A new Supabase project already\n   has that schema, with tables of its own: if the dump creates any of those\n   tables again, the restore rolls back there\./);
+    assert.match(inDump, /email\n   support@backupdrill\.com with the project name and the snapshot time\./);
+    assert.doesNotMatch(inDump, /backupdrill restore \\/, "CLI 命令照做必然被空目标检查拦下,不给");
     assert.doesNotMatch(inDump, /Auth users\/sessions/);
     assert.doesNotMatch(inDump, /the database dump contains/);
     assert.equal(inDump.match(/pg_restore --list dump.pgcustom/g).length, 1, "one check, not two");
@@ -396,30 +400,45 @@ test(
         const doc = renderRecoveryDoc(r.manifest, {
           snapshot: "snap", bucket: "b", region: "auto", prefix: "backupdrill", projectName: "runbook",
         });
-        // 第 4 步的两段 bash:先生成 restore.sql,再用一个事务执行
+        // 第 4 步的三段 bash:存证书、生成 restore.sql(会问目标库已有哪些 schema)、用一个事务执行
         const step4 = doc.slice(doc.indexOf("4. Restore the Auth users"));
         const blocks = [...step4.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
-        assert.equal(blocks.length >= 2, true, step4);
-        const dir = mkdtempSync(join(work, "runbook-"));
-        writeFileSync(join(dir, "dump.pgcustom"), r.files.get("dump.pgcustom"));
-        writeFileSync(join(dir, "auth.dump"), r.files.get("auth.dump"));
-        // 先拿一个坏掉的 auth.dump 试:任何一步失败都不能打印 complete
-        const broken = mkdtempSync(join(work, "runbook-broken-"));
-        writeFileSync(join(broken, "dump.pgcustom"), r.files.get("dump.pgcustom"));
-        writeFileSync(join(broken, "auth.dump"), r.files.get("auth.dump").subarray(0, 64));
-        const bad = await x("bash", ["-c", blocks[0]], { cwd: broken }).catch((e) => e);
-        assert.equal(/restore\.sql is complete/.test(bad.stdout ?? ""), false, "a failed generation must not say complete");
-        const generated = await x("bash", ["-c", blocks[0]], { cwd: dir });
-        assert.match(generated.stdout, /restore\.sql is complete/);
-
+        const certBlock = blocks.find((b) => b.includes("cat > supabase-ca.crt <<'PEM'"));
+        const generateBlock = blocks.find((b) => b.includes('echo "restore.sql is complete"'));
+        const restoreBlock = blocks.find((b) => b.includes("psql -X --single-transaction -v ON_ERROR_STOP=1"));
+        assert.ok(certBlock && generateBlock && restoreBlock, step4);
+        assert.ok(step4.indexOf(certBlock) < step4.indexOf(generateBlock), "证书在第一个连目标的块之前");
+        assert.doesNotMatch(generateBlock, /(?<!\/)database\.list/, "Auth 流程只用临时目录里的清单,不碰当前目录的 database.list");
+        assert.ok(generateBlock.includes('-L "$work/database.list"'));
         // 目标 = 一个新项目:平台建好的空 auth 两张表,public 是空的
         await sql(admin, "create database target");
         const targetUrl = `postgresql://postgres:pw@127.0.0.1:${port}/target`;
         await sql(targetUrl, AUTH_DDL);
-        const psqlLine = blocks[1].split("\n").find((l) => l.startsWith("psql "));
-        assert.match(psqlLine, /^psql -X --single-transaction -v ON_ERROR_STOP=1/);
-        const restoreOnce = () =>
-          x("psql", ["-X", "--single-transaction", "-v", "ON_ERROR_STOP=1", "--dbname", targetUrl, "-f", "restore.sql"], { cwd: dir });
+        // 照手册原样执行,只把连接串换成本地 Docker(本地没有 Supabase 的证书),隐藏输入换成空操作
+        const asWritten = (block, url) =>
+          block
+            .replace("IFS= read -rs PGPASSWORD || exit; export PGPASSWORD   # hidden prompt", "true")
+            .replaceAll("postgresql://postgres.<target-ref>@<target-pooler-host>:5432/postgres?sslmode=verify-full&sslrootcert=supabase-ca.crt", url);
+        const dir = mkdtempSync(join(work, "runbook-"));
+        writeFileSync(join(dir, "dump.pgcustom"), r.files.get("dump.pgcustom"));
+        writeFileSync(join(dir, "auth.dump"), r.files.get("auth.dump"));
+        await x("bash", ["-c", certBlock], { cwd: dir });
+        assert.match(readFileSync(join(dir, "supabase-ca.crt"), "utf8"), /^-----BEGIN CERTIFICATE-----/);
+        // 先拿一个坏掉的 auth.dump 试:任何一步失败都不能打印 complete,也不留下 restore.sql
+        const broken = mkdtempSync(join(work, "runbook-broken-"));
+        writeFileSync(join(broken, "dump.pgcustom"), r.files.get("dump.pgcustom"));
+        writeFileSync(join(broken, "auth.dump"), r.files.get("auth.dump").subarray(0, 64));
+        const bad = await x("bash", ["-c", asWritten(generateBlock, targetUrl)], { cwd: broken }).catch((e) => e);
+        assert.equal(/restore\.sql is complete/.test(bad.stdout ?? ""), false, "a failed generation must not say complete");
+        assert.equal(existsSync(join(broken, "restore.sql")), false, "a failed generation leaves no restore.sql");
+        const generated = await x("bash", ["-c", asWritten(generateBlock, targetUrl)], { cwd: dir });
+        assert.match(generated.stdout, /restore\.sql is complete/);
+
+        const restoreOnce = async () => {
+          const run = await x("bash", ["-c", asWritten(restoreBlock, targetUrl)], { cwd: dir });
+          if (!/restore committed/.test(run.stdout)) throw new Error(run.stderr);
+          return run;
+        };
         await restoreOnce();
 
         const after = await sql(
@@ -859,9 +878,19 @@ test("authRecoveryText: the Drive runbook gets the same Auth steps, naming files
   assert.match(folder.contentsLine, /^- \*\*Supabase Auth users\*\*: `auth\.dump` in this folder\n/);
   assert.match(folder.included.restoreSteps, /^3\. Download `dump\.pgcustom` and `auth\.dump` from this\n   Google Drive folder, then verify them:/);
   assert.match(bucket.included.restoreSteps, /^3\. Download `backupdrill\/p\/s\/dump\.pgcustom` and `backupdrill\/p\/s\/auth\.dump` from this\n   bucket,/);
-  // 下载那一句之后逐字相同:单事务脚本、空目标检查、清理待处理链接只有一份
-  const afterDownload = (text) => text.slice(text.indexOf("\n\n"));
+  // 下载那一句之后逐字相同:单事务脚本、空目标检查、清理待处理链接只有一份。唯一的不同是孤儿外键那句的去处:
+  // Drive 用户用不了 CLI,指向 support;桶的用户指向 backupdrill restore
+  const afterDownload = (text) =>
+    text
+      .slice(text.indexOf("\n\n"))
+      .replace("email support@backupdrill.com with the snapshot time and the constraint name from the error.", "<orphan-hint>")
+      .replace(
+        "`backupdrill restore` can add such a key as `NOT VALID` after the commit when the snapshot has both tables and their data. That excludes keys involving partitioned tables, extension tables or generated columns, and if the CLI can't match the foreign key definitions to the archive's list, it keeps all of them in the main transaction.",
+        "<orphan-hint>"
+      );
   assert.equal(afterDownload(folder.included.restoreSteps), afterDownload(bucket.included.restoreSteps));
+  assert.match(folder.included.restoreSteps, /email support@backupdrill\.com/);
+  assert.match(bucket.included.restoreSteps, /`backupdrill restore` can add such a key as `NOT VALID` after the commit/);
   assert.equal(folder.included.notCovered, bucket.included.notCovered);
   // S3 版手册里用的就是 bucket 这一份
   const doc = renderRecoveryDoc(manifest, { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });

@@ -641,22 +641,24 @@ test(
   }
 );
 
-// PostgreSQL 11 的镜像不在本机就跳过,不在测试里顺手拉镜像
-const hasPg11Image = canRun && (await x("docker", ["image", "inspect", "postgres:11-alpine"]).then(() => true, () => false));
+// PostgreSQL 11(目标)和 16(带 2026-11 安全修复的 pg_dump / pg_restore)的镜像不在本机就跳过,不在测试里顺手拉镜像
+const hasImage = (tag) => x("docker", ["image", "inspect", tag]).then(() => true, () => false);
+const hasPg11Image = canRun && (await hasImage("postgres:11-alpine")) && (await hasImage("postgres:16-alpine"));
 
 test(
   "PostgreSQL 11 target: a key with orphaned rows is added NOT VALID instead of failing on the generated-column check",
-  { skip: hasPg11Image ? false : "requires Docker + pg_dump + a local postgres:11-alpine image", timeout: 300_000 },
+  { skip: hasPg11Image ? false : "requires Docker + pg_dump + local postgres:11-alpine and postgres:16-alpine images", timeout: 300_000 },
   async () => {
     // 外键第一次加失败(23503)后要查键列里有没有生成列;那一列(attgenerated)12 才有,11 上查了就把恢复事务弄坏。
-    // 恢复到 11 要用 16 及以下的 pg_restore(17 会发 SET transaction_timeout,BackupDrill 直接拒绝):
-    // 用 11 镜像自带的 pg_dump / pg_restore,经 docker exec 跑,工作目录挂进同一路径
+    // 恢复到 11 要用 16 及以下的 pg_restore(17 会发 SET transaction_timeout,BackupDrill 直接拒绝),而且要带
+    // 2026-11 的安全修复(11 没有修复版本,BackupDrill 会拒绝):用 16 镜像自带的 pg_dump / pg_restore(16.16),
+    // 经 docker exec 跑,工作目录挂进同一路径
     const ids = [];
     const work = mkdtempSync(join(tmpdir(), "bd-orphan-fk-pg11-"));
     const previous = { tmp: process.env.TMPDIR, restore: process.env.BACKUPDRILL_PG_RESTORE };
     try {
       const [sourcePort, targetPort] = await Promise.all([startPostgres(ids, "postgres:11-alpine"), startPostgres(ids, "postgres:11-alpine")]);
-      const tools = (await x("docker", ["run", "-d", "--rm", "-v", `${work}:${work}`, "--entrypoint", "sleep", "postgres:11-alpine", "600"])).stdout.trim();
+      const tools = (await x("docker", ["run", "-d", "--rm", "-v", `${work}:${work}`, "--entrypoint", "sleep", "postgres:16-alpine", "600"])).stdout.trim();
       ids.push(tools);
       const sourceUrl = `postgresql://postgres:pw@127.0.0.1:${sourcePort}/postgres`;
       const targetUrl = `postgresql://postgres:pw@localhost:${targetPort}/postgres`;
