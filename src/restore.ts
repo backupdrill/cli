@@ -32,7 +32,7 @@ import { connectPg } from "./supabase-ca.js";
 import { connectCancellable } from "./auth-backup.js";
 import { orphanedForeignKeysCheck, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck } from "./grants.js";
-import { localPgRestoreMajor, restoreToolTargetBlocker } from "./pgbin.js";
+import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
   AUTH_TABLE_KEYS,
@@ -503,6 +503,12 @@ async function dryRunPreflight(
         toolReadsArchive = true;
         log.ok(`pg_restore tool: local v${toolMajor} ≥ archive requirement v${requiredMajor}`);
       }
+      // 没有 2026-11 安全修复的 pg_restore 打开被篡改的归档会在本机执行代码:和正式恢复同一条闸
+      const unpatched = await pgRestoreProblem();
+      if (unpatched) {
+        blockers.push(unpatched);
+        log.error(`pg_restore tool: ${unpatched}`);
+      }
       const toolTargetBlocker =
         toolMajor !== null && Number.isFinite(targetMajor)
           ? restoreToolTargetBlocker(toolMajor, targetMajor, requiredMajor)
@@ -930,6 +936,9 @@ export async function runRestore(
       // 之前拦下,别等恢复到一半才炸;旧 pg_restore 又读不了新归档,所以唯一出路是新目标
       const toolTargetBlocker = restoreToolTargetBlocker(toolMajor, targetMajor, requiredMajor);
       if (toolTargetBlocker) throw new Error(toolTargetBlocker);
+      // 下载和打开归档之前:没有安全修复的 pg_restore 打开被篡改的归档会在本机执行代码
+      const unpatched = await pgRestoreProblem();
+      if (unpatched) throw new Error(unpatched);
 
       log.step("Downloading dump…");
       const dumpPath = join(workdir, "dump.pgcustom");

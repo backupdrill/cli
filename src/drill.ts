@@ -23,7 +23,7 @@ import {
 import { connectPg } from "./supabase-ca.js";
 import { orphanedForeignKeysCheck, tableKey, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck, type GrantRestore, type GrantedObject } from "./grants.js";
-import { localPgRestoreMajor, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
+import { localPgRestoreMajor, pgRestoreProblem, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
 import { log } from "./log.js";
 import { authDrillSection, type AuthDrillReport, type AuthDumpForDrill, type OfflineSandbox } from "./auth-drill.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "./interrupt.js";
@@ -1087,6 +1087,9 @@ export async function drillDump(
   const checks: DrillCheck[] = [...preChecks];
   await opts.supervision?.observe({ phase: "sandbox" });
   const sourceMajor = parseInt(manifest.database.serverVersion, 10);
+  // 演练要用本机的 pg_restore 打开归档:没有 2026-11 安全修复的版本打开被篡改的归档会在本机执行代码,起沙箱之前就拒绝
+  const unpatched = await pgRestoreProblem();
+  if (unpatched) throw new Error(unpatched);
   const toolMajor = await localPgRestoreMajor();
   const sandboxMajor = sandboxMajorFor(sourceMajor, toolMajor);
   const image = sandboxImage(manifest, sandboxMajor);

@@ -19,7 +19,7 @@ import type { AuthSection, ExtensionInfo, Manifest } from "./manifest.js";
 import { connectCancellable, manualAuthObjects, plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
 import { describeSqlstate } from "./auth-drill.js";
 import { parseGeneratedColumns, parseTableColumns } from "./dump-sql.js";
-import { localToolVersion, resolvePgRestoreBin, resolvePsqlBin } from "./pgbin.js";
+import { localToolVersion, resolvePgRestoreBin, resolvePsqlBin, unpatchedClientProblem } from "./pgbin.js";
 import {
   afterCommit,
   credentialSafeDbArgs,
@@ -184,19 +184,10 @@ export async function largeObjectEntries(dumpPath: string): Promise<number> {
 }
 
 /**
- * pg_restore 从这些小版本起在 SQL 输出开头写 `\restrict <随机密钥>`:psql 读到它就进入受限模式,在对应的
- * \unrestrict 之前不执行任何元命令。归档内容(对象名、注释……)里混进来的 `\!` 之类因此不会在本机执行
- * (CVE-2025-8714,2025-08 的修复版本)。18 起全部带
- */
-const RESTRICT_SINCE: Record<number, number> = { 13: 22, 14: 19, 15: 14, 16: 10, 17: 6 };
-
-export function emitsRestrict([major, minor]: [number, number]): boolean {
-  return major >= 18 || (RESTRICT_SINCE[major] !== undefined && minor >= RESTRICT_SINCE[major]);
-}
-
-/**
- * psql 要能安全地执行 pg_restore 写出来的 SQL:pg_restore 得是带 \restrict 的版本,psql 和它同一个客户端包、
- * 不比它旧(旧 psql 不认识 \restrict)。返回拦下的原因,null = 可以
+ * psql 要能安全地执行 pg_restore 写出来的 SQL:pg_restore 和 psql 都得带 2026 年 11 月的安全修复(见
+ * pgbin.ts PATCHED_CLIENT_MINIMUMS;这些版本的 pg_restore 都在输出开头写 `\restrict <随机密钥>`,psql 读到
+ * 就进入受限模式),psql 和 pg_restore 同一个客户端包、不比它旧(旧 psql 不认识 \restrict)。
+ * 返回拦下的原因,null = 可以
  */
 export async function psqlProblem(): Promise<string | null> {
   const psql = await localToolVersion(resolvePsqlBin());
@@ -205,12 +196,8 @@ export async function psqlProblem(): Promise<string | null> {
   }
   const pgRestore = await localToolVersion(resolvePgRestoreBin());
   if (!pgRestore) return "the pg_restore version couldn't be read";
-  if (!emitsRestrict(pgRestore)) {
-    return (
-      `pg_restore ${pgRestore.join(".")} is too old to protect psql from commands carried in an archive ` +
-      "(needs 17.6, 16.10, 15.14, 14.19, 13.22 or newer); update the PostgreSQL client"
-    );
-  }
+  const unpatched = unpatchedClientProblem("pg_restore", pgRestore) ?? unpatchedClientProblem("psql", psql);
+  if (unpatched) return unpatched;
   if (psql[0] < pgRestore[0] || (psql[0] === pgRestore[0] && psql[1] < pgRestore[1])) {
     return `psql ${psql.join(".")} is older than pg_restore ${pgRestore.join(".")}; install a psql from the same client package`;
   }

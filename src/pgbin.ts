@@ -35,11 +35,60 @@ export async function localToolVersion(bin: string): Promise<[number, number] | 
   try {
     // 有上限:包装脚本之类的东西卡住时,不能把恢复挂在这里
     const { stdout } = await execFileAsync(bin, ["--version"], { timeout: 10_000 });
-    const match = stdout.match(/\(PostgreSQL\)\s+(\d+)(?:\.(\d+))?/);
-    return match ? [Number(match[1]), Number(match[2] ?? 0)] : null;
+    return parseToolVersion(stdout);
   } catch {
     return null;
   }
+}
+
+/**
+ * `<工具> --version` 的输出里取完整版本号:"pg_restore (PostgreSQL) 17.12 (Ubuntu 17.12-1.pgdg24.04+1)" → [17, 12]。
+ * 锚在 "(PostgreSQL)" 上,发行版后缀不影响;取不到 → null
+ */
+export function parseToolVersion(stdout: string): [number, number] | null {
+  const match = stdout.match(/\(PostgreSQL\)\s+(\d+)(?:\.(\d+))?/);
+  return match ? [Number(match[1]), Number(match[2] ?? 0)] : null;
+}
+
+/**
+ * 带 2026 年 11 月安全修复的 PostgreSQL 客户端:每个系列的最低小版本。两个公告合起来取较高的那一版:
+ *  - CVE-2026-116314(2026-11-12 修复):pg_restore 打开特制的非纯文本归档时,能以运行它的系统用户执行任意代码;
+ *  - CVE-2026-18408(2026-08-13 修复):psql 的 \unrestrict 能让归档来源方在本机执行代码。
+ * 19 起全部带修复;13 已停更,没有修复版本。恢复、演练、手册和 README 都用这一份,不各写各的
+ */
+export const PATCHED_CLIENT_MINIMUMS: Readonly<Record<number, number>> = { 14: 25, 15: 20, 16: 16, 17: 12, 18: 7 };
+const PATCHED_FROM_MAJOR = 19;
+
+/** 手册和报错里写的最低版本清单,由常量生成:"14.25, 15.20, 16.16, 17.12 or 18.7" */
+export const PATCHED_CLIENT_LIST = (() => {
+  const versions = Object.entries(PATCHED_CLIENT_MINIMUMS).map(([major, minor]) => `${major}.${minor}`);
+  return `${versions.slice(0, -1).join(", ")} or ${versions[versions.length - 1]}`;
+})();
+
+export function clientIsPatched([major, minor]: [number, number]): boolean {
+  if (major >= PATCHED_FROM_MAJOR) return true;
+  const minimum = PATCHED_CLIENT_MINIMUMS[major];
+  return minimum !== undefined && minor >= minimum;
+}
+
+/** 版本已读到、但没有安全修复时的拒绝理由;有修复 → null */
+export function unpatchedClientProblem(tool: "pg_restore" | "psql", version: [number, number]): string | null {
+  if (clientIsPatched(version)) return null;
+  return (
+    `${tool} ${version.join(".")} lacks the November 2026 security fixes: opening a tampered backup file ` +
+    `can run code on this machine (CVE-2026-116314, CVE-2026-18408). Update the PostgreSQL client to ` +
+    `at least ${PATCHED_CLIENT_LIST} in its series, or ${PATCHED_FROM_MAJOR}+` +
+    (version[0] < Math.min(...Object.keys(PATCHED_CLIENT_MINIMUMS).map(Number)) ? `; PostgreSQL ${version[0]} gets no fix` : "")
+  );
+}
+
+/**
+ * 恢复和演练打开归档之前查本机的 pg_restore:读到版本且没有安全修复就拒绝。读不到版本时返回 null,
+ * 由各自原有的"找不到 pg_restore / 版本解析不了"那条处理(恢复 fail-closed,演练会在用到时失败)
+ */
+export async function pgRestoreProblem(): Promise<string | null> {
+  const version = await localToolVersion(resolvePgRestoreBin());
+  return version ? unpatchedClientProblem("pg_restore", version) : null;
 }
 
 /**
