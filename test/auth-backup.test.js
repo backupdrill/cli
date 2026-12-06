@@ -84,7 +84,7 @@ test("RECOVERY.md never puts an object name into a shell command unless it is a 
   assert.match(doc, /backupdrill restore --finish --confirm-target <target-ref>/);
 });
 
-test("the Auth CLI section names 2.14.1 as the minimum for every source, like the hosted download script", () => {
+test("the Auth CLI section names 2.14.1 as the minimum for buckets and BackupDrill downloads, like the download script", () => {
   const manifest = { ...baseManifest(), auth: includedAuth() };
   const bucket = renderRecoveryDoc(manifest, { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
   const download = renderRunbook(manifest, { snapshot: "s", projectName: "p", source: { kind: "download" } });
