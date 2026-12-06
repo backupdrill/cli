@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pgRestoreOutput, spawnPgRestore } from "../dist/restore-engine.js";
@@ -59,11 +59,26 @@ test("spawnPgRestore:已经叫停就不起进程", async () => {
   }
 });
 
+// 替身 pg_restore:查版本时报一个带安全修复的版本(启动前要过版本闸),其余参数交给 sleep
+function sleepingPgRestore() {
+  const dir = mkdtempSync(join(tmpdir(), "bd-sleep-"));
+  const bin = join(dir, "pg_restore");
+  const started = join(dir, "started");
+  writeFileSync(bin, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "pg_restore (PostgreSQL) 17.12"; exit 0; fi\ntouch "${started}"\nexec sleep "$@"\n`);
+  chmodSync(bin, 0o755);
+  // 等替身真的起来(启动前要先查一次版本,负载高时会慢)再叫停,测的是"运行中叫停"
+  const whenStarted = async () => {
+    for (let i = 0; i < 200 && !existsSync(started); i++) await new Promise((r) => setTimeout(r, 50));
+  };
+  return { bin, whenStarted, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
 test("spawnPgRestore:运行中叫停,进程当场停掉", async () => {
   const stop = new AbortController();
   const started = Date.now();
-  const run = spawnPgRestore("sleep", ["30"], {}, { supabaseHost: false, signal: stop.signal });
-  setTimeout(() => stop.abort(), 200);
+  const sleeper = sleepingPgRestore();
+  const run = spawnPgRestore(sleeper.bin, ["30"], {}, { supabaseHost: false, signal: stop.signal }).finally(sleeper.cleanup);
+  sleeper.whenStarted().then(() => stop.abort());
   const result = await run;
   assert.notEqual(result.code, 0);
   assert.ok(Date.now() - started < 5000, "叫停后进程要立刻退出");
@@ -80,8 +95,9 @@ test("pgRestoreOutput:已经叫停就不起进程,运行中叫停就停掉", asy
   }
   const stop = new AbortController();
   const started = Date.now();
-  const run = pgRestoreOutput("sleep", ["30"], { signal: stop.signal });
-  setTimeout(() => stop.abort(), 200);
+  const sleeper = sleepingPgRestore();
+  const run = pgRestoreOutput(sleeper.bin, ["30"], { signal: stop.signal }).finally(sleeper.cleanup);
+  sleeper.whenStarted().then(() => stop.abort());
   const result = await run;
   assert.notEqual(result.code, 0);
   assert.ok(Date.now() - started < 5000, "叫停后进程要立刻退出");

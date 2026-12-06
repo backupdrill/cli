@@ -11,6 +11,7 @@ import { recoveryGrantsSql } from "./grants.js";
 import { plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
 import { authRestoreNotes, CLEAR_PENDING_AUTH_SQL } from "./auth-restore.js";
 import { SUPABASE_ROOT_CA } from "./supabase-ca.js";
+import { PATCHED_CLIENT_LIST } from "./pgbin.js";
 
 /**
  * 原样写进 RECOVERY.md 的一段文字(例如 Auth 失败的原因,里面有从系统目录读来的约束名、索引名):放进代码段里,
@@ -304,10 +305,10 @@ shasum -a 256 auth.dump       # must print ${auth.dump!.sha256}
 
 4. Restore the Auth users and the database **in one transaction**.
 ${SAVE_CA_STEP}
-   Use \`pg_restore\` and \`psql\` from the same PostgreSQL client package, at least
-   as new as the version listed above and at least 17.6, 16.10, 15.14, 14.19 or
-   13.22 in their series (18 and newer are fine): older releases let an archive run
-   commands on your machine through psql. pg_restore 17 and newer write
+   Check \`pg_restore --version\` and \`psql --version\` first, and use both from the
+   same client package: pg_restore at least as new as the archive's minimum above,
+   and both at least ${PATCHED_CLIENT_LIST} in their series (or a 19+ release).
+   pg_restore 17 and newer write
    \`SET transaction_timeout\`, which PostgreSQL 16 and older reject, so with those,
    check that the target runs PostgreSQL 17 or newer.
 
@@ -631,7 +632,8 @@ ${databaseListLines().join("\n")}
 \`\`\`
 
    Then restore into the empty target, **without \`--clean\`**, with a \`pg_restore\`
-   at least as new as the version listed above. pg_restore 17 and newer write
+   at least as new as the archive's minimum above and at least ${PATCHED_CLIENT_LIST}
+   in its series (or a 19+ release). pg_restore 17 and newer write
    \`SET transaction_timeout\`, which PostgreSQL 16 and older reject, so with those,
    check that the target runs PostgreSQL 17 or newer. Type the password again when
    the terminal pauses, and wait for \`restore committed\` before setting the grants:
@@ -842,6 +844,7 @@ ${intro}
   (pg_dump custom format, ${mb(manifest.dump.bytes)} MB, sha256 \`${manifest.dump.sha256}\`)
   - schemas: ${db.schemas.map(markdownSchemaName).join(", ")} — ${db.tableCount} tables, ~${db.estimatedRowTotal.toLocaleString("en-US")} rows at backup time
   - source PostgreSQL ${db.serverVersion}, archive written by ${db.pgDumpVersion} — restore with pg_restore ${requiredRestoreMajor} or newer (the archive format follows the dump tool, not the server)
+  - before running any \`pg_restore\` or \`psql\` command below, check \`pg_restore --version\` (and \`psql --version\`): use a PostgreSQL client package of at least ${PATCHED_CLIENT_LIST} in its series, or a 19+ release. Before the November 2026 fix (CVE-2026-116314), a crafted archive could run code on your machine through pg_restore; the August 2026 fix (CVE-2026-18408) closed a separate way to run code through psql during a restore
 ${
   extensions.length
     ? `  - extensions required: ${extensions.map((e) => `${e.name} (schema "${e.schema}")`).join(", ")}`

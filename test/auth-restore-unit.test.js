@@ -16,7 +16,6 @@ import { fileURLToPath } from "node:url";
 import {
   drainOrExit,
   authRestoreFailureMessage,
-  emitsRestrict,
   firstPsqlError,
   restrictHeader,
   transactionOutcome,
@@ -31,15 +30,6 @@ test("restrictHeader: the first line that isn't a comment must be \\restrict <ke
   // 还没读到完整的一行:等更多输出
   assert.equal(restrictHeader("--\n-- PostgreSQL database dump\n--\n\n\\restr"), "more");
   assert.equal(restrictHeader(""), "more");
-});
-
-test("emitsRestrict: the August 2025 minor releases and 18+", () => {
-  for (const v of [[17, 6], [17, 11], [16, 10], [15, 14], [14, 19], [13, 22], [18, 0], [19, 1]]) {
-    assert.equal(emitsRestrict(v), true, v.join("."));
-  }
-  for (const v of [[17, 5], [16, 9], [15, 13], [14, 18], [13, 21], [12, 22]]) {
-    assert.equal(emitsRestrict(v), false, v.join("."));
-  }
 });
 
 test("authRestoreFailureMessage: says rolled back only when it was, and never infers it", () => {

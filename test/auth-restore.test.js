@@ -326,14 +326,14 @@ test(
         assert.deepEqual(await targetState(target), EMPTY);
       });
 
-      await t.test("a pg_restore too old to write \\restrict is refused before anything is written", async () => {
+      await t.test("a pg_restore without the November 2026 security fixes is refused before anything is written", async () => {
         const target = await freshTarget();
         const dir = mkdtempSync(join(work, "bin-"));
         const old = join(dir, "pg_restore");
         writeFileSync(old, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "pg_restore (PostgreSQL) 17.5"; exit 0; fi\nexec "${realPgRestore}" "$@"\n`);
         chmodSync(old, 0o755);
         await withEnv({ BACKUPDRILL_PG_RESTORE: old, BACKUPDRILL_PSQL: realPsql }, () =>
-          assert.rejects(restore(target), /pg_restore 17\.5 is too old to protect psql[\s\S]*--skip-auth/)
+          assert.rejects(restore(target), /pg_restore 17\.5 is older than the PostgreSQL client BackupDrill needs to open a backup/)
         );
         assert.deepEqual(await targetState(target), EMPTY);
       });

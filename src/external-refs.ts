@@ -25,7 +25,7 @@ import {
   type QualifiedName,
 } from "./dump-sql.js";
 import { libpqChildEnv, pgRestoreOutput, quoteIdent } from "./restore-engine.js";
-import { resolvePgRestoreBin } from "./pgbin.js";
+import { guardArchiveTool, resolvePgRestoreBin } from "./pgbin.js";
 import { connectPg } from "./supabase-ca.js";
 
 /** 一批最多带多少个不同的键去目标库查。uuid 键一批约 200 KB 参数,目标端一次反连接。 */
@@ -391,6 +391,8 @@ async function comparisonPlan(
  * 多选出来的表按 COPY 头里的全名再筛一遍。
  */
 async function scanDumpData(bin: string, dumpPath: string, scans: Scan[], client: pg.Client): Promise<void> {
+  const childEnv = libpqChildEnv();
+  await guardArchiveTool("pg_restore", bin, childEnv);
   const wanted = new Map<string, Scan[]>();
   const schemas = new Set<string>();
   const names = new Set<string>();
@@ -403,11 +405,12 @@ async function scanDumpData(bin: string, dumpPath: string, scans: Scan[], client
     }
   }
   const args = ["--data-only", "-f", "-"];
-  for (const schema of schemas) args.push("-n", schema);
-  for (const name of names) args.push("-t", name);
+  // 名字和选项写在同一个参数里:Debian 的 pg_wrapper 会先解析参数,单独的名字可能被它当成自己的选项
+  for (const schema of schemas) args.push(`--schema=${schema}`);
+  for (const name of names) args.push(`--table=${name}`);
   args.push(dumpPath);
 
-  const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: libpqChildEnv() });
+  const proc = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env: childEnv });
   let stderr = "";
   proc.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
   const exited = new Promise<number | null>((resolve, reject) => {

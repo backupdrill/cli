@@ -19,7 +19,7 @@ import type { AuthSection, ExtensionInfo, Manifest } from "./manifest.js";
 import { connectCancellable, manualAuthObjects, plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
 import { describeSqlstate } from "./auth-drill.js";
 import { parseGeneratedColumns, parseTableColumns } from "./dump-sql.js";
-import { localToolVersion, resolvePgRestoreBin, resolvePsqlBin } from "./pgbin.js";
+import { guardArchiveTool, localToolVersion, resolvePgRestoreBin, resolvePsqlBin, unpatchedClientProblem } from "./pgbin.js";
 import {
   afterCommit,
   credentialSafeDbArgs,
@@ -184,33 +184,20 @@ export async function largeObjectEntries(dumpPath: string): Promise<number> {
 }
 
 /**
- * pg_restore 从这些小版本起在 SQL 输出开头写 `\restrict <随机密钥>`:psql 读到它就进入受限模式,在对应的
- * \unrestrict 之前不执行任何元命令。归档内容(对象名、注释……)里混进来的 `\!` 之类因此不会在本机执行
- * (CVE-2025-8714,2025-08 的修复版本)。18 起全部带
- */
-const RESTRICT_SINCE: Record<number, number> = { 13: 22, 14: 19, 15: 14, 16: 10, 17: 6 };
-
-export function emitsRestrict([major, minor]: [number, number]): boolean {
-  return major >= 18 || (RESTRICT_SINCE[major] !== undefined && minor >= RESTRICT_SINCE[major]);
-}
-
-/**
- * psql 要能安全地执行 pg_restore 写出来的 SQL:pg_restore 得是带 \restrict 的版本,psql 和它同一个客户端包、
- * 不比它旧(旧 psql 不认识 \restrict)。返回拦下的原因,null = 可以
+ * psql 要能安全地执行 pg_restore 写出来的 SQL:pg_restore 和 psql 都得带 2026 年 11 月的安全修复(见
+ * pgbin.ts PATCHED_CLIENT_MINIMUMS;这些版本的 pg_restore 都在输出开头写 `\restrict <随机密钥>`,psql 读到
+ * 就进入受限模式),psql 和 pg_restore 同一个客户端包、不比它旧(旧 psql 不认识 \restrict)。
+ * 返回拦下的原因,null = 可以
  */
 export async function psqlProblem(): Promise<string | null> {
-  const psql = await localToolVersion(resolvePsqlBin());
+  const psql = await localToolVersion(resolvePsqlBin(), libpqChildEnv());
   if (!psql) {
     return "psql wasn't found; it comes with pg_restore in the PostgreSQL client package (or set BACKUPDRILL_PSQL)";
   }
-  const pgRestore = await localToolVersion(resolvePgRestoreBin());
+  const pgRestore = await localToolVersion(resolvePgRestoreBin(), libpqChildEnv());
   if (!pgRestore) return "the pg_restore version couldn't be read";
-  if (!emitsRestrict(pgRestore)) {
-    return (
-      `pg_restore ${pgRestore.join(".")} is too old to protect psql from commands carried in an archive ` +
-      "(needs 17.6, 16.10, 15.14, 14.19, 13.22 or newer); update the PostgreSQL client"
-    );
-  }
+  const unpatched = unpatchedClientProblem("pg_restore", pgRestore) ?? unpatchedClientProblem("psql", psql);
+  if (unpatched) return unpatched;
   if (psql[0] < pgRestore[0] || (psql[0] === pgRestore[0] && psql[1] < pgRestore[1])) {
     return `psql ${psql.join(".")} is older than pg_restore ${pgRestore.join(".")}; install a psql from the same client package`;
   }
@@ -405,6 +392,8 @@ export async function restoreWithAuth(opts: {
   onGrantsApplied?: () => Promise<void> | void;
 }): Promise<AuthRestoreRun> {
   const pgRestore = resolvePgRestoreBin();
+  // 这一路用 pg_restore 生成 SQL、交给 psql 执行:两个都先过安全版本闸,不合格就什么都不启动
+  await guardArchiveTool("pg_restore", pgRestore, libpqChildEnv());
   const extensions = opts.extensions ?? [];
   const prepared = await prepareMainRestore(pgRestore, opts.dumpPath, opts.connString, opts.listDir, {
     alsoFullyDumped: AUTH_TABLE_KEYS,
@@ -425,6 +414,10 @@ export async function restoreWithAuth(opts: {
   // 连接方式和 pg_restore 直连目标时完全一样:TLS 校验、密码只走环境变量
   const { url, env } = credentialSafeDbArgs(dumpUrlFor(opts.connString));
   const childEnv = libpqChildEnv(env, process.env, { supabaseHost: isSupabaseHost(opts.connString), urlSslMode: urlSslModeOf(url) });
+  // psql 执行的是归档生成的 SQL:用它真正运行时的环境查版本
+  // 二进制只取一次:查版本的和下面启动的是同一个
+  const psqlBin = resolvePsqlBin();
+  await guardArchiveTool("psql", psqlBin, childEnv);
   if (interrupted()) return { transaction: "rolled_back", failure: "interrupted before anything was written", triggers: [] };
   // 开事务之前记下目标是哪个库:事后拿事务号问结果时先核对
   const identityClient = await connectPg(opts.connString);
@@ -435,7 +428,7 @@ export async function restoreWithAuth(opts: {
     await identityClient.end().catch(() => {});
   }
   // -X 不读用户的 psqlrc(它能改掉错误处理、把数据回显到终端);-A -t 只输出值,标记行原样可读
-  const psql = spawn(resolvePsqlBin(), ["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "--dbname", url], {
+  const psql = spawn(psqlBin, ["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "--dbname", url], {
     stdio: ["pipe", "pipe", "pipe"],
     env: childEnv,
   });
@@ -488,9 +481,17 @@ export async function restoreWithAuth(opts: {
   /** 把一个 pg_restore -f - 的输出整段喂给 psql。返回生成端的失败原因;psql 先退出了返回 null(由 psql 的报错说明) */
   const generate = async (list: string, archivePath: string, what: string): Promise<string | null> => {
     if (interrupted()) return "interrupted";
+    // 每次启动前都查一遍实际要用的 pg_restore(和开头那次之间,PATH 或安装可能变了)
+    const genEnv = libpqChildEnv();
+    try {
+      await guardArchiveTool("pg_restore", pgRestore, genEnv);
+    } catch (error) {
+      return (error as Error).message;
+    }
+    if (interrupted()) return "interrupted";
     const gen = spawn(pgRestore, ["--no-owner", "--no-privileges", "-f", "-", `--use-list=${list}`, archivePath], {
       stdio: ["ignore", "pipe", "pipe"],
-      env: libpqChildEnv(),
+      env: genEnv,
     });
     const forget = stopOnInterrupt(gen);
     let genStderr = "";
