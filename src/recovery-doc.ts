@@ -14,6 +14,12 @@ import { SUPABASE_ROOT_CA } from "./supabase-ca.js";
 import { PATCHED_CLIENT_LIST } from "./pgbin.js";
 
 /**
+ * 手册里提到的 CLI 最低版本。2.14.1 起 restore 和演练会拒绝没打 2026 年 11 月安全补丁的 pg_restore / psql
+ * (pgbin.ts),和托管下载脚本打印的 "Use BackupDrill 2.14.1 or later" 一致
+ */
+const MIN_SAFE_CLI = "2.14.1";
+
+/**
  * 原样写进 RECOVERY.md 的一段文字(例如 Auth 失败的原因,里面有从系统目录读来的约束名、索引名):放进代码段里,
  * Markdown 不再解释里面的任何东西(链接、强调、HTML,GFM 也不会把裸网址自动变成链接)。按 CommonMark 的规则,
  * 包住它的反引号要比里面最长的一串反引号多一个;两边各加一个空格,文字本身以反引号或空格开头结尾也不受影响。
@@ -687,7 +693,7 @@ without changing the target.`;
     : auth
     ? `## ${cliHeading}
 
-\`backupdrill restore\` ${source.kind === "download" ? "2.12.0" : "2.10.0"} and newer does step 4 for you: the Auth users and the
+\`backupdrill restore\` ${MIN_SAFE_CLI} and newer does step 4 for you: the Auth users and the
 database go in one transaction, and it checks the target before writing anything.
 It needs \`psql\` from the same PostgreSQL client package as \`pg_restore\`.
 
