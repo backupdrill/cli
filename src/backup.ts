@@ -721,7 +721,19 @@ async function dumpWithAuth(
   mode: AuthMode,
   plan: Extract<AuthPlan, { kind: "dump" }>,
   hooks?: IncrementalHooks,
-  beforePlain?: () => Promise<{ relationBytes: number | null }>
+  beforePlain?: () => Promise<{ relationBytes: number | null }>,
+  options: {
+    /**
+     * 调用方已经听到 plain、"可以放快照"也发过了(这次用的是引擎自己的快照):每次尝试只给副本和"读完了",
+     * 不再说 dump 模式(plain 之后不能再说 snapshot)、不再说可以放快照
+     */
+    callerToldPlain?: boolean;
+    /**
+     * 用的是调用方的快照、主 dump 一个字节都没写出就失败时:不按普通方式导一份不带 Auth 的,而是交给它
+     * (runBackup 改用引擎自己的快照照常做带 auth.dump 的全量)
+     */
+    ownSnapshotFallback?: () => Promise<{ main: { bytes: number; sha256: string }; auth: AuthSection }>;
+  } = {}
 ): Promise<{ main: { bytes: number; sha256: string }; auth: AuthSection }> {
   const { shared, inspection } = plan;
   let mainStarted = false;
@@ -766,7 +778,8 @@ async function dumpWithAuth(
       upload: (body) => writer.uploadDump(body, relationBytes),
       tap: openTap(hooks),
       // 读完的通知立刻发;Auth dump 也导入同一个快照:它导入了(第一个字节到了)或已经结束,才通知可以放掉快照
-      onReadEnd: () => notifyDumpReadEnd(hooks, authStartedP),
+      onReadEnd: () =>
+        options.callerToldPlain ? callHook(() => hooks?.onDumpReadEnd?.()) : notifyDumpReadEnd(hooks, authStartedP),
       onFirstByte: () => {
         mainStarted = true;
         clearTimeout(mainStartWatchdog);
@@ -788,17 +801,30 @@ async function dumpWithAuth(
     // Auth 的连接上面已经全部放掉,Auth 这次不做,主 dump 按今天的方式重导一次。
     // 重导再失败,就是今天也会失败的情况,照常报错
     if (!mainStarted) {
+      if (options.ownSnapshotFallback) {
+        log.warn(
+          `The database dump couldn't start under the incremental snapshot (${shortReason(error)}); ` +
+            `backing up the usual way, Auth users included.`
+        );
+        // 先说这次是 plain、快照可以放了,再开下一次导出:调用方不会把之后的字节当成它快照里的,也能马上放掉协调连接
+        // (失败那次可能在 pg_dump 起来之前就失败了,没发过"可以放快照";多发一次调用方本来就要接得住)
+        notifyDumpMode(hooks, "plain");
+        callHook(() => hooks?.onSnapshotReleasable?.());
+        return await options.ownSnapshotFallback();
+      }
       log.warn(`The database dump couldn't start alongside the Auth export (${shortReason(error)}); dumping it the usual way.`);
       // 先说这次是 plain,再开重导那次的副本:调用方不会把它当成快照里的字节、去起旁路读取
-      notifyDumpMode(hooks, "plain");
-      const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks, beforePlain);
+      if (!options.callerToldPlain) notifyDumpMode(hooks, "plain");
+      const plain = await plainDumpAfterAuthReleased(
+        config, writer, pgDumpBin, relationBytes, hooks, beforePlain, { releasableSent: options.callerToldPlain }
+      );
       return { main: plain, auth: authNotDone(mode, "snapshot_unavailable") };
     }
     throw error;
   }
 
   clearTimeout(mainStartWatchdog);
-  notifyDumpMode(hooks, "snapshot");
+  if (!options.callerToldPlain) notifyDumpMode(hooks, "snapshot");
   // 主 dump 已经完成:Auth 两张表通常几秒就导完。万一那边卡住,最多再等这么久就放弃,
   // 不能让整份备份(以及 worker 的串行队列)陪着它挂住。到点就立刻判失败往下走,
   // 不再等 authRun 收尾——卡住的可能正是它
@@ -1084,6 +1110,8 @@ export async function runBackup(
   // 导入快照的 pg_dump 失败、退回普通 dump 时,快照里读的元数据和授权就和这份 dump 不是同一刻了:
   // 在普通 dump 开始前重读,之后按普通路径前后两次核对
   let underSnapshot = pinned !== null;
+  // 钩子路径改用引擎自己的快照、又没另备 auth.dump 时那次 planAuth 的结论(见 ownSnapshotBackup)
+  let ownSnapshotAuth: AuthSection | undefined;
   // 只在元数据确实来自调用方快照时才需要;连接名额一时满了(刚放掉的 Auth 连接还没退出)稍等再试,和普通重导同一个规矩
   const refreshMetadata = async (): Promise<{ relationBytes: number | null }> => {
     underSnapshot = false;
@@ -1097,7 +1125,8 @@ export async function runBackup(
       const again = authInMainDump(authMode, db, !tokensWarned);
       if (again?.kind === "settled") auth = again.section;
       else if (again?.kind === "none") auth = undefined;
-      else if (authFromMainDump) auth = authNotDone(authMode, "snapshot_unavailable");
+      // 主 dump 之前带着 Auth、这次又不带了:退回另备 auth.dump 的结论(改用引擎自己的快照时是那次 planAuth 的结论)
+      else if (authFromMainDump) auth = ownSnapshotAuth ?? authNotDone(authMode, "snapshot_unavailable");
       // 下一次重读按这次的结论比:某次重读时 auth 进了范围、再下一次又出去了,也要改回"没备上"
       authFromMainDump = again?.kind === "settled";
     }
@@ -1128,18 +1157,60 @@ export async function runBackup(
   // 这次的 Auth 结论是不是"主 dump 自己带着 Auth"定下的、token 提醒说过没有:退回普通 dump 时按重读的元数据重算
   let authFromMainDump = authInMainDump(authMode, db, false)?.kind === "settled";
   const tokensWarned = db.authTablesDumped.includes("users");
-  // 调用方的快照读元数据时就用不了:Auth 也不再去导入它、不去扫 Auth 表(就算成了也不能用:主 dump 不在那个快照里),
-  // 只按主 dump 自己带不带 Auth 定结论,另备 auth.dump 这次不做
-  const authPlan: AuthPlan = hooks && !pinned
+  // 另备 auth.dump 的项目(Auth 不在主 dump 里):钩子路径上 Auth 没能在调用方的快照里做时(快照一开始就用不了、
+  // Auth 导入不了它、主 dump 和 Auth 一起起不来),这次就不再用调用方的快照,改用引擎自己的快照,
+  // 和不带钩子的备份一样照常出带 auth.dump 的全量(主库和 Auth 还是同一刻)。增量这一天不计数,客户这天的备份不缺 Auth
+  const separateAuth = authInMainDump(authMode, db, false) === null;
+  const ownSnapshotBackup = async (): Promise<{ main: { bytes: number; sha256: string }; auth?: AuthSection }> => {
+    // 按当前元数据重新定(期间 auth 可能进了备份范围):这之后重读元数据、重算 Auth 都按这次的计划
+    const plan = await planAuth(writer, authMode, db, config.databaseUrl);
+    authPlan = plan;
+    if (plan.kind === "dump") {
+      return dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, plan, hooks, refreshBeforeRetry, { callerToldPlain: true });
+    }
+    // 不另备 auth.dump(自己的快照也建不起来、目标放不了、auth 进了主 dump……):主 dump 按普通方式导,
+    // Auth 先按这次的结论记;重试前重读元数据时照常重算(refreshMetadata)
+    if (plan.kind === "settled") auth = ownSnapshotAuth = plan.section;
+    const main = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks, refreshBeforeRetry, { releasableSent: true });
+    return { main };
+  };
+  // 调用方的快照读元数据时就用不了:主 dump 不在那个快照里,Auth 也不去导入它。
+  // 另备 auth.dump 的走引擎自己的快照(见上);Auth 在主 dump 里或关着的,只按主 dump 自己带不带 Auth 定结论
+  let useOwnSnapshot = Boolean(hooks && !pinned && separateAuth);
+  let authPlan: AuthPlan = hooks && !pinned
     ? authInMainDump(authMode, db) ?? { kind: "settled", section: authNotDone(authMode, "snapshot_unavailable") }
     : await planAuth(writer, authMode, db, config.databaseUrl, callerSnapshotId);
-  let auth: AuthSection | undefined = authPlan.kind === "settled" ? authPlan.section : undefined;
+  // 元数据在调用方的快照里读成了,Auth 却导入不了它(或连接一直排不上):同上,改用引擎自己的快照。
+  // 先告诉调用方 plain、快照可以放了;元数据和授权按普通方式重读(之后的 dump 不在调用方的快照里)
+  if (pinned && separateAuth && authPlan.kind === "settled" && authPlan.section.reason === "snapshot_unavailable") {
+    log.warn("The Auth export couldn't use the incremental snapshot; backing up the usual way, Auth users included.");
+    notifyDumpMode(hooks, "plain");
+    callHook(() => hooks?.onSnapshotReleasable?.());
+    await refreshMetadata();
+    useOwnSnapshot = true;
+  }
+  let auth: AuthSection | undefined = authPlan.kind === "settled" && !useOwnSnapshot ? authPlan.section : undefined;
 
   log.step(`Dumping → ${writer.describe("dump.pgcustom")}`);
   let bytes: number;
   let sha256: string;
-  if (authPlan.kind === "dump") {
-    const result = await dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, authPlan, hooks, refreshForPlain);
+  if (useOwnSnapshot) {
+    const result = await ownSnapshotBackup();
+    ({ bytes, sha256 } = result.main);
+    if (result.auth) auth = result.auth;
+  } else if (authPlan.kind === "dump") {
+    const result = await dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, authPlan, hooks, refreshForPlain, {
+      // 用调用方的快照时,主 dump 起不来就改用引擎自己的快照(先按普通方式重读元数据和授权)
+      ...(pinned
+        ? {
+            ownSnapshotFallback: async () => {
+              await refreshMetadata();
+              const own = await ownSnapshotBackup();
+              return { main: own.main, auth: own.auth ?? auth ?? authNotDone(authMode, "snapshot_unavailable") };
+            },
+          }
+        : {}),
+    });
     ({ bytes, sha256 } = result.main);
     auth = result.auth;
   } else if (snapshotHooks) {

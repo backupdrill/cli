@@ -606,7 +606,9 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
             { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpMode: (mode) => modes.push(mode) } });
           assert.deepEqual(modes, ["plain"]);
           assert.ok(!manifest.database.schemas.includes("auth"));
-          assert.deepEqual(manifest.auth, { status: "failed", reason: "snapshot_unavailable" });
+          // 最后那份 dump 里没有 auth:结论回到另备 auth.dump 那条路的判断(2.16.3 起快照用不了时走引擎自己的快照,
+          // 这里的目标放不了 auth.dump),不能留着第二次重读时的"主 dump 带着 Auth"
+          assert.deepEqual(manifest.auth, { status: "failed", reason: "unsupported_destination" });
         } finally {
           await sql(url, "drop schema if exists auth cascade; drop schema if exists app_x cascade;");
         }
@@ -901,20 +903,115 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         }
       });
 
-      await t.test("with Auth on: a snapshot that cannot be imported leaves Auth out and the main dump plain", async () => {
+      // 2.16.3 起:钩子路径上调用方的快照用不了时,另备 auth.dump 的项目改用引擎自己的快照,客户这天的备份照样带 Auth
+      const authArchiveText = async (mem) => {
+        const dir = mkdtempSync(join(tmpdir(), "bd-incr-auth-own-"));
+        try {
+          const file = join(dir, "auth.dump");
+          writeFileSync(file, mem.files.get("auth.dump"));
+          const { stdout } = await x(process.env.BACKUPDRILL_PG_RESTORE || "pg_restore", ["--data-only", "-f", "-", file], { maxBuffer: 64 * 1024 * 1024 });
+          return String(stdout);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      };
+      const assertAuthIncluded = (manifest, mem) => {
+        assert.equal(manifest.auth.status, "included", JSON.stringify(manifest.auth));
+        assert.ok(manifest.auth.rows.users >= 4, JSON.stringify(manifest.auth.rows));
+        assert.ok(mem.files.get("auth.dump")?.length > 0, "auth.dump is in the snapshot");
+        assert.equal(createHash("sha256").update(mem.files.get("auth.dump")).digest("hex"), manifest.auth.dump.sha256);
+        assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+      };
+
+      await t.test("with Auth on: a snapshot that cannot be imported falls back to the engine's own snapshot, Auth included", async () => {
         const mem = readableMemoryStore();
         const modes = [];
+        const events = [];
         const manifest = await runBackup(
           { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
-          { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpMode: (m) => modes.push(m) } },
+          { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpMode: (m) => modes.push(m),
+            onDumpReadEnd: () => events.push("read end"), onSnapshotReleasable: () => events.push("releasable") } },
         );
+        // 调用方只听到一次 plain(之后不再说 snapshot)、一次"可以放快照"(在任何 pg_dump 之前),读完照常报
         assert.deepEqual(modes, ["plain"]);
-        assert.ok(mem.files.get("dump.pgcustom").length > 0);
-        assert.notEqual(manifest.auth.status, "included", JSON.stringify(manifest.auth));
-        assert.equal(manifest.auth.reason, "snapshot_unavailable");
+        assert.deepEqual(events, ["releasable", "read end"]);
+        assertAuthIncluded(manifest, mem);
+        assert.ok((await authArchiveText(mem)).includes("pw@example.test"));
       });
 
-      await t.test("with Auth on: another failure before the first main dump byte also falls back to plain", async (t) => {
+      await t.test("with Auth on: connections full while reading under the snapshot, the backup still has Auth", async (t) => {
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        const realConnect = pg.Client.prototype.connect;
+        let refused = 0;
+        // 引擎在调用方快照里读元数据的那条连接撞上名额满(53300);之后的连接照常
+        const connectMock = t.mock.method(pg.Client.prototype, "connect", async function (...args) {
+          if (refused === 0) {
+            refused++;
+            throw Object.assign(new Error("sorry, too many clients already"), { code: "53300" });
+          }
+          return realConnect.apply(this, args);
+        });
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          const mem = readableMemoryStore();
+          const modes = [];
+          const manifest = await runBackup(
+            { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
+            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m),
+              onSnapshotReleasable: () => void coordinator.query("rollback").catch(() => {}) } },
+          );
+          assert.equal(refused, 1);
+          assert.deepEqual(modes, ["plain"]);
+          assertAuthIncluded(manifest, mem);
+        } finally {
+          connectMock.mock.restore();
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+        }
+      });
+
+      await t.test("with Auth on: metadata reads the snapshot but the Auth export can't import it; the whole backup moves to the engine's own snapshot", async (t) => {
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        const realQuery = pg.Client.prototype.query;
+        let imports = 0;
+        // 第一次导入调用方快照(读元数据)照常;第二次(Auth 导出前的统计)导入失败,像经连接池时那样
+        const queryMock = t.mock.method(pg.Client.prototype, "query", function (...args) {
+          const text = typeof args[0] === "string" ? args[0] : args[0]?.text;
+          if (typeof text === "string" && /^set transaction snapshot/i.test(text) && ++imports === 2) {
+            return Promise.reject(new Error("invalid snapshot identifier"));
+          }
+          return realQuery.apply(this, args);
+        });
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          // 调用方快照之后注册的用户:改用引擎自己的快照后,它就在 Auth 归档里(这份备份和调用方的快照无关了)
+          await sql(url, "insert into auth.users (id, email) values ('66666666-6666-6666-6666-666666666666', 'after-export@example.test')");
+          const mem = readableMemoryStore();
+          const modes = [];
+          const events = [];
+          const manifest = await runBackup(
+            { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
+            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m),
+              onDumpReadEnd: () => events.push("read end"), onSnapshotReleasable: () => events.push("releasable") } },
+          );
+          assert.ok(imports >= 3, `metadata, the failed Auth import, then the engine's own snapshot (${imports})`);
+          assert.deepEqual(modes, ["plain"]);
+          assert.deepEqual(events, ["releasable", "read end"]);
+          assertAuthIncluded(manifest, mem);
+          assert.ok((await authArchiveText(mem)).includes("after-export@example.test"), "the backup is from the engine's own snapshot");
+        } finally {
+          queryMock.mock.restore();
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+          await sql(url, "delete from public.profiles where id = '66666666-6666-6666-6666-666666666666'; delete from auth.users where id = '66666666-6666-6666-6666-666666666666'").catch(() => {});
+        }
+      });
+
+      await t.test("with Auth on: another failure before the first main dump byte moves to the engine's own snapshot, Auth included", async (t) => {
         const coordinator = new pg.Client({ connectionString: url });
         await coordinator.connect();
         try {
@@ -942,12 +1039,15 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
             { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m),
               onDumpReadEnd: () => events.push("read end"), onSnapshotReleasable: () => events.push("releasable") } },
           );
-          assert.equal(authUpload.mock.callCount(), 1);
-          assert.ok(mem.files.get("dump.pgcustom").length > 0);
-          assert.equal(manifest.auth.reason, "snapshot_unavailable");
+          // 失败那次和改用引擎自己快照的那次各传一份 Auth;最后算数的是第二份
+          assert.equal(authUpload.mock.callCount(), 2);
+          assertAuthIncluded(manifest, mem);
           assert.deepEqual(modes, ["plain"]);
-          // 失败和重导都是一次主 dump 尝试,两次都先通知读完,再通知可以放快照
-          assert.deepEqual(events, ["read end", "releasable", "read end", "releasable"]);
+          // 失败那次:读完、可以放快照;改用自己的快照之前再说一次可以放(失败可能发生在 pg_dump 起来之前);
+          // 之后那次只报读完
+          assert.deepEqual(events.filter((e) => e === "read end").length, 2, events.join(","));
+          assert.ok(events.filter((e) => e === "releasable").length >= 1, events.join(","));
+          assert.equal(events.at(-1), "read end", events.join(","));
         } finally {
           await coordinator.query("rollback").catch(() => {});
           await coordinator.end();
