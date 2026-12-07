@@ -85,9 +85,10 @@ export interface RestoreResult {
    */
   auth?: RestoreAuthResult;
   /**
-   * 2.16.0 起,快照记了 Storage 访问规则时:有没有在目标上照原样建好。没记的快照没有这一项。
+   * 2.16.0 起,快照记了 Storage 访问规则、且这次连同文件一起恢复进目标时:有没有在目标上照原样建好。
+   * 没记的快照、只恢复数据库的运行(2.16.2 起,含托管恢复)没有这一项。
    * 不算数据库检查,不进 databaseChecks、不改变 databaseVerified(数据是全的,只是文件对 API 角色一律拒绝);
-   * 和 Storage 回传的问题一样,CLI 没建上时以 1 退出,托管调用方据此在报告里留下"重建规则"那一项
+   * 和 Storage 回传的问题一样,CLI 没建上时以 1 退出
    */
   storagePolicies?: StoragePolicyRestore;
 }
