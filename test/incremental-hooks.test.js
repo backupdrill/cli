@@ -125,6 +125,92 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
         }
       });
 
+      await t.test("metadata and grants come from the caller's snapshot; a plain fallback re-reads them", async (t) => {
+        await sql(url, "do $$ begin if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if; end $$;");
+        const config = { projectName: "demo", schemas: ["public"], databaseUrl: url };
+        const tableNames = (manifest) => manifest.database.tables.map((table) => table.name);
+        const anonOnItems = (manifest) => manifest.database.grants.find((g) => g.kind === "table" && g.name === "items")?.privileges.anon;
+        const restoredList = async (dump) => {
+          const dir = mkdtempSync(join(tmpdir(), "bd-incr-hooks-"));
+          const file = join(dir, "dump.pgcustom");
+          writeFileSync(file, dump);
+          try {
+            return String((await x(process.env.BACKUPDRILL_PG_RESTORE || "pg_restore", ["-l", file], { maxBuffer: 16 * 1024 * 1024 })).stdout);
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+        };
+        const holdSnapshot = async () => {
+          const coordinator = new pg.Client({ connectionString: url });
+          await coordinator.connect();
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          return { id, release: async () => { await coordinator.query("rollback").catch(() => {}); await coordinator.end(); } };
+        };
+        const afterSnapshot = "create table public.after_snapshot (id int primary key); grant select on public.items to anon;";
+        const cleanUp = "drop table if exists public.after_snapshot; revoke select on public.items from anon;";
+
+        // 导入了快照:快照之后才建的表、才加的授权,manifest 不记(dump 里也没有),两边是同一刻
+        let held = await holdSnapshot();
+        try {
+          await sql(url, afterSnapshot);
+          const mem = memoryStore();
+          const modes = [];
+          const manifest = await runBackup(config, { store: mem.store, incremental: { snapshotId: held.id, onDumpMode: (mode) => modes.push(mode) } });
+          assert.deepEqual(modes, ["snapshot"]);
+          assert.ok(!tableNames(manifest).includes("after_snapshot"), "a table created after the snapshot is not in the manifest");
+          assert.ok(!(await restoredList(mem.files.get("dump.pgcustom"))).includes("after_snapshot"), "nor in the dump");
+          assert.equal(anonOnItems(manifest), undefined, "a grant added after the snapshot is not recorded");
+        } finally {
+          await held.release();
+          await sql(url, cleanUp);
+        }
+
+        // 主 dump 导入快照失败、退回普通 dump:元数据和授权在普通 dump 开始前重读,和这份 dump 对得上
+        usePgDumpWrapper(t, "bd-incr-nosnap-", `for a in "$@"; do case "$a" in --snapshot=*) echo "pg_dump: error: could not import snapshot" >&2; exit 1;; esac; done
+exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
+`);
+        held = await holdSnapshot();
+        try {
+          await sql(url, afterSnapshot);
+          const mem = memoryStore();
+          const modes = [];
+          const manifest = await runBackup(config, { store: mem.store, incremental: { snapshotId: held.id, onDumpMode: (mode) => modes.push(mode) } });
+          assert.deepEqual(modes, ["plain"]);
+          assert.ok(tableNames(manifest).includes("after_snapshot"), "the plain dump has the new table, so the manifest lists it");
+          assert.ok((await restoredList(mem.files.get("dump.pgcustom"))).includes("after_snapshot"));
+          assert.deepEqual(anonOnItems(manifest), ["SELECT"], "the grant held across the plain dump is recorded");
+        } finally {
+          await held.release();
+          await sql(url, cleanUp);
+        }
+      });
+
+      await t.test("a snapshot that cannot be imported at all: the whole backup runs the usual way and says plain", async () => {
+        // 调用方已经放掉了快照:元数据读不到快照,主 dump 也不导入它
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        await coordinator.query("begin isolation level repeatable read read only");
+        const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+        await coordinator.query("rollback");
+        await coordinator.end();
+        await sql(url, "create table public.after_release (id int primary key);");
+        try {
+          const mem = memoryStore();
+          const modes = [];
+          const events = [];
+          const manifest = await runBackup(
+            { projectName: "demo", schemas: ["public"], databaseUrl: url },
+            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (mode) => modes.push(mode), onDumpReadEnd: () => events.push("read end") } },
+          );
+          assert.deepEqual(modes, ["plain"]);
+          assert.deepEqual(events, ["read end"]);
+          assert.ok(manifest.database.tables.some((table) => table.name === "after_release"));
+        } finally {
+          await sql(url, "drop table if exists public.after_release;");
+        }
+      });
+
       await t.test("a throwing hook getter warns once and the backup still completes", async (t) => {
         const coordinator = new pg.Client({ connectionString: url });
         await coordinator.connect();
@@ -160,14 +246,14 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
             onDumpMode: (m) => modes.push(m), onDumpReadEnd: () => { readEnds++; } } },
         );
         assert.deepEqual(modes, ["plain"]);
-        // 每次尝试各通知一次:导入快照失败的那次、普通重导的那次
-        assert.equal(readEnds, 2);
+        // 快照在读元数据时就导入不了:主 dump 不再先试一次导入,直接按普通方式导,只有这一次尝试
+        // (导入快照的 dump 失败后重导的那条路,见"a plain fallback re-reads them")
+        assert.equal(readEnds, 1);
         assert.ok(mem.files.get("dump.pgcustom").length > 0);
-        // 第一次尝试的副本带错结束,最后一次成功的那份与上传相同
         const results = await Promise.all(taps);
-        assert.ok(results[0] instanceof Error, "the failed attempt's copy ends with an error");
-        assert.ok(results.at(-1).equals(mem.files.get("dump.pgcustom")));
-        assert.equal(createHash("sha256").update(results.at(-1)).digest("hex"), manifest.dump.sha256);
+        assert.equal(results.length, 1);
+        assert.ok(results[0].equals(mem.files.get("dump.pgcustom")));
+        assert.equal(createHash("sha256").update(results[0]).digest("hex"), manifest.dump.sha256);
       });
 
       await t.test("a tap or mode callback that fails never fails the backup", async () => {

@@ -2,6 +2,7 @@ import { spawn, execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Readable, Transform } from "node:stream";
 import { promisify } from "node:util";
+import type { Client } from "pg";
 import type { BackupConfig } from "./config.js";
 import { s3SnapshotStore, type DumpUpload, type SnapshotStore, type SnapshotWriter } from "./snapshot-store.js";
 import { MANIFEST_SCHEMA_VERSION } from "./manifest.js";
@@ -90,6 +91,42 @@ async function inspectDatabase(
   // 非 Supabase(本 CLI 不限制目标)→ 保持默认,别把开源用户挡在门外
   const client = await connectPg(databaseUrl);
   try {
+    return await inspectWith(client, patterns);
+  } finally {
+    await client.end();
+  }
+}
+
+/**
+ * 在调用方导出的快照里读元数据和授权(增量备份的钩子路径):主 dump 也导入这个快照,manifest 记的表、扩展、授权
+ * 和 dump 里的就是同一刻。快照导入不了(多半是经连接池、或调用方已经放掉了)返回 null,调用方整次按普通方式备份
+ */
+async function inspectUnderSnapshot(
+  databaseUrl: string,
+  patterns: string[],
+  snapshotId: string
+): Promise<{ db: DbFacts; grants: IdentifiedGrants[] } | null> {
+  const client = await connectPg(databaseUrl);
+  try {
+    await client.query("begin isolation level repeatable read read only");
+    try {
+      // 快照号在 runBackup 入口已按格式核过(只有十六进制和连字符),才能直接拼进语句;SET TRANSACTION SNAPSHOT 不收参数
+      await client.query(`set transaction snapshot '${snapshotId}'`);
+    } catch (error) {
+      log.warn(`Couldn't read the database under the incremental snapshot (${shortReason(error)}); backing it up the usual way.`);
+      return null;
+    }
+    const db = await inspectWith(client, patterns);
+    const grants = await captureIdentifiedGrants(client, db.schemas);
+    return { db, grants };
+  } finally {
+    await client.query("rollback").catch(() => {});
+    await client.end();
+  }
+}
+
+async function inspectWith(client: Client, patterns: string[]): Promise<DbFacts> {
+  {
     const version = await client.query<{ server_version: string }>(
       "show server_version"
     );
@@ -171,8 +208,6 @@ async function inspectDatabase(
       extensions: extensions.rows,
       relationBytes: measuredBytes,
     };
-  } finally {
-    await client.end();
   }
 }
 
@@ -657,7 +692,8 @@ async function dumpWithAuth(
   relationBytes: number | null,
   mode: AuthMode,
   plan: Extract<AuthPlan, { kind: "dump" }>,
-  hooks?: IncrementalHooks
+  hooks?: IncrementalHooks,
+  beforePlain?: () => Promise<void>
 ): Promise<{ main: { bytes: number; sha256: string }; auth: AuthSection }> {
   const { shared, inspection } = plan;
   let mainStarted = false;
@@ -725,7 +761,7 @@ async function dumpWithAuth(
     // 重导再失败,就是今天也会失败的情况,照常报错
     if (!mainStarted) {
       log.warn(`The database dump couldn't start alongside the Auth export (${shortReason(error)}); dumping it the usual way.`);
-      const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks);
+      const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks, beforePlain);
       notifyDumpMode(hooks, "plain");
       return { main: plain, auth: authNotDone(mode, "snapshot_unavailable") };
     }
@@ -783,8 +819,11 @@ async function plainDumpAfterAuthReleased(
   writer: SnapshotWriter,
   pgDumpBin: string,
   relationBytes: number | null,
-  hooks?: IncrementalHooks
+  hooks?: IncrementalHooks,
+  /** 退回普通 dump 之前:在快照里读的元数据和授权不再对得上,重读(见 runBackup 的 refreshForPlain) */
+  beforePlain?: () => Promise<void>
 ): Promise<{ bytes: number; sha256: string }> {
+  await beforePlain?.();
   const delays = [1000, 3000];
   for (let attempt = 0; ; attempt++) {
     let started = false;
@@ -860,7 +899,8 @@ async function dumpUnderCallerSnapshot(
   writer: SnapshotWriter,
   pgDumpBin: string,
   relationBytes: number | null,
-  hooks: IncrementalHooks
+  hooks: IncrementalHooks,
+  beforePlain?: () => Promise<void>
 ): Promise<{ bytes: number; sha256: string }> {
   let started = false;
   try {
@@ -881,7 +921,7 @@ async function dumpUnderCallerSnapshot(
   } catch (error) {
     if (started) throw error;
     log.warn(`The database dump couldn't import the incremental snapshot (${shortReason(error)}); dumping it the usual way.`);
-    const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks);
+    const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks, beforePlain);
     notifyDumpMode(hooks, "plain");
     return plain;
   }
@@ -921,7 +961,11 @@ export async function runBackup(
   const pgDumpBin = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
 
   log.step("Inspecting database…");
-  const db = await inspectDatabase(config.databaseUrl, config.schemas);
+  // 增量钩子:元数据和"转储前"那次授权都在调用方的快照里读,和导入同一快照的 pg_dump 是同一刻
+  // (快照之后才建的表不能进 manifest,之后才加的授权也不能记下)。快照读不到就整次按普通方式备份
+  const hooks = opts.incremental;
+  const pinned = hooks ? await inspectUnderSnapshot(config.databaseUrl, config.schemas, hooks.snapshotId) : null;
+  let db = pinned?.db ?? (await inspectDatabase(config.databaseUrl, config.schemas));
   // 授权、Auth 判断、manifest 用解析出来的 schema 名字;pg_dump 拿原样的模式(见 schema-patterns.ts)
   const serverMajor = majorOf(db.serverVersionNum);
   log.ok(
@@ -954,25 +998,44 @@ export async function runBackup(
 
   // 授权在转储前后各读一次,只记两次都有的(为什么见 grantsHeldThroughout)。
   // 哪次读不到都让备份失败,不留一份缺授权记录的快照:恢复端把"没有记录"当成 2.9.0 之前的旧快照,
-  // 按 Supabase 以前的默认授权开放 public,会把源库关着的表打开
-  const grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
+  // 按 Supabase 以前的默认授权开放 public,会把源库关着的表打开。
+  // 钩子路径在快照里读过了:那就是 pg_dump 那一刻的授权,不用前后两次
+  let grantsBeforeDump = pinned?.grants ?? (await readGrants(config.databaseUrl, db.schemas));
+  // 导入快照的 pg_dump 失败、退回普通 dump 时,快照里读的元数据和授权就和这份 dump 不是同一刻了:
+  // 在普通 dump 开始前重读,之后按普通路径前后两次核对
+  let underSnapshot = pinned !== null;
+  const refreshForPlain = async () => {
+    underSnapshot = false;
+    db = await inspectDatabase(config.databaseUrl, config.schemas);
+    grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
+  };
+  // 快照读不到时,主 dump 不导入调用方的快照(钩子只用来送副本和通知)
+  const snapshotHooks = pinned ? hooks : undefined;
 
   // Auth 用户另备一份(2.10.0 起,见 auth-backup.ts)。库调用方没传 = 关闭:不另导 auth.dump、pg_dump 不带 --snapshot,
   // manifest 里没有 auth 段。共享快照在转储前一刻才导出,尽量少占连接
   const authMode: AuthMode = config.auth ?? "off";
-  const hooks = opts.incremental;
-  const authPlan = await planAuth(writer, authMode, db, config.databaseUrl, hooks);
+  let authPlan = await planAuth(writer, authMode, db, config.databaseUrl, hooks);
+  // 调用方的快照读元数据时导入不了、给 Auth 时却导入了(几乎不会):主 dump 不能用它(元数据不是那一刻的),Auth 这次也不做
+  if (hooks && !pinned && authPlan.kind === "dump") {
+    await authPlan.shared.release();
+    authPlan = { kind: "settled", section: authNotDone(authMode, "snapshot_unavailable") };
+  }
   let auth: AuthSection | undefined = authPlan.kind === "settled" ? authPlan.section : undefined;
 
   log.step(`Dumping → ${writer.describe("dump.pgcustom")}`);
   let bytes: number;
   let sha256: string;
   if (authPlan.kind === "dump") {
-    const result = await dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, authPlan, hooks);
+    const result = await dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, authPlan, hooks, refreshForPlain);
     ({ bytes, sha256 } = result.main);
     auth = result.auth;
+  } else if (snapshotHooks) {
+    ({ bytes, sha256 } = await dumpUnderCallerSnapshot(config, writer, pgDumpBin, db.relationBytes, snapshotHooks, refreshForPlain));
   } else if (hooks) {
-    ({ bytes, sha256 } = await dumpUnderCallerSnapshot(config, writer, pgDumpBin, db.relationBytes, hooks));
+    // 调用方的快照读不到:按普通方式导,副本和通知照常给调用方
+    ({ bytes, sha256 } = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks));
+    notifyDumpMode(hooks, "plain");
   } else {
     ({ bytes, sha256 } = await streamPgDump({
       databaseUrl: config.databaseUrl,
@@ -985,8 +1048,9 @@ export async function runBackup(
   if (auth) logAuthOutcome(auth, db.schemas);
 
   // 转储前解析的 schema 名字要在转储后还是同一份:中间有人建、删、改名了 schema,pg_dump 按它那一刻的样子导出,
-  // manifest 却记着之前的名字,两边对不上。pg_dump 的快照落在这两次解析之间,两次一样就说明它看到的也一样
-  const schemasAfterDump = await readSchemaNames(config.databaseUrl, config.schemas);
+  // manifest 却记着之前的名字,两边对不上。pg_dump 的快照落在这两次解析之间,两次一样就说明它看到的也一样。
+  // 在调用方的快照里读的(钩子路径):和 pg_dump 本来就是同一刻,不用再核
+  const schemasAfterDump = underSnapshot ? db.schemas : await readSchemaNames(config.databaseUrl, config.schemas);
   if (schemasAfterDump.join("\u0000") !== db.schemas.join("\u0000")) {
     throw new Error(
       `The schemas matching your patterns changed while the backup ran ` +
@@ -994,7 +1058,11 @@ export async function runBackup(
         `so this snapshot's manifest might not match its dump. Run the backup again.`
     );
   }
-  const grants = grantsHeldThroughout(grantsBeforeDump, await readGrants(config.databaseUrl, db.schemas));
+  // 在调用方快照里读的那一份就是 pg_dump 那一刻的授权:和它自己取交集,只是换成 manifest 记的形状
+  const grants = grantsHeldThroughout(
+    grantsBeforeDump,
+    underSnapshot ? grantsBeforeDump : await readGrants(config.databaseUrl, db.schemas)
+  );
 
   // Storage 文件同步(源配置存在才做;否则只备数据库)。2.12.0 起 Storage 失败不拖累数据库:
   // 列不出来、读不了、写不进目标时这份快照照常完成,manifest 记 storageFailure,storage 为 null
