@@ -387,7 +387,7 @@ program
           store,
         });
         console.log(JSON.stringify(finished));
-        if ((finished.databaseChecks ?? []).some((c) => !c.pass)) process.exitCode = 1;
+        if ((finished.databaseChecks ?? []).some((c) => !c.pass) || finished.storagePolicies?.restored === false) process.exitCode = 1;
         return;
       }
       // 凭据形态(决策 D6,2.0 起):env 或隐藏式交互输入,绝不经 argv。
@@ -431,7 +431,9 @@ program
         (result.storageSummary?.checksumSample.mismatched.length ?? 0) +
         // 属性漂移进裁决(评审第 10 轮):访问行为与快照不一致不算干净恢复
         (result.storageSummary?.bucketAttrDrift.length ?? 0) +
-        (rec ? rec.missing.length + rec.sizeMismatched.length + rec.extras : 0);
+        (rec ? rec.missing.length + rec.sizeMismatched.length + rec.extras : 0) +
+        // 快照记了访问规则却没建上:文件回来了,应用里却谁都打不开
+        (result.storagePolicies?.restored === false ? 1 : 0);
       const summary =
         `snapshot ${result.snapshot}: ` +
         `database ${result.restoredToDatabase ? "restored" : "skipped"}, ` +

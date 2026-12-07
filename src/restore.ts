@@ -86,32 +86,26 @@ export interface RestoreResult {
   auth?: RestoreAuthResult;
   /**
    * 2.16.0 起,快照记了 Storage 访问规则时:有没有在目标上照原样建好。没记的快照没有这一项。
-   * 没建上不改变 databaseVerified(数据是全的,只是文件对 API 角色一律拒绝),databaseChecks 里另有一行
+   * 不算数据库检查,不进 databaseChecks、不改变 databaseVerified(数据是全的,只是文件对 API 角色一律拒绝);
+   * 和 Storage 回传的问题一样,CLI 没建上时以 1 退出,托管调用方据此在报告里留下"重建规则"那一项
    */
   storagePolicies?: StoragePolicyRestore;
 }
 
 /**
- * 数据库恢复完之后建 Storage 访问规则,结果写进 result(见 storage-policies.ts)。
- * 放在 databaseVerified 算完之后:规则没建上时数据照样全在,恢复的结论不变,报告里多一行没通过的检查
+ * 数据库恢复完之后建 Storage 访问规则,结果写进 result.storagePolicies(见 storage-policies.ts)。
+ * 快照没记成(skipped,或以后版本的状态)和旧快照一样:不建,只提醒人手重建
  */
 async function recreateStoragePolicies(targetUrl: string, manifest: Manifest, result: RestoreResult): Promise<void> {
   const section = manifest.storagePolicies;
   if (section === undefined) return;
-  let check: DrillCheck;
-  if (section.status === "included") {
-    log.step("Recreating Storage access rules…");
-    result.storagePolicies = await restoreStoragePolicies(targetUrl, section);
-    check = storagePoliciesCheck(result.storagePolicies, "restore");
-  } else {
-    // 认不出的状态(以后的版本)也走这里:说不清有没有规则,就照没记处理
-    check = {
-      name: "storage access rules",
-      pass: false,
-      detail: storagePoliciesMissingNote(section) ?? "this snapshot has no usable copy of the Storage access rules; recreate them by hand",
-    };
+  if (section.status !== "included") {
+    log.warn(storagePoliciesMissingNote(section) ?? "This snapshot has no usable copy of the Storage access rules; recreate them by hand.");
+    return;
   }
-  (result.databaseChecks ??= []).push(check);
+  log.step("Recreating Storage access rules…");
+  result.storagePolicies = await restoreStoragePolicies(targetUrl, section);
+  const check = storagePoliciesCheck(result.storagePolicies, "restore");
   (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
 }
 
@@ -1078,6 +1072,7 @@ export async function runRestore(
 
       const grantsToRestore = { schemas: manifest.database.schemas, recorded: manifest.database.grants };
       let engine: Awaited<ReturnType<typeof restoreDatabaseArtifact>>;
+      let markRecordDone: (() => Promise<void>) | undefined;
       if (authArchive) {
         log.step("Restoring the Auth users and the database into target in one transaction…");
         const records = opts.restoreRecords;
@@ -1123,7 +1118,8 @@ export async function runRestore(
             transaction === "committed" ? advance("committed") : transaction === "rolled_back" ? advance("rolled_back") : undefined,
           onGrantsApplied: () => advance("grants"),
         });
-        if (run.transaction === "committed" && run.afterCommit!.pass.failures.length === 0) await advance("done");
+        // 记"做完了"要等访问规则也建过之后(见下):中途断了,restore --finish 还能接着把规则建上
+        if (run.transaction === "committed" && run.afterCommit!.pass.failures.length === 0) markRecordDone = () => advance("done");
         if (run.transaction !== "committed") {
           // 结果由事务本身说了算(没写 COMMIT,或 pg_xact_status 的回答),不再数 schema 里的对象去推断
           throw new Error(authRestoreFailureMessage(run) + restoreFailureAdvice(run.failure ? [primaryAuthRestoreError(run.failure)] : []));
@@ -1193,6 +1189,7 @@ export async function runRestore(
         (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
       }
       await recreateStoragePolicies(targetUrl, manifest, result);
+      await markRecordDone?.();
       log.ok(
         `Database restored (${verified.tableCount} tables, ` +
           `${verified.rowTotal.toLocaleString()} rows)`
@@ -1447,7 +1444,6 @@ export async function finishRestore(
     if (after.pass.failures.length) {
       throw new Error(`finishing the restore failed: ${after.pass.failures.join(" | ")}. Run restore --finish again once the cause is fixed.`);
     }
-    await save("done");
     const result: RestoreResult = { snapshot: record.snapshot, restoredToDatabase: true, storageFilesWritten: 0 };
     log.step("Verifying restored tables…");
     const verified = await verifyRestored(targetUrl, manifest, dumpPath);
@@ -1460,6 +1456,8 @@ export async function finishRestore(
     result.databaseVerified = result.databaseChecks.every((c) => c.pass);
     for (const check of result.databaseChecks) (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
     await recreateStoragePolicies(targetUrl, manifest, result);
+    // 访问规则也建过了才记做完:在这之前断了,再跑一次 --finish 授权和外键都是幂等的,规则一样的会认出来
+    await save("done");
     // 只有带 Auth 的单事务恢复才写恢复记录:能接着做,就说明 Auth 用户已经随那次提交写进了目标。
     // 结果里照实带上(和一次做完的恢复一样),调用方的报告才不会说"Auth 用户没恢复"
     if (manifest.auth?.status === "included" && manifest.auth.rows) {

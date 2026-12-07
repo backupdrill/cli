@@ -9,6 +9,8 @@ import pg from "pg";
 import {
   createPolicySql,
   drillStoragePolicies,
+  ownerSensitivePolicy,
+  recoveryStoragePoliciesSql,
   readStoragePolicies,
   restoreStoragePolicies,
   settleStoragePolicies,
@@ -92,9 +94,11 @@ const SOURCE_POLICIES = `
   create policy "Owner's ""upload"" rule" on storage.objects for insert to authenticated
     with check (bucket_id = 'docs' and owner = auth.uid());
   create policy "no pdf for anon" on storage.objects as restrictive for all to anon, authenticated
-    using (name not like '%.exe') with check (name not like '%.exe');
+    using (name not like '%\.exe') with check (name not like '%\.exe');
   create policy admins on storage.objects for delete to authenticated using (public.is_admin());
   create policy "list public buckets" on storage.buckets for select to public using (public);
+  create policy "analytics buckets" on storage.buckets for select to authenticated
+    using (type = 'ANALYTICS'::storage.buckettype);
 `;
 
 const READ_BACK = `
@@ -115,31 +119,37 @@ test(
       const source = await createDatabase(port, "source", SUPABASE_LIKE + SOURCE_POLICIES);
       const section = await readStoragePolicies(source);
       assert.equal(section.status, "included");
-      assert.equal(section.policies.length, 5);
+      assert.equal(section.policies.length, 6);
       const read = section.policies.find((p) => p.name === "Read own folder");
       assert.deepEqual(read.roles, ["authenticated"]);
       assert.equal(read.command, "SELECT");
       assert.ok(read.functionSchemas.includes("storage") && read.functionSchemas.includes("auth"), "表达式里调用的函数所在 schema 都记下");
       assert.equal(section.policies.find((p) => p.name === "no pdf for anon").permissive, false);
       assert.deepEqual(section.policies.find((p) => p.name === "list public buckets").roles, ["public"]);
-      // 演练用的表形状:storage 自己的枚举类型在沙箱里没有,记成 text
+      // 演练用的表形状:storage 自己的枚举类型照名字记(沙箱里建成同名的域),pg_catalog 的照写
       const buckets = section.tables.find((t) => t.table === "buckets");
-      assert.equal(buckets.columns.find((c) => c.name === "type").type, "text");
+      assert.equal(buckets.columns.find((c) => c.name === "type").type, "storage.buckettype");
       assert.equal(section.tables.find((t) => t.table === "objects").columns.find((c) => c.name === "path_tokens").type, "text[]");
-      assert.equal(section.functions.length, 1);
-      assert.match(section.functions[0], /FUNCTION storage\.foldername/);
+      assert.equal("functions" in section, false, "不记函数定义:演练不执行从桶里读来的 SQL");
       // 写进 manifest 再读回来,结构校验放行
       parseManifest(JSON.stringify(baseManifest({ storagePolicies: section })));
 
       const target = await createDatabase(port, "target", SUPABASE_LIKE);
       const outcome = await restoreStoragePolicies(target, section);
-      assert.deepEqual(outcome, { restored: true, count: 5 });
+      assert.deepEqual(outcome, { restored: true, count: 6 });
       assert.deepEqual((await run(target, READ_BACK)).rows, (await run(source, READ_BACK)).rows, "目标上的规则和源库逐条一样");
       assert.equal(storagePoliciesCheck(outcome, "restore").pass, true);
 
       // restore --finish 之类再跑一次:同一套已经在了,不重复建、不报错
-      assert.deepEqual(await restoreStoragePolicies(target, section), { restored: true, count: 5 });
-      assert.equal((await run(target, READ_BACK)).rows.length, 5);
+      assert.deepEqual(await restoreStoragePolicies(target, section), { restored: true, count: 6 });
+      assert.equal((await run(target, READ_BACK)).rows.length, 6);
+
+      // RECOVERY.md 里给人手动跑的 SQL:新项目上建出同样的一套;已有规则的项目上整段停下
+      const manual = await createDatabase(port, "manual", SUPABASE_LIKE);
+      await run(manual, recoveryStoragePoliciesSql(section));
+      assert.deepEqual((await run(manual, READ_BACK)).rows, (await run(source, READ_BACK)).rows);
+      await assert.rejects(run(manual, recoveryStoragePoliciesSql(section)), /already have access rules/);
+      assert.equal((await run(manual, READ_BACK)).rows.length, 6, "第二次一条没加");
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", "-v", id]).catch(() => {})));
     }
@@ -177,6 +187,34 @@ test(
       assert.equal(refused.restored, false);
       assert.match(refused.reason, /already have 1 access rule/);
       assert.deepEqual((await run(occupied, READ_BACK)).rows.map((r) => r.name), ["someone else's"], "别人的规则原样,没混进我们的");
+
+      // 同表同名、内容更宽的一套:按完整定义比,不当成已经建好
+      const lookalike = await createDatabase(port, "lookalike", SUPABASE_LIKE + SOURCE_POLICIES.replace(
+        "using (bucket_id = 'docs' and (storage.foldername(name))[1] = auth.uid()::text)", "using (true)"));
+      const different = await restoreStoragePolicies(lookalike, section);
+      assert.equal(different.restored, false);
+      assert.match(different.reason, /differ from the 6 in the backup/);
+
+      // 源库一条规则都没有,目标上却有:同样不算恢复好了
+      const empty = { ...section, policies: [] };
+      assert.equal((await restoreStoragePolicies(occupied, empty)).restored, false);
+      const fresh = await createDatabase(port, "fresh", SUPABASE_LIKE);
+      assert.deepEqual(await restoreStoragePolicies(fresh, empty), { restored: true, count: 0 });
+
+      // 有一条把"没主人"当放行:恢复回来的文件都没主人,整套都不自动建
+      const ownerless = {
+        ...section,
+        policies: [...section.policies, policy({ name: "orphans are public", roles: ["anon"], using: "(owner IS NULL)" })],
+      };
+      const unsafe = await restoreStoragePolicies(fresh, ownerless);
+      assert.equal(unsafe.restored, false);
+      assert.match(unsafe.reason, /"orphans are public".*no owner/);
+      assert.equal((await run(fresh, READ_BACK)).rows.length, 0);
+
+      // 连不上目标:不抛错(数据库已经提交,后面的文件回传还要做),只记没建上
+      const unreachable = await restoreStoragePolicies(`postgresql://postgres:pw@127.0.0.1:1/target`, section);
+      assert.equal(unreachable.restored, false);
+      assert.match(unreachable.reason, /^none were added, because /);
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", "-v", id]).catch(() => {})));
     }
@@ -198,7 +236,7 @@ test(
       const sandbox = await createDatabase(port, "sandbox", sandboxSql);
       const ok = await drillStoragePolicies(sandbox, section);
       assert.equal(ok.pass, true);
-      assert.match(ok.detail, /all 5 rule\(s\).*rebuilt in the test database/);
+      assert.match(ok.detail, /all 6 rule\(s\).*rebuilt in the test database/);
       const left = await run(sandbox, "select to_regnamespace('storage') is null as gone");
       assert.equal(left.rows[0].gone, true, "沙箱里什么都没留下");
 
@@ -222,7 +260,22 @@ test(
       };
       const notChecked = await drillStoragePolicies(sandbox, withAuthUsers);
       assert.equal(notChecked.pass, true);
-      assert.match(notChecked.detail, /^not checked: .*auth\.users/);
+      assert.match(notChecked.detail, /^6 of 7 rule\(s\) rebuilt in the test database; not checked: .*auth\.users/);
+
+      // 没测成的那条排在前面,后面一条真建不上的照样判失败(每条一个保存点)
+      const skippableFirst = { ...withAuthUsers, policies: [withAuthUsers.policies[6], ...section.policies] };
+      const stillFails = await drillStoragePolicies(noAdmin, skippableFirst);
+      assert.equal(stillFails.pass, false);
+      assert.match(stillFails.detail, /admins/);
+
+      // 调用了沙箱没有桩的 storage 函数:记没测成
+      const customStorageFn = {
+        ...section,
+        policies: [policy({ name: "custom fn", using: "(storage.can_read(bucket_id))", functionSchemas: ["storage"] })],
+      };
+      const custom = await drillStoragePolicies(sandbox, customStorageFn);
+      assert.equal(custom.pass, true);
+      assert.match(custom.detail, /0 of 1 .*storage\.can_read/);
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", "-v", id]).catch(() => {})));
     }
@@ -230,14 +283,40 @@ test(
 );
 
 test("备份前后两次读到的规则不一样就不记;读不到的原因原样带过来", () => {
-  const a = { status: "included", policies: [], tables: [], functions: [] };
-  const b = { status: "included", policies: [policy()], tables: [], functions: [] };
+  const a = { status: "included", policies: [], tables: [] };
+  const b = { status: "included", policies: [policy()], tables: [] };
   assert.equal(settleStoragePolicies(null, null), undefined, "没有 storage schema:不记这一段");
   assert.deepEqual(settleStoragePolicies(a, structuredClone(a)), a);
   assert.deepEqual(settleStoragePolicies(a, b), { status: "skipped", reason: "they changed while the backup ran" });
   const denied = { status: "skipped", reason: "they couldn't be read (permission denied)" };
   assert.deepEqual(settleStoragePolicies(denied, a), denied);
   assert.deepEqual(settleStoragePolicies(a, denied), denied);
+});
+
+test("文件主人:只有主人列只出现在相等比较里才算安全,拿不准的都算会放开", () => {
+  const safe = [
+    "(owner = auth.uid())",
+    "((owner_id = (auth.uid())::text) AND (bucket_id = 'docs'::text))",
+    "((storage.foldername(name))[1] = (auth.uid())::text)",
+    "(owner = ANY (ARRAY[auth.uid()]))",
+    "(bucket_id = 'is null'::text)",
+    "(owner_id = ( SELECT (auth.uid())::text AS uid))",
+    "((bucket_id = 'docs'::text) AND (owner = ( SELECT auth.uid() AS uid)))",
+  ];
+  for (const using of safe) assert.equal(ownerSensitivePolicy(policy({ using })), false, using);
+  const risky = [
+    "(owner IS NULL)",
+    "(owner_id IS DISTINCT FROM (auth.uid())::text)",
+    "(COALESCE(owner_id, ''::text) = ''::text)",
+    "(CASE WHEN (owner = auth.uid()) THEN false ELSE true END)",
+    "(NOT (EXISTS ( SELECT 1 FROM public.members m WHERE (m.user_id = objects.owner))))",
+    "public.may_read(owner)",
+    "public.may_read(objects.*)",
+    '("owner" IS NULL)',
+    "(owner_id = ( SELECT m.user_id FROM public.members m LIMIT 1))",
+  ];
+  for (const using of risky) assert.equal(ownerSensitivePolicy(policy({ using })), true, using);
+  assert.equal(ownerSensitivePolicy(policy({ using: null, withCheck: "(owner IS NULL)" })), true);
 });
 
 test("CREATE POLICY:名字加引号、PUBLIC 不加引号、表达式原样括起来", () => {
@@ -253,7 +332,7 @@ test("CREATE POLICY:名字加引号、PUBLIC 不加引号、表达式原样括�
 });
 
 test("manifest 结构校验:规则的命令、角色错型拒读;认不出的状态当没记", () => {
-  const good = { status: "included", policies: [policy()], tables: [], functions: [] };
+  const good = { status: "included", policies: [policy()], tables: [] };
   parseManifest(JSON.stringify(baseManifest({ storagePolicies: good })));
   assert.throws(
     () => parseManifest(JSON.stringify(baseManifest({ storagePolicies: { ...good, policies: [policy({ command: "TRUNCATE" })] } }))),
@@ -269,13 +348,22 @@ test("manifest 结构校验:规则的命令、角色错型拒读;认不出的状
 test("恢复手册:记了规则就在第 6 步给出建规则的 SQL,不再让人手重建;没记成的照旧提醒", () => {
   const ctx = { snapshot: "s", bucket: "b", prefix: "backupdrill", projectName: "demo" };
   const recorded = baseManifest({
-    storagePolicies: { status: "included", policies: [policy({ using: "(name ~~ '%`x`%'::text)" })], tables: [], functions: [] },
+    storagePolicies: { status: "included", policies: [policy({ using: "(name ~~ '%`x`%'::text)" })], tables: [] },
   });
   const doc = renderRecoveryDoc(recorded, ctx);
   assert.match(doc, /6\. Recreate the Storage access rules/);
   assert.ok(doc.includes(`CREATE POLICY "p" ON storage."objects"`));
   assert.ok(!doc.includes("Recreate your policies on `storage.objects`"));
   assert.ok(!doc.includes("Storage access policies, secret values"));
+  assert.ok(doc.includes("set local standard_conforming_strings = on;"));
+  assert.ok(doc.includes("raise exception 'the Storage tables already have access rules"), "新项目已有规则就停下");
+  assert.ok(!doc.includes("set `owner_id` on the restored files first"));
+  const ownerless = renderRecoveryDoc(
+    baseManifest({ storagePolicies: { status: "included", policies: [policy({ name: "orphans", using: "(owner IS NULL)" })], tables: [] } }),
+    ctx
+  );
+  assert.ok(ownerless.includes(`"orphans" may treat`));
+  assert.ok(ownerless.includes("set `owner_id` on the restored files first"));
 
   const skipped = baseManifest({ storagePolicies: { status: "skipped", reason: "they changed while the backup ran" } });
   const old = renderRecoveryDoc(skipped, ctx);

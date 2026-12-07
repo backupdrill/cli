@@ -151,7 +151,7 @@ export interface StoragePolicy {
 /** 演练沙箱没有 storage schema:照这些表的列建出同形的空表,才能把规则建一遍 */
 export interface StorageTableShape {
   table: string;
-  /** type 是 format_type 的输出;不在 pg_catalog 里的类型(枚举、域)记成 text */
+  /** type:pg_catalog 的类型是 format_type 的输出;storage 自己的类型记 storage.<名字>(可带 []);别的 schema 的记成 text */
   columns: Array<{ name: string; type: string }>;
 }
 
@@ -167,8 +167,6 @@ export type StoragePoliciesSection =
       policies: StoragePolicy[];
       /** 演练用:storage schema 里每张表的列 */
       tables: StorageTableShape[];
-      /** 演练用:规则调用到的 storage schema 函数的定义(pg_get_functiondef) */
-      functions: string[];
     }
   | { status: "skipped"; reason: string };
 
@@ -508,7 +506,6 @@ function assertStoragePolicies(s: StoragePoliciesSection): void {
       malformed("storagePolicies.tables[].columns");
     }
   }
-  if (!Array.isArray(s.functions) || !s.functions.every(isName)) malformed("storagePolicies.functions");
 }
 
 /** manifest.storage.partial.notCopied[].reason 的取值 */

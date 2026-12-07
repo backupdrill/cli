@@ -11,6 +11,10 @@
 // 安全方向:规则要么全部建上,要么一条都不建(一个事务)。少了规则,开着 RLS 的 storage 表对 API 角色
 // 一律拒绝,只会收紧;只建上一部分却可能放开(RESTRICTIVE 规则没建上,PERMISSIVE 的建上了)。
 // 目标的 storage 表上已经有规则时也一条不建,不和别人的规则混在一起。
+//
+// 文件主人:恢复的文件经 Storage API 用服务端密钥上传,owner / owner_id 回来是空的。用 owner = auth.uid()
+// 这类相等比较的规则,对没主人的文件只会拒绝;但 IS NULL、COALESCE、CASE、NOT EXISTS、子查询、自定义函数等写法
+// 可能把"没主人"当成放行。规则里出现这类写法又碰到主人列,整套都不自动建(见 ownerSensitivePolicy)。
 import type { Client, QueryConfig } from "pg";
 import type { StoragePoliciesSection, StoragePolicy, StorageTableShape } from "./manifest.js";
 import { connectPg } from "./supabase-ca.js";
@@ -40,12 +44,15 @@ const POLICIES_SQL = `
    where n.nspname = 'storage'
    order by 1, 2`;
 
-// 演练沙箱照这些列建空表。不在 pg_catalog 里的类型(storage.buckettype 这类枚举)沙箱里没有,记成 text
+// 演练沙箱照这些列建空表。pg_catalog 的类型照写;storage schema 自己的类型(storage.buckettype 这类枚举)
+// 照名字记下,沙箱里建成同名的 text 域,规则里的 'x'::storage.buckettype 才建得上;别的 schema 的类型记成 text
 const TABLES_SQL = `
   select c.relname::text as "table",
          pg_catalog.array_agg(a.attname::text order by a.attnum) as names,
          pg_catalog.array_agg(case when tn.nspname = 'pg_catalog' and (et.oid is null or etn.nspname = 'pg_catalog')
                                    then pg_catalog.format_type(a.atttypid, a.atttypmod)
+                                   when coalesce(etn.nspname, tn.nspname) = 'storage'
+                                   then 'storage.' || coalesce(et.typname, t.typname)::text || case when et.oid is not null then '[]' else '' end
                                    when et.oid is not null then 'text[]'
                                    else 'text' end order by a.attnum) as types
     from pg_catalog.pg_class c
@@ -57,19 +64,6 @@ const TABLES_SQL = `
     left join pg_catalog.pg_namespace etn on etn.oid = et.typnamespace
    where n.nspname = 'storage' and c.relkind in ('r', 'p')
    group by 1
-   order by 1`;
-
-// 规则调用到的 storage 函数(storage.foldername 之类):沙箱里照原定义建出来,规则才建得上
-const FUNCTIONS_SQL = `
-  select distinct pg_catalog.pg_get_functiondef(f.oid) as definition
-    from pg_catalog.pg_policy p
-    join pg_catalog.pg_class c on c.oid = p.polrelid
-    join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-    join pg_catalog.pg_depend d on d.classid = 'pg_catalog.pg_policy'::pg_catalog.regclass and d.objid = p.oid
-                               and d.refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
-    join pg_catalog.pg_proc f on f.oid = d.refobjid
-    join pg_catalog.pg_namespace fn on fn.oid = f.pronamespace
-   where n.nspname = 'storage' and fn.nspname = 'storage' and f.prokind = 'f'
    order by 1`;
 
 interface PolicyRow {
@@ -85,29 +79,41 @@ interface PolicyRow {
 
 type Included = Extract<StoragePoliciesSection, { status: "included" }>;
 
+/**
+ * 读、建、演练都在同一种会话设置下做:空 search_path(表达式里的名字都带 schema),
+ * standard_conforming_strings 打开(pg_get_expr 按会话设置写字符串里的反斜杠,建的时候要按同一种读)
+ */
+async function pinSession(client: Client): Promise<void> {
+  await client.query("set local search_path = ''");
+  await client.query("set local standard_conforming_strings = on");
+}
+
+async function readPolicies(client: Client): Promise<StoragePolicy[]> {
+  const res = await client.query<PolicyRow>(POLICIES_SQL);
+  return res.rows.map((r) => ({
+    table: r.table,
+    name: r.name,
+    permissive: r.permissive,
+    command: r.command,
+    roles: r.roles,
+    using: r.using,
+    withCheck: r.with_check,
+    functionSchemas: [...r.function_schemas].sort(),
+  }));
+}
+
 async function readOnce(client: Client): Promise<Included> {
   await client.query("begin isolation level repeatable read read only");
   try {
-    await client.query("set local search_path = ''");
-    const policies = await client.query<PolicyRow>(POLICIES_SQL);
+    await pinSession(client);
+    const policies = await readPolicies(client);
     const tables = await client.query<{ table: string; names: string[]; types: string[] }>(TABLES_SQL);
-    const functions = await client.query<{ definition: string }>(FUNCTIONS_SQL);
     return {
       status: "included",
-      policies: policies.rows.map((r) => ({
-        table: r.table,
-        name: r.name,
-        permissive: r.permissive,
-        command: r.command,
-        roles: r.roles,
-        using: r.using,
-        withCheck: r.with_check,
-        functionSchemas: [...r.function_schemas].sort(),
-      })),
+      policies,
       tables: tables.rows.map(
         (r): StorageTableShape => ({ table: r.table, columns: r.names.map((name, i) => ({ name, type: r.types[i] })) })
       ),
-      functions: functions.rows.map((r) => r.definition),
     };
   } finally {
     await client.query("rollback").catch(() => {});
@@ -205,20 +211,51 @@ class PolicyError extends Error {
   }
 }
 
-/** 目标 storage 表上已有的规则,"表\n名字" 排好序 */
-async function policiesOnStorageTables(client: Client): Promise<string[]> {
-  const res = await client.query<{ key: string }>(
-    `select c.relname::text || E'\\n' || p.polname::text as key from pg_catalog.pg_policy p
-       join pg_catalog.pg_class c on c.oid = p.polrelid
-       join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-      where n.nspname = 'storage'`
-  );
-  // 在这边排序:库的排序规则和 JS 不一样,两边都用 JS 的才比得上
-  return res.rows.map((r) => r.key).sort();
+/** 一条规则的完整定义(表、名字、宽严、命令、角色、两段表达式),用来比两边是不是同一套 */
+function definitionKey(p: StoragePolicy): string {
+  return JSON.stringify([p.table, p.name, p.permissive, p.command, p.roles, p.using, p.withCheck]);
 }
 
-function recordedKeys(policies: StoragePolicy[]): string[] {
-  return policies.map((p) => `${p.table}\n${p.name}`).sort();
+/** 两套规则逐条完整比对;库的排序规则和 JS 不一样,两边都用 JS 排 */
+function sameDefinitions(a: StoragePolicy[], b: StoragePolicy[]): boolean {
+  const left = a.map(definitionKey).sort();
+  const right = b.map(definitionKey).sort();
+  return left.length === right.length && left.every((key, i) => key === right[i]);
+}
+
+// 主人列,和把整行交出去的写法(objects.*):函数拿到整行也能看主人
+const OWNER_REFERENCE = /(?:^|[^\w$"])(?:"?owner"?|"?owner_id"?)(?![\w$])|\.\*/i;
+// 碰上空值不跟着变成"拒绝"的写法:空值判断、空值替换、分支、子查询(NOT EXISTS、count(*) = 0 在主人为空时是真)
+const NULL_TOLERANT = /\b(?:IS|DISTINCT|COALESCE|NULLIF|GREATEST|LEAST|CASE|EXISTS|SELECT|CONCAT|CONCAT_WS|ARRAY_TO_STRING|FORMAT)\b/i;
+// 表达式里的函数调用(带或不带 schema)。pg_get_expr 写函数调用时名字和括号之间没有空格,
+// AND (、NOT (、ANY ( 这类关键字后面有空格,不会被当成函数
+const FUNCTION_CALL = /((?:[A-Za-z_][\w$]*|"[^"]+")\.)?([A-Za-z_][\w$]*|"[^"]+")\(/g;
+// 已知只读当前登录身份或文件名、不看主人的函数
+const OWNER_SAFE_FUNCTIONS = new Set([
+  "auth.uid", "auth.jwt", "auth.role", "auth.email",
+  "storage.foldername", "storage.filename", "storage.extension",
+]);
+
+/**
+ * 这条规则会不会因为文件没有主人(恢复回来的文件都是这样)而放行原来不放行的访问。
+ * 只认得出"主人列只出现在相等比较里"这种安全写法;拿不准的都算会,宁可让人手动建
+ */
+// Supabase 推荐的写法 (select auth.uid()):只取当前登录身份的标量子查询,不看主人,先换回函数调用再判断
+const AUTH_SUBSELECT = /\( SELECT (?:\(auth\.(?:uid|jwt|role|email)\(\)\)::[a-z ]+|auth\.(?:uid|jwt|role|email)\(\)) AS "?[\w$]+"?\)/gi;
+
+export function ownerSensitivePolicy(p: StoragePolicy): boolean {
+  return [p.using, p.withCheck].some((original) => {
+    if (original === null || !OWNER_REFERENCE.test(original)) return false;
+    const expr = original.replace(AUTH_SUBSELECT, "auth.uid()");
+    if (NULL_TOLERANT.test(expr)) return true;
+    for (const call of expr.matchAll(FUNCTION_CALL)) {
+      const unquote = (s: string) => s.replace(/^"|"$/g, "").toLowerCase();
+      const fn = unquote(call[2]);
+      const schema = call[1] ? unquote(call[1].slice(0, -1)) : "";
+      if (!OWNER_SAFE_FUNCTIONS.has(`${schema}.${fn}`)) return true;
+    }
+    return false;
+  });
 }
 
 /** 恢复端的结果。restored:全部建上了;否则一条没建,reason 说为什么 */
@@ -227,47 +264,57 @@ export type StoragePolicyRestore =
   | { restored: false; reason: string; count: number };
 
 /**
- * 真实目标:数据库恢复完之后,在一个事务里把规则全部建上、回读核对,任何一条不行就全部回滚。
- * 规则表达式里会调到恢复出来的函数,所以必须在数据库恢复之后
+ * 真实目标:数据库恢复完之后,在一个事务里把规则全部建上、回读完整定义核对,任何一条不行就全部回滚。
+ * 规则表达式里会调到恢复出来的函数,所以必须在数据库恢复之后。这一步出任何错都只记在结果里,不抛:
+ * 数据库已经提交了,后面的文件回传照样要做
  */
 export async function restoreStoragePolicies(
   connString: string,
   section: Included
 ): Promise<StoragePolicyRestore> {
   const count = section.policies.length;
-  if (!count) return { restored: true, count: 0 };
-  const client = await connectPg(connString);
+  const sensitive = section.policies.filter(ownerSensitivePolicy);
+  if (sensitive.length) {
+    return {
+      restored: false,
+      count,
+      reason:
+        `none were added, because ${sensitive.length === 1 ? "the rule" : "the rules"} ` +
+        `${sensitive.map((p) => JSON.stringify(p.name)).join(", ")} on storage.${sensitive[0].table} ` +
+        `may let anyone in to files that have no owner, and restored files come back without one. ` +
+        `Set the owners first, then run the SQL in RECOVERY.md`,
+    };
+  }
+  let client: Client | undefined;
   try {
+    client = await connectPg(connString);
     await client.query("begin");
-    try {
-      await client.query("set local search_path = ''");
-      const existing = await policiesOnStorageTables(client);
-      const wanted = recordedKeys(section.policies);
-      if (existing.length > 0) {
-        await client.query("rollback");
-        // 同名同表的一套已经在了:多半是 restore --finish 之前那一次建好的,不重复建
-        if (existing.join("\u0000") === wanted.join("\u0000")) return { restored: true, count };
-        return {
-          restored: false,
-          count,
-          reason:
-            `the target project's Storage tables already have ${existing.length} access rule(s) of their own, ` +
-            `so none were added, to keep the two sets from mixing`,
-        };
-      }
-      await createPolicies(client, section.policies);
-      const after = await policiesOnStorageTables(client);
-      if (after.join("\u0000") !== wanted.join("\u0000")) {
-        throw new Error(`reading them back found ${after.length} rule(s) instead of the ${count} recorded`);
-      }
-      await client.query("commit");
-      return { restored: true, count };
-    } catch (error) {
-      await client.query("rollback").catch(() => {});
-      return { restored: false, count, reason: `none were added, because ${(error as Error).message}` };
+    await pinSession(client);
+    const existing = await readPolicies(client);
+    if (existing.length > 0 || count === 0) {
+      await client.query("rollback");
+      // 完全一样的一套已经在了:多半是 restore --finish 之前那一次建好的,不重复建
+      if (sameDefinitions(existing, section.policies)) return { restored: true, count };
+      return {
+        restored: false,
+        count,
+        reason:
+          `the target project's Storage tables already have ${existing.length} access rule(s) that differ from the ` +
+          `${count} in the backup, so none were added, to keep the two sets from mixing`,
+      };
     }
+    await createPolicies(client, section.policies);
+    const after = await readPolicies(client);
+    if (!sameDefinitions(after, section.policies)) {
+      throw new Error(`reading them back didn't match the ${count} rule(s) recorded`);
+    }
+    await client.query("commit");
+    return { restored: true, count };
+  } catch (error) {
+    await client?.query("rollback").catch(() => {});
+    return { restored: false, count, reason: `none were added, because ${(error as Error).message}` };
   } finally {
-    await client.end().catch(() => {});
+    await client?.end().catch(() => {});
   }
 }
 
@@ -312,11 +359,22 @@ export function storagePoliciesMissingNote(section: StoragePoliciesSection | und
   return null;
 }
 
+// 沙箱里 Supabase 自带的 storage 函数用桩代替(只要签名对得上,规则就建得上;演练从不执行它们)。
+// 不照备份里记的函数定义建:那是从桶里读来的文本,不在沙箱里以超级用户身份执行
+const STORAGE_FUNCTION_STUBS = [
+  "create function storage.foldername(name text) returns text[] language sql immutable as 'select null::text[]'",
+  "create function storage.filename(name text) returns text language sql immutable as 'select null::text'",
+  "create function storage.extension(name text) returns text language sql immutable as 'select null::text'",
+];
+
+// 列类型只认这几种写法,别的就不建沙箱:pg_catalog 的类型名(可带长度、数组)和 storage 自己的类型
+const SANDBOX_COLUMN_TYPE = /^(?:[a-z][a-z0-9_ ]*(?:\(\d+(?:,\d+)?\))?|storage\.[a-z_][a-z0-9_]*)(?:\[\])?$/;
+
 /**
- * 演练:沙箱是裸 Postgres,没有 storage schema。照备份时记下的列建同形空表、照原定义建规则调到的 storage
- * 函数,再把规则建一遍,看真恢复时建不建得上。做完回滚,沙箱里什么也不留。
- * 搭不起来(函数定义在沙箱里建不出来),或失败只是因为沙箱里本来就没有的 Supabase 对象(auth.users 之类),
- * 记"没测成",不判失败
+ * 演练:沙箱是裸 Postgres,没有 storage schema。照备份时记下的列建同形空表、Supabase 自带的 storage 函数建桩,
+ * 再逐条把规则建一遍(每条一个保存点,一条建不上不挡后面的),看真恢复时建不建得上。做完回滚,沙箱里什么也不留。
+ * 搭不起来,或某条只因为沙箱里本来就没有的 Supabase 对象(auth.users、别的 storage 函数之类)建不上,记"没测成",
+ * 不判失败;有一条是别的原因建不上就判失败
  */
 export async function drillStoragePolicies(
   connString: string,
@@ -330,28 +388,53 @@ export async function drillStoragePolicies(
     await client.query("begin");
     try {
       try {
+        await pinSession(client);
         await client.query("set local check_function_bodies = off");
         await client.query("create schema if not exists storage");
+        const storageTypes = new Set<string>();
+        for (const t of section.tables) {
+          for (const c of t.columns) {
+            if (!SANDBOX_COLUMN_TYPE.test(c.type)) throw new Error(`column ${t.table}.${c.name} has an unexpected type`);
+            if (c.type.startsWith("storage.")) storageTypes.add(c.type.replace(/\[\]$/, ""));
+          }
+        }
+        for (const type of storageTypes) await runSingle(client, `create domain ${type} as text`);
         for (const t of section.tables) {
           const columns = t.columns.map((c) => `${quoteIdent(c.name)} ${c.type}`).join(", ");
           await runSingle(client, `create table storage.${quoteIdent(t.table)} (${columns})`);
           await runSingle(client, `alter table storage.${quoteIdent(t.table)} enable row level security`);
         }
-        for (const definition of section.functions) await runSingle(client, definition);
+        for (const stub of STORAGE_FUNCTION_STUBS) await runSingle(client, stub);
       } catch (error) {
         return { name, pass: true, detail: `not checked: the test database couldn't mirror the Storage tables (${(error as Error).message})` };
       }
-      try {
-        await createPolicies(client, section.policies);
-      } catch (error) {
-        if (error instanceof PolicyError && sandboxManagedError([]).test(error.reason)) {
-          return {
-            name,
-            pass: true,
-            detail: `not checked: ${error.message}, and the test database doesn't have that Supabase object`,
-          };
+      const missingInSandbox = sandboxManagedError([]);
+      const missingStorageFunction = /^function storage\.[^(]+\([^)]*\) does not exist$/i;
+      const notChecked: string[] = [];
+      for (const p of section.policies) {
+        await client.query("savepoint storage_policy");
+        try {
+          await runSingle(client, createPolicySql(p));
+          await client.query("release savepoint storage_policy");
+        } catch (error) {
+          await client.query("rollback to savepoint storage_policy");
+          const reason = (error as Error).message;
+          if (missingInSandbox.test(reason) || missingStorageFunction.test(reason)) {
+            notChecked.push(new PolicyError(p, reason).message);
+            continue;
+          }
+          return storagePoliciesCheck({ restored: false, count, reason: new PolicyError(p, reason).message }, "drill");
         }
-        return storagePoliciesCheck({ restored: false, count, reason: (error as Error).message }, "drill");
+      }
+      if (notChecked.length) {
+        const checked = count - notChecked.length;
+        return {
+          name,
+          pass: true,
+          detail:
+            `${checked} of ${count} rule(s) rebuilt in the test database; not checked: ${notChecked.join("; ")}, ` +
+            `because the test database doesn't have that Supabase object`,
+        };
       }
       return storagePoliciesCheck({ restored: true, count }, "drill");
     } finally {
@@ -364,5 +447,18 @@ export async function drillStoragePolicies(
 
 /** RECOVERY.md 里给手动恢复的人跑的 SQL:一个事务,建完全部规则 */
 export function recoveryStoragePoliciesSql(section: Included): string {
-  return ["begin;", ...section.policies.map((p) => `${createPolicySql(p)};`), "commit;"].join("\n");
+  return [
+    "begin;",
+    // 表达式里的反斜杠按这个设置写出来的,建的时候要按同一种读
+    "set local standard_conforming_strings = on;",
+    // 和自动恢复同一道检查:新项目的 Storage 表上已经有规则就停下,不让两套混在一起
+    "do $guard$ begin",
+    "  if exists (select 1 from pg_catalog.pg_policy p join pg_catalog.pg_class c on c.oid = p.polrelid",
+    "             join pg_catalog.pg_namespace n on n.oid = c.relnamespace where n.nspname = 'storage') then",
+    "    raise exception 'the Storage tables already have access rules; compare them with the ones below before adding these';",
+    "  end if;",
+    "end $guard$;",
+    ...section.policies.map((p) => `${createPolicySql(p)};`),
+    "commit;",
+  ].join("\n");
 }
