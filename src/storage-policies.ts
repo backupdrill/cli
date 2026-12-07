@@ -423,8 +423,19 @@ export async function restoreStoragePolicies(
     }
     if (existing.length > 0 || count === 0) {
       await client.query("rollback");
-      // 完全一样的一套已经在了:多半是 restore --finish 之前那一次建好的,不重复建
-      if (sameDefinitions(existing, section.policies)) return { restored: true, count };
+      // 完全一样的一套已经在了:多半是 restore --finish 之前那一次建好的,不重复建。
+      // 但里面有要人手建的规则时,那是有人已经照原样建上了,没主人的文件传进去可能被放行,不算好
+      if (sameDefinitions(existing, section.policies) && !manual.length) return { restored: true, count };
+      if (sameDefinitions(existing, section.policies)) {
+        return {
+          restored: false,
+          count,
+          targetMismatch: true,
+          reason:
+            `the target project already has these rules, and ${describeManualOnly(manual)}. ` +
+            `Set those columns on the restored files before uploading`,
+        };
+      }
       return {
         restored: false,
         count,

@@ -237,6 +237,11 @@ test(
       assert.match(unsafe.reason, /"orphans are public".*no owner/);
       assert.equal(unsafe.targetMismatch, undefined);
       assert.equal((await run(fresh, READ_BACK)).rows.length, 0);
+      // 有人已经照原样把这套(含要人手建的)建上了:不算恢复好,也不传文件
+      await run(fresh, recoveryStoragePoliciesSql(ownerless));
+      const prebuilt = await restoreStoragePolicies(fresh, ownerless);
+      assert.equal(prebuilt.restored, false);
+      assert.equal(prebuilt.targetMismatch, true);
 
       // 连不上目标:不抛错(数据库已经提交,后面的文件回传还要做),只记没建上
       const unreachable = await restoreStoragePolicies(`postgresql://postgres:pw@127.0.0.1:1/target`, section);
