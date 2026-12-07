@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
-import { AUTH_TIMEOUTS, runBackup } from "../dist/backup.js";
+import { runBackup } from "../dist/backup.js";
 import { log } from "../dist/log.js";
 import { SETUP, readableMemoryStore, sql, startPostgres } from "./auth-fixtures.js";
 
@@ -1048,90 +1048,41 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         }
       });
 
-      // 主 dump 在调用方快照里起不来、要改用自己的快照重做 Auth:第一次的 Auth 上传和第二次写同一个键,
-      // 第二次要等第一次完全收尾;等不到就不重做 Auth(审查第 1 轮)
-      const failFirstMainDump = (t, prefix) => usePgDumpWrapper(t, prefix, `failed="$(dirname "$0")/failed"
+      await t.test("with Auth on: the first Auth archive was already complete when the main dump failed; Auth isn't redone into the same key", async (t) => {
+        // 第一次的 auth.dump 已经完整交给上传(在途的写入可能晚于重做的那份落桶):不重做,和以前一样这次不带 Auth
+        usePgDumpWrapper(t, "bd-incr-auth-landed-", `dir="$(dirname "$0")"
+case "$*" in
+  *--table=auth.*)
+    "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"; code=$?
+    : > "$dir/authdone"
+    exit $code;;
+esac
 for arg do
-  if [ "$arg" = "--schema=public" ] && [ ! -e "$failed" ]; then
-    : > "$failed" || exit 2
+  if [ "$arg" = "--schema=public" ] && [ ! -e "$dir/failed" ]; then
+    while [ ! -e "$dir/authdone" ]; do sleep 0.05; done
+    sleep 0.5
+    : > "$dir/failed"
     echo "test dump failed before writing" >&2
     exit 1
   fi
 done
 exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
 `);
-      const exportSnapshot = async () => {
         const coordinator = new pg.Client({ connectionString: url });
         await coordinator.connect();
-        await coordinator.query("begin isolation level repeatable read read only");
-        const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
-        return { coordinator, id };
-      };
-
-      await t.test("with Auth on: the redo of the Auth export waits until the first Auth upload has fully settled", async (t) => {
-        failFirstMainDump(t, "bd-incr-auth-settle-");
-        const { coordinator, id } = await exportSnapshot();
         try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
           const mem = readableMemoryStore();
           const writer = await mem.store.createSnapshot();
           mem.store.createSnapshot = async () => writer;
-          const original = writer.uploadAuthDump.bind(writer);
-          const order = [];
-          let calls = 0;
-          writer.uploadAuthDump = (body) => {
-            const call = ++calls;
-            order.push(`start ${call}`);
-            const upload = original(body);
-            if (call !== 1) return upload;
-            // 第一次的上传叫停之后还要过一会儿才收尾(像在途的请求)
-            return {
-              done: upload.done.finally(async () => {
-                await new Promise((resolve) => setTimeout(resolve, 500));
-                order.push("first settled");
-              }),
-              abort: () => upload.abort(),
-            };
-          };
+          const authUpload = t.mock.method(writer, "uploadAuthDump");
           const modes = [];
           const manifest = await runBackup(
             { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
             { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m) } },
           );
-          assert.deepEqual(order, ["start 1", "first settled", "start 2"]);
-          assert.deepEqual(modes, ["plain"]);
-          assertAuthIncluded(manifest, mem);
-        } finally {
-          await coordinator.query("rollback").catch(() => {});
-          await coordinator.end();
-        }
-      });
-
-      await t.test("with Auth on: if the first Auth upload never settles, Auth isn't redone and the backup completes without it", async (t) => {
-        failFirstMainDump(t, "bd-incr-auth-stuck-");
-        const previous = AUTH_TIMEOUTS.retrySettleMs;
-        AUTH_TIMEOUTS.retrySettleMs = 300;
-        t.after(() => { AUTH_TIMEOUTS.retrySettleMs = previous; });
-        const { coordinator, id } = await exportSnapshot();
-        try {
-          const mem = readableMemoryStore();
-          const writer = await mem.store.createSnapshot();
-          mem.store.createSnapshot = async () => writer;
-          const original = writer.uploadAuthDump.bind(writer);
-          let calls = 0;
-          writer.uploadAuthDump = (body) => {
-            calls++;
-            const upload = original(body);
-            if (calls !== 1) return upload;
-            upload.done.catch(() => {});
-            // 第一次的上传叫停了也一直不收尾
-            return { done: new Promise(() => {}), abort: () => upload.abort() };
-          };
-          const modes = [];
-          const manifest = await runBackup(
-            { projectName: "demo", schemas: ["public"], databaseUrl: url, auth: "default" },
-            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (m) => modes.push(m) } },
-          );
-          assert.equal(calls, 1, "no second Auth export into the same key");
+          assert.equal(authUpload.mock.callCount(), 1, "no second Auth export into the same key");
           assert.deepEqual(modes, ["plain"]);
           assert.deepEqual(manifest.auth, { status: "skipped", reason: "snapshot_unavailable" });
           assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
@@ -1147,10 +1098,18 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         try {
           await coordinator.query("begin isolation level repeatable read read only");
           const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
-          // 只让第一次主 dump 在启动时失败:快照本身有效,第二次应走普通导出
+          // 只让第一次主 dump 在启动时失败:快照本身有效。第一次的 Auth 导出一直不完(被叫停时还没交完整),
+          // 改用引擎自己的快照后重做的那次照常
           usePgDumpWrapper(t, "bd-incr-auth-fallback-", `failed="$(dirname "$0")/failed"
+auth1="$(dirname "$0")/auth1"
+case "$*" in
+  *--table=auth.*)
+    if [ ! -e "$auth1" ]; then : > "$auth1"; exec sleep 30; fi;;
+esac
 for arg do
   if [ "$arg" = "--schema=public" ] && [ ! -e "$failed" ]; then
+    # 等第一次的 Auth 导出确实起来了再失败:它这时还没交完整
+    while [ ! -e "$auth1" ]; do sleep 0.05; done
     : > "$failed" || exit 2
     echo "test dump failed before writing" >&2
     exit 1
