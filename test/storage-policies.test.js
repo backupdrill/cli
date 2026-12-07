@@ -209,6 +209,17 @@ test(
       assert.equal(offOutcome.targetMismatch, true);
       assert.match(offOutcome.reason, /row level security is off on storage\.objects/);
       assert.equal((await run(rlsOff, READ_BACK)).rows.length, 0);
+      // 源库一条规则都没有也要查:objects 没开行级安全,传进去的文件谁都能读
+      const noneRecorded = await restoreStoragePolicies(rlsOff, { ...section, policies: [] });
+      assert.equal(noneRecorded.targetMismatch, true);
+      // 要人手建的规则也一样先看目标
+      const manualOnRlsOff = await restoreStoragePolicies(rlsOff, {
+        ...section,
+        policies: [policy({ name: "orphans", using: "(owner IS NULL)" })],
+      });
+      assert.equal(manualOnRlsOff.targetMismatch, true);
+      // 手动 SQL 同样停下
+      await assert.rejects(run(rlsOff, recoveryStoragePoliciesSql(section)), /row level security is off/);
 
       // 源库一条规则都没有,目标上却有:同样不算恢复好了
       const empty = { ...section, policies: [] };
@@ -359,6 +370,12 @@ test("恢复不按原样带回的列:规则读到就只能人手建", () => {
   assert.match(manualOnlyReason(policy({ using: "(created_at > (now() - '1 day'::interval))" }), section), /reads created_at/);
   assert.match(manualOnlyReason(policy({ using: "((objects.metadata ->> 'mimetype'::text) = 'image/png'::text)" }), section), /reads metadata/);
   assert.match(manualOnlyReason(policy({ using: "(owner IS NULL)" }), section), /no owner/);
+  // 自定义函数:不拿这一行的列没关系,拿了(哪怕是 name)就可能自己去查别的列
+  assert.equal(manualOnlyReason(policy({ using: "(public.is_admin() AND (bucket_id = 'x'::text))" }), section), null);
+  assert.match(manualOnlyReason(policy({ using: "public.can_read(bucket_id, name)" }), section), /passes this row's columns to public\.can_read\(\)/);
+  assert.match(manualOnlyReason(policy({ using: "public.can_read(objects.*)" }), section), /no owner|passes this row/);
+  // 表名恰好是 JS 对象上的属性名,不出错
+  assert.equal(manualOnlyReason(policy({ table: "constructor", using: "true" }), section), null);
 });
 
 test("CREATE POLICY:名字加引号、PUBLIC 不加引号、表达式原样括起来", () => {

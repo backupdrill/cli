@@ -1198,7 +1198,7 @@ export async function drillDump(
     if (postData.grants) checks.push(grantsCheck(postData.grants, "drill"));
     // Storage 访问规则(2.16.0 起):在沙箱里照原样建一遍,建不上的真恢复时也建不上
     if (manifest.storagePolicies?.status === "included") {
-      checks.push(await drillStoragePolicies(pg.connString, manifest.storagePolicies));
+      checks.push(await drillStoragePolicies(pg.connString, manifest.storagePolicies, manifest.database.schemas));
     }
     const orphaned = postData.orphanedForeignKeys ?? [];
     if (orphaned.length) checks.push(orphanedForeignKeysCheck(orphaned));

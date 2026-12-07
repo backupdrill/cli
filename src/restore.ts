@@ -1210,8 +1210,8 @@ export async function runRestore(
     // 2a. Storage → 目标项目回传(P0-D:给了目标 Storage 凭据时)
     if (opts.skipStorage) {
       // DB-only 阶段(hosted 检查点重试):既不回传也不本地下载,Storage 单独一段跑
-    } else if (manifest.storage && storageTarget && result.storagePolicies?.targetMismatch) {
-      // 目标的访问控制和备份对不上(已有别的规则、没开行级安全):这时传进去的私有文件可能马上被人读到
+    } else if (manifest.storage && storageTarget && (result.storagePolicies?.targetMismatch || result.storagePolicies?.retryable)) {
+      // 目标的访问控制和备份对不上(已有别的规则、没开行级安全),或没核对成:这时传进去的私有文件可能马上被人读到
       throw new Error(
         `the database was restored, but the files weren't uploaded: ${result.storagePolicies.reason}. ` +
           `Fix the access rules on the target's Storage tables, then run restore again without --database to upload the files.`

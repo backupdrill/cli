@@ -93,6 +93,7 @@ async function pinSession(client: Client): Promise<void> {
   // 表达式里的日期、时间间隔常量按会话格式写出、按会话格式读回,两边用同一种
   await client.query("set local datestyle = 'ISO, YMD'");
   await client.query("set local intervalstyle = 'postgres'");
+  await client.query("set local timezone = 'UTC'");
 }
 
 async function readPolicies(client: Client): Promise<StoragePolicy[]> {
@@ -267,6 +268,12 @@ const OWNER_SAFE_FUNCTIONS = new Set([
  * 这条规则会不会因为文件没有主人(恢复回来的文件都是这样)而放行原来不放行的访问。
  * 只认得出"主人列只出现在相等比较里"这种安全写法;拿不准的都算会,宁可让人手动建
  */
+function isOwnerSafeFunction(call: RegExpMatchArray): boolean {
+  const unquote = (s: string) => s.replace(/^"|"$/g, "").toLowerCase();
+  const schema = call[1] ? unquote(call[1].slice(0, -1)) : "";
+  return OWNER_SAFE_FUNCTIONS.has(`${schema}.${unquote(call[2])}`);
+}
+
 // Supabase 推荐的写法 (select auth.uid()):只取当前登录身份的标量子查询,不看主人,先换回函数调用再判断
 const AUTH_SUBSELECT = /\( SELECT (?:\(auth\.(?:uid|jwt|role|email)\(\)\)::[a-z ]+|auth\.(?:uid|jwt|role|email)\(\)) AS "?[\w$]+"?\)/gi;
 
@@ -276,10 +283,7 @@ export function ownerSensitivePolicy(p: StoragePolicy): boolean {
     const expr = original.replace(AUTH_SUBSELECT, "auth.uid()");
     if (NULL_TOLERANT.test(expr)) return true;
     for (const call of expr.matchAll(FUNCTION_CALL)) {
-      const unquote = (s: string) => s.replace(/^"|"$/g, "").toLowerCase();
-      const fn = unquote(call[2]);
-      const schema = call[1] ? unquote(call[1].slice(0, -1)) : "";
-      if (!OWNER_SAFE_FUNCTIONS.has(`${schema}.${fn}`)) return true;
+      if (!isOwnerSafeFunction(call)) return true;
     }
     return false;
   });
@@ -288,10 +292,25 @@ export function ownerSensitivePolicy(p: StoragePolicy): boolean {
 // 恢复时按原样带回来的列:文件按原桶、原路径上传(path_tokens 由 name 生成),桶按记下的设置重建。
 // 主人列也在这里,但恢复回来是空的,只许出现在相等比较里(见 ownerSensitivePolicy)。
 // 其他列(id、created_at、updated_at、metadata、version 等)上传时重新生成,规则读到它们就可能变了意思
-const RESTORED_AS_IS: Record<string, ReadonlySet<string>> = {
-  objects: new Set(["bucket_id", "name", "path_tokens", "owner", "owner_id"]),
-  buckets: new Set(["id", "name", "public", "file_size_limit", "allowed_mime_types", "owner", "owner_id"]),
-};
+const RESTORED_AS_IS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["objects", new Set(["bucket_id", "name", "path_tokens", "owner", "owner_id"])],
+  ["buckets", new Set(["id", "name", "public", "file_size_limit", "allowed_mime_types", "owner", "owner_id"])],
+]);
+
+/** 去掉字符串常量:常量里的字样不是列,也不是函数 */
+function withoutLiterals(expr: string): string {
+  return expr.replace(/'(?:[^']|'')*'/g, "''");
+}
+
+/** 从 open 处的左括号起,取到与它配对的右括号之间的文本(已去掉字符串常量) */
+function argumentsAt(text: string, open: number): string {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")" && --depth === 0) return text.slice(open + 1, i);
+  }
+  return text.slice(open + 1);
+}
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -299,7 +318,7 @@ function escapeRegExp(text: string): string {
 
 /** 表达式读到了这张表的哪些列(先去掉字符串常量;别的表的 m.col 不算;拿不准时多算,只会更保守) */
 function referencedColumns(expr: string, table: string, columns: string[]): string[] {
-  const text = expr.replace(/'(?:[^']|'')*'/g, "''");
+  const text = withoutLiterals(expr);
   return columns.filter((column) => {
     const name = `"?${escapeRegExp(column)}"?`;
     const after = `(?![\\w$"(.])`;
@@ -316,12 +335,23 @@ function referencedColumns(expr: string, table: string, columns: string[]): stri
  */
 export function manualOnlyReason(p: StoragePolicy, section: Included): string | null {
   const columns = section.tables.find((t) => t.table === p.table)?.columns.map((c) => c.name) ?? [];
-  const keep = RESTORED_AS_IS[p.table] ?? new Set<string>();
-  const changed = [
-    ...new Set([p.using, p.withCheck].flatMap((e) => (e === null ? [] : referencedColumns(e, p.table, columns)))),
-  ].filter((c) => !keep.has(c));
+  const keep = RESTORED_AS_IS.get(p.table) ?? new Set<string>();
+  const expressions = [p.using, p.withCheck].filter((e): e is string => e !== null);
+  const changed = [...new Set(expressions.flatMap((e) => referencedColumns(e, p.table, columns)))].filter((c) => !keep.has(c));
   if (changed.length) return `reads ${changed.join(", ")}, which a restore doesn't bring back as it was`;
   if (ownerSensitivePolicy(p)) return "may let anyone in to files that have no owner, and restored files come back without one";
+  // 自定义函数拿到这一行的列(或整行),就能自己去查主人、metadata 这些恢复后变了的值;不拿列的
+  // (public.is_admin() 这类)只看当前登录的人,和文件无关
+  for (const expr of expressions) {
+    const text = withoutLiterals(expr);
+    for (const call of text.matchAll(FUNCTION_CALL)) {
+      if (!call[1] || isOwnerSafeFunction(call)) continue;
+      const args = argumentsAt(text, call.index! + call[0].length - 1);
+      if (/\.\*/.test(args) || referencedColumns(args, p.table, columns).length) {
+        return `passes this row's columns to ${call[0].slice(0, -1)}(), which may read values a restore doesn't bring back`;
+      }
+    }
+  }
   return null;
 }
 
@@ -336,7 +366,13 @@ function describeManualOnly(list: Array<{ policy: StoragePolicy; reason: string 
   return list.map(({ policy, reason }) => `rule ${JSON.stringify(policy.name)} on storage.${policy.table} ${reason}`).join("; ");
 }
 
-/** 目标上开着规则的 storage 表里,有没有没开行级安全的(没开,规则一条都不起作用) */
+/** 要查行级安全的 storage 表:有规则的表,加上管文件和桶访问的 objects、buckets(源库没给它们规则也要开着) */
+function guardedTables(section: Included): string[] {
+  const shapes = new Set(section.tables.map((t) => t.table));
+  return [...new Set([...section.policies.map((p) => p.table), ...["objects", "buckets"].filter((t) => shapes.has(t))])].sort();
+}
+
+/** 这些 storage 表里,有没有没开行级安全的(没开,规则一条都不起作用) */
 async function tablesWithoutRls(client: Client, tables: string[]): Promise<string[]> {
   if (!tables.length) return [];
   const res = await client.query<{ table: string }>(
@@ -372,41 +408,42 @@ export async function restoreStoragePolicies(
 ): Promise<StoragePolicyRestore> {
   const count = section.policies.length;
   const manual = manualOnly(section);
-  if (manual.length) {
-    return {
-      restored: false,
-      count,
-      reason:
-        `none were added, because ${describeManualOnly(manual)}. ` +
-        `Upload the files and set those columns first, then run the SQL in RECOVERY.md`,
-    };
-  }
-  const tables = [...new Set(section.policies.map((p) => p.table))];
+  const tables = guardedTables(section);
   let client: Client | undefined;
   try {
     client = await connectPg(connString);
     await client.query("begin");
     await pinSession(client);
+    // 先看目标:行级安全没开,或已有和备份不一样的规则,都不建,也不该往里传文件
     const existing = await readPolicies(client);
-    if (existing.length > 0 || count === 0) {
-      const noRls = await tablesWithoutRls(client, tables);
-      await client.query("rollback");
-      // 完全一样的一套已经在了:多半是 restore --finish 之前那一次建好的,不重复建
-      if (sameDefinitions(existing, section.policies) && !noRls.length) return { restored: true, count };
-      return {
-        restored: false,
-        count,
-        targetMismatch: true,
-        reason: noRls.length
-          ? rlsOffReason(noRls)
-          : `the target project's Storage tables already have ${existing.length} access rule(s) that differ from the ` +
-            `${count} in the backup, so none were added, to keep the two sets from mixing`,
-      };
-    }
     const noRls = await tablesWithoutRls(client, tables);
     if (noRls.length) {
       await client.query("rollback");
       return { restored: false, count, targetMismatch: true, reason: rlsOffReason(noRls) };
+    }
+    if (existing.length > 0 || count === 0) {
+      await client.query("rollback");
+      // 完全一样的一套已经在了:多半是 restore --finish 之前那一次建好的,不重复建
+      if (sameDefinitions(existing, section.policies)) return { restored: true, count };
+      return {
+        restored: false,
+        count,
+        targetMismatch: true,
+        reason:
+          `the target project's Storage tables already have ${existing.length} access rule(s) that differ from the ` +
+          `${count} in the backup, so none were added, to keep the two sets from mixing`,
+      };
+    }
+    if (manual.length) {
+      // 目标没有规则、行级安全开着:文件传进去对 API 角色一律拒绝,等人手建
+      await client.query("rollback");
+      return {
+        restored: false,
+        count,
+        reason:
+          `none were added, because ${describeManualOnly(manual)}. ` +
+          `Upload the files and set those columns first, then run the SQL in RECOVERY.md`,
+      };
     }
     await createPolicies(client, section.policies);
     const after = await readPolicies(client);
@@ -480,7 +517,7 @@ const STORAGE_FUNCTION_STUBS = [
 ];
 
 // 列类型只认这几种写法,别的就不建沙箱:pg_catalog 的类型名(可带长度、数组)和 storage 自己的类型
-const SANDBOX_COLUMN_TYPE = /^(?:[a-z][a-z0-9_ ]*(?:\(\d+(?:,\d+)?\))?|storage\.[a-z_][a-z0-9_]*)(?:\[\])?$/;
+const SANDBOX_COLUMN_TYPE = /^(?:[a-z][a-z0-9_ ]*(?:\(\d+(?:,\d+)?\))?[a-z ]*|"char"|storage\.[a-z_][a-z0-9_]*)(?:\[\])?$/;
 
 /**
  * 演练:沙箱是裸 Postgres,没有 storage schema。照备份时记下的列建同形空表、Supabase 自带的 storage 函数建桩,
@@ -490,7 +527,8 @@ const SANDBOX_COLUMN_TYPE = /^(?:[a-z][a-z0-9_ ]*(?:\(\d+(?:,\d+)?\))?|storage\.
  */
 export async function drillStoragePolicies(
   connString: string,
-  section: Included
+  section: Included,
+  dumpedSchemas: string[] = []
 ): Promise<{ name: string; pass: boolean; detail: string }> {
   const count = section.policies.length;
   if (!count) return storagePoliciesCheck({ restored: true, count: 0 }, "drill");
@@ -520,7 +558,8 @@ export async function drillStoragePolicies(
       } catch (error) {
         return { name, pass: true, detail: `not checked: the test database couldn't mirror the Storage tables (${(error as Error).message})` };
       }
-      const missingInSandbox = sandboxManagedError([]);
+      // 备份里转了的 schema(比如带上了 auth),里面缺东西就是真缺,不算沙箱本来没有
+      const missingInSandbox = sandboxManagedError(dumpedSchemas);
       const missingStorageFunction = /^function storage\.[^(]+\([^)]*\) does not exist$/i;
       const notChecked: string[] = [];
       for (const p of section.policies) {
@@ -563,6 +602,10 @@ export async function drillStoragePolicies(
   }
 }
 
+function sqlLiteral(text: string): string {
+  return `'${text.replace(/'/g, "''")}'`;
+}
+
 /** RECOVERY.md 里给手动恢复的人跑的 SQL:一个事务,建完全部规则 */
 export function recoveryStoragePoliciesSql(section: Included): string {
   return [
@@ -571,11 +614,16 @@ export function recoveryStoragePoliciesSql(section: Included): string {
     "set local standard_conforming_strings = on;",
     "set local datestyle = 'ISO, YMD';",
     "set local intervalstyle = 'postgres';",
-    // 和自动恢复同一道检查:新项目的 Storage 表上已经有规则就停下,不让两套混在一起
+    "set local timezone = 'UTC';",
+    // 和自动恢复同一道检查:新项目的 Storage 表上已经有规则、或没开行级安全,就停下
     "do $guard$ begin",
     "  if exists (select 1 from pg_catalog.pg_policy p join pg_catalog.pg_class c on c.oid = p.polrelid",
     "             join pg_catalog.pg_namespace n on n.oid = c.relnamespace where n.nspname = 'storage') then",
     "    raise exception 'the Storage tables already have access rules; compare them with the ones below before adding these';",
+    "  end if;",
+    "  if exists (select 1 from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace",
+    `             where n.nspname = 'storage' and c.relname in (${guardedTables(section).map(sqlLiteral).join(", ")}) and not c.relrowsecurity) then`,
+    "    raise exception 'row level security is off on a Storage table, so these rules would not apply; turn it on first';",
     "  end if;",
     "end $guard$;",
     ...section.policies.map((p) => `${createPolicySql(p)};`),
