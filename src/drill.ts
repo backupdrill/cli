@@ -24,6 +24,7 @@ import {
 import { connectPg } from "./supabase-ca.js";
 import { orphanedForeignKeysCheck, tableKey, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck, type GrantRestore, type GrantedObject } from "./grants.js";
+import { drillStoragePolicies } from "./storage-policies.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
 import { log } from "./log.js";
 import { authDrillSection, type AuthDrillReport, type AuthDumpForDrill, type OfflineSandbox } from "./auth-drill.js";
@@ -1195,6 +1196,10 @@ export async function drillDump(
     const verify = await verifyRestored(pg.connString, manifest, dumpPath);
     checks.push(...verify.checks);
     if (postData.grants) checks.push(grantsCheck(postData.grants, "drill"));
+    // Storage 访问规则(2.16.0 起):在沙箱里照原样建一遍,建不上的真恢复时也建不上
+    if (manifest.storagePolicies?.status === "included") {
+      checks.push(await drillStoragePolicies(pg.connString, manifest.storagePolicies));
+    }
     const orphaned = postData.orphanedForeignKeys ?? [];
     if (orphaned.length) checks.push(orphanedForeignKeysCheck(orphaned));
 

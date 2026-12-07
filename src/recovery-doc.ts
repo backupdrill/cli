@@ -8,6 +8,7 @@
 //    不把部分恢复表述成完整项目恢复(PRD §2.2 禁用表述)。
 import type { Manifest } from "./manifest.js";
 import { recoveryGrantsSql } from "./grants.js";
+import { recoveryStoragePoliciesSql } from "./storage-policies.js";
 import { plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
 import { authRestoreNotes, CLEAR_PENDING_AUTH_SQL } from "./auth-restore.js";
 import { SUPABASE_ROOT_CA } from "./supabase-ca.js";
@@ -232,6 +233,8 @@ function schemaSelected(manifest: Manifest, name: string): boolean {
  */
 function storagePolicyCoverage(manifest: Manifest): "included" | "missing" | "unknown" {
   if (schemaSelected(manifest, "storage")) return "included";
+  // 2.16.0 起另记在 manifest 里,恢复步骤里给出重建的 SQL
+  if (manifest.storagePolicies?.status === "included") return "included";
   const unclear =
     schemasArePatterns(manifest) &&
     manifest.database.schemas.some((pattern) => plainSchemaName(pattern) === null && !/^"[^"]+"$/.test(pattern));
@@ -474,8 +477,11 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext | Download
   const storage = source.kind === "drive" ? null : manifest.storage;
   // 授权 SQL 里有取自源库的 schema 和对象名,可能带反引号:围栏比 SQL 里最长的一串反引号还长,名字关不掉它
   const grantsSql = recoveryGrantsSql(db);
+  // Storage 访问规则(2.16.0 起):记下来了就在第 6 步给出重建的 SQL,表达式取自源库,同样可能带反引号
+  const recordedPolicies = manifest.storagePolicies?.status === "included" ? manifest.storagePolicies : null;
+  const policiesSql = recordedPolicies?.policies.length ? recoveryStoragePoliciesSql(recordedPolicies) : null;
   let longestBacktickRun = 0;
-  for (const run of grantsSql.matchAll(/`+/g)) longestBacktickRun = Math.max(longestBacktickRun, run[0].length);
+  for (const run of `${grantsSql}\n${policiesSql ?? ""}`.matchAll(/`+/g)) longestBacktickRun = Math.max(longestBacktickRun, run[0].length);
   const sqlFence = "`".repeat(Math.max(3, longestBacktickRun + 1));
   const mb = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
   // 归档格式跟随 dump 工具版本(允许比服务端新):pg_restore 必须 ≥ 两者较大值,
@@ -838,7 +844,21 @@ ${restoreSteps}
 ${sqlFence}sql
 ${grantsSql}
 ${sqlFence}
+${
+  policiesSql
+    ? `
+6. Recreate the Storage access rules (the policies on \`storage.objects\` and the other
+   Storage tables, which decide who can read and upload which files). They aren't in
+   the dump; BackupDrill recorded them at backup time (manifest.json,
+   \`storagePolicies\`). Run this in the SQL editor or psql. If the new project already
+   has policies on its Storage tables, check for duplicates first:
 
+${sqlFence}sql
+${policiesSql}
+${sqlFence}
+`
+    : ""
+}
 `;
 
   return `# BackupDrill recovery runbook — ${ctx.projectName} @ ${ctx.snapshot}

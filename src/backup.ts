@@ -27,6 +27,7 @@ import { TOOL_VERSION } from "./version.js";
 import { parsePgDumpMajor } from "./pgbin.js";
 import { relationBytes } from "./estimate.js";
 import { captureIdentifiedGrants, grantsHeldThroughout, type IdentifiedGrants } from "./grants.js";
+import { readStoragePolicies, settleStoragePolicies } from "./storage-policies.js";
 import { resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
 
 // 解析函数搬到了 pgbin(演练与恢复都要读 pg_restore 版本,放这里会成环);保留旧出口
@@ -956,6 +957,10 @@ export async function runBackup(
   // 哪次读不到都让备份失败,不留一份缺授权记录的快照:恢复端把"没有记录"当成 2.9.0 之前的旧快照,
   // 按 Supabase 以前的默认授权开放 public,会把源库关着的表打开
   const grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
+  // Storage 访问规则(2.16.0 起,见 storage-policies.ts):备份范围已含 storage 时规则在 dump 里,不另记。
+  // 转储前读一次、文件复制完再读一次,一样才记
+  const recordStoragePolicies = !db.schemas.includes("storage");
+  const storagePoliciesBefore = recordStoragePolicies ? await readStoragePolicies(config.databaseUrl) : null;
 
   // Auth 用户另备一份(2.10.0 起,见 auth-backup.ts)。库调用方没传 = 关闭:不另导 auth.dump、pg_dump 不带 --snapshot,
   // manifest 里没有 auth 段。共享快照在转储前一刻才导出,尽量少占连接
@@ -1057,6 +1062,15 @@ export async function runBackup(
     }
   }
 
+  const storagePolicies = recordStoragePolicies
+    ? settleStoragePolicies(storagePoliciesBefore, await readStoragePolicies(config.databaseUrl))
+    : undefined;
+  if (storagePolicies?.status === "included") {
+    log.ok(`Storage access rules recorded (${storagePolicies.policies.length})`);
+  } else if (storagePolicies?.status === "skipped") {
+    log.warn(`Storage access rules not recorded: ${storagePolicies.reason}. Recreate them by hand after a restore.`);
+  }
+
   const manifest: Manifest = {
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     tool: "backupdrill-cli",
@@ -1080,6 +1094,7 @@ export async function runBackup(
     storage: storageResult,
     // 只在失败时写:没失败的 manifest 与之前逐字节一致
     ...(storageFailure ? { storageFailure } : {}),
+    ...(storagePolicies ? { storagePolicies } : {}),
   };
 
   // RECOVERY.md(PRD §5.9.2.1)先于 manifest 落桶:manifest 是快照的"完成标记"
