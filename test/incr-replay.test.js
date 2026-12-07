@@ -579,7 +579,7 @@ process.exitCode = restored.status;
       // 只结束本地 psql 不够:服务器上的后端还会把 pg_sleep 睡完、一直拿着锁
       const pgRestoreBin = await evilRestore("pg-restore-sleep", "SET statement_timeout = 0; SELECT pg_sleep(60);");
       const started = Date.now();
-      await assert.rejects(replayChain({ ...opts, pgRestoreBin, signal: AbortSignal.timeout(1500) }), /restoring pre-data: .*timeout/i);
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin, signal: AbortSignal.timeout(6000) }), /restoring pre-data: .*timeout/i);
       assert.ok(Date.now() - started < 20_000, "the replay must stop soon after the deadline");
       await assertNoServerSession();
       await assert.rejects(replayChain({ ...opts, signal: AbortSignal.abort() }), /abort/i);
@@ -590,7 +590,7 @@ process.exitCode = restored.status;
       const pgRestoreBin = await evilRestore("pg-restore-swallow-cancel", "SET statement_timeout = 0; " +
         "DO $evil$ BEGIN LOOP BEGIN PERFORM pg_sleep(60); EXCEPTION WHEN query_canceled THEN NULL; END; END LOOP; END $evil$;");
       const started = Date.now();
-      await assert.rejects(replayChain({ ...opts, pgRestoreBin, signal: AbortSignal.timeout(1500) }), /restoring pre-data/);
+      await assert.rejects(replayChain({ ...opts, pgRestoreBin, signal: AbortSignal.timeout(6000) }), /restoring pre-data/);
       assert.ok(Date.now() - started < 30_000, "the replay must stop soon after the deadline");
       await assertNoServerSession();
       await assertNoSideEffects();
