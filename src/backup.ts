@@ -291,7 +291,9 @@ export interface IncrementalHooks {
    * 引擎不再需要调用方的快照了,调用方这时才可以放掉自己持有的快照(早放会让还没起步的 Auth dump 导入失败)。
    * 通常在每次尝试的主 pg_dump 退出后发(开了 Auth 时 Auth dump 也已导入快照或结束)。
    * 例外:引擎一开始就发现快照用不了(读元数据时导入不了)时,在任何 pg_dump 启动之前只发这一次,之后的尝试不再发。
-   * 所以它不代表读库已经结束:读库结束以 onDumpReadEnd 为准。回调出错只记一句
+   * 另备 auth.dump 时(2.16.3 起),Auth 用不了调用方的快照(Auth 导入不了它,或主 dump 在它里面没起来),
+   * 引擎改用自己的快照照常备上 Auth:改之前先报 plain、发这一次,之后的尝试不再发(主 dump 没起来那次自己可能已经发过,
+   * 调用方会收到两次)。所以它不代表读库已经结束:读库结束以 onDumpReadEnd 为准。回调出错只记一句
    */
   onSnapshotReleasable?: () => void;
 }
