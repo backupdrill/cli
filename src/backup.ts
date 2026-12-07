@@ -849,9 +849,10 @@ async function retryWhenConnectionsFull<T>(work: () => Promise<T>): Promise<T> {
 }
 
 function connectionsFull(error: unknown): boolean {
-  // 驱动报的错带 SQLSTATE(53300 = too_many_connections,角色上限和全局名额都是它);pg_dump 的报错只有文本
+  // 驱动报的错带 SQLSTATE(53300 = too_many_connections,角色上限和全局名额都是它);pg_dump 的报错只有文本。
+  // Supabase 的连接池(Supavisor)名额满了报 XX000 "Max client connections reached",只能认文字
   if ((error as { code?: unknown })?.code === "53300") return true;
-  return /too many connections|too many clients|remaining connection slots|connection limit/i.test(shortReason(error));
+  return /too many connections|too many clients|remaining connection slots|connection limit|max client connections reached/i.test(shortReason(error));
 }
 
 /**
@@ -866,7 +867,9 @@ async function plainDumpAfterAuthReleased(
   relationBytes: number | null,
   hooks?: IncrementalHooks,
   /** 退回普通 dump 之前:在快照里读的元数据和授权不再对得上,重读(见 runBackup 的 refreshForPlain);返回重量的体积 */
-  beforePlain?: () => Promise<{ relationBytes: number | null }>
+  beforePlain?: () => Promise<{ relationBytes: number | null }>,
+  /** "可以放快照"已经提前发过(快照一开始就用不了):每次尝试只报读完,不再发 onSnapshotReleasable */
+  notices: { releasableSent?: boolean } = {}
 ): Promise<{ bytes: number; sha256: string }> {
   const delays = [1000, 3000];
   for (let attempt = 0; ; attempt++) {
@@ -880,7 +883,7 @@ async function plainDumpAfterAuthReleased(
         args: mainDumpArgs(config.schemas),
         upload: (body) => writer.uploadDump(body, relationBytes),
         tap: openTap(hooks),
-        onReadEnd: () => notifyDumpReadEnd(hooks),
+        onReadEnd: () => (notices.releasableSent ? callHook(() => hooks?.onDumpReadEnd?.()) : notifyDumpReadEnd(hooks)),
         onFirstByte: () => (started = true),
         endOnlyOnSuccess: true,
         boundedCleanup: true,
@@ -1023,8 +1026,19 @@ export async function runBackup(
     // 调用方(worker 的影子期、基线日)等这个通知才放掉协调连接:引擎从这里起不再导入它的快照
     callHook(() => hooks?.onSnapshotReleasable?.());
   }
-  const connect = <T>(work: () => Promise<T>) => (snapshotRuledOut ? retryWhenConnectionsFull(work) : work());
-  let db = pinned?.db ?? (await connect(() => inspectDatabase(config.databaseUrl, config.schemas)));
+  let db: DbFacts;
+  // 快照用不了时,元数据和"转储前"那次授权作为一组读、一组重试:只重读授权会留下等待之前的旧表清单
+  let ruledOutGrants: IdentifiedGrants[] | undefined;
+  if (pinned) {
+    db = pinned.db;
+  } else if (snapshotRuledOut) {
+    ({ db, grants: ruledOutGrants } = await retryWhenConnectionsFull(async () => {
+      const facts = await inspectDatabase(config.databaseUrl, config.schemas);
+      return { db: facts, grants: await readGrants(config.databaseUrl, facts.schemas) };
+    }));
+  } else {
+    db = await inspectDatabase(config.databaseUrl, config.schemas);
+  }
   // 授权、Auth 判断、manifest 用解析出来的 schema 名字;pg_dump 拿原样的模式(见 schema-patterns.ts)
   const serverMajor = majorOf(db.serverVersionNum);
   log.ok(
@@ -1060,7 +1074,7 @@ export async function runBackup(
   // 按 Supabase 以前的默认授权开放 public,会把源库关着的表打开。
   // 钩子路径另有一次在调用方快照里读的(pinned.grants):三次都有才记。授权不完全按 MVCC 读,
   // 快照之后收回的权限在快照里还看得见,只信快照那一次会把收回的权限记下、恢复时多开放
-  let grantsBeforeDump = await connect(() => readGrants(config.databaseUrl, db.schemas));
+  let grantsBeforeDump = ruledOutGrants ?? (await readGrants(config.databaseUrl, db.schemas));
   // 导入快照的 pg_dump 失败、退回普通 dump 时,快照里读的元数据和授权就和这份 dump 不是同一刻了:
   // 在普通 dump 开始前重读,之后按普通路径前后两次核对
   let underSnapshot = pinned !== null;
@@ -1109,8 +1123,8 @@ export async function runBackup(
   } else if (snapshotHooks) {
     ({ bytes, sha256 } = await dumpUnderCallerSnapshot(config, writer, pgDumpBin, db.relationBytes, snapshotHooks, callerSnapshotId!, refreshForPlain));
   } else if (hooks) {
-    // 调用方的快照读不到:按普通方式导,副本和通知照常给调用方(plain 在上面读元数据之前就报过了)
-    ({ bytes, sha256 } = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks));
+    // 调用方的快照读不到:按普通方式导,副本和通知照常给调用方(plain 和"可以放快照"在上面读元数据之前就发过了,不再发第二次)
+    ({ bytes, sha256 } = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks, undefined, { releasableSent: true }));
   } else {
     ({ bytes, sha256 } = await streamPgDump({
       databaseUrl: config.databaseUrl,

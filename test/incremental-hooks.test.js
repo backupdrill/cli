@@ -452,6 +452,78 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         }
       });
 
+      await t.test("on the usual path a full pool is retried as one group: Supavisor's limit error, and a rename during the wait", async (t) => {
+        const realConnect = pg.Client.prototype.connect;
+        const supavisorFull = () => Object.assign(new Error("Max client connections reached"), { code: "XX000" });
+        // 不经过下面的替身直接连库(改表名用)
+        const realQueryOn = async (target, text) => {
+          const client = new pg.Client({ connectionString: target });
+          await realConnect.call(client);
+          try {
+            await client.query(text);
+          } finally {
+            await client.end();
+          }
+        };
+        for (const scenario of ["supavisor", "rename"]) {
+          const coordinator = new pg.Client({ connectionString: url });
+          await coordinator.connect();
+          let calls = 0;
+          const connectMock = t.mock.method(pg.Client.prototype, "connect", async function (...args) {
+            calls++;
+            // 第 1 次是读快照的那条:连接池满了,快照用不了
+            if (calls === 1) throw supavisorFull();
+            // supavisor:普通路径第一次连库也撞上池满,稍等再试
+            if (scenario === "supavisor" && calls === 2) throw supavisorFull();
+            // rename:读完表清单、读授权那次池满;等待期间有人把表改了名,重试要把表清单和授权一起重读
+            if (scenario === "rename" && calls === 3) {
+              await realQueryOn(url, "alter table public.items rename to items_renamed;");
+              throw supavisorFull();
+            }
+            return realConnect.apply(this, args);
+          });
+          try {
+            await coordinator.query("begin isolation level repeatable read read only");
+            const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+            const mem = memoryStore();
+            const modes = [];
+            const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url },
+              { store: mem.store, incremental: { snapshotId: id, onDumpMode: (mode) => modes.push(mode) } });
+            assert.deepEqual(modes, ["plain"], scenario);
+            const names = manifest.database.tables.map((table) => table.name);
+            if (scenario === "rename") {
+              assert.ok(names.includes("items_renamed") && !names.includes("items"), `the table list was re-read with the grants: ${names}`);
+              assert.ok((await restoredListOf(mem.files.get("dump.pgcustom"))).includes("items_renamed"));
+            } else {
+              assert.ok(names.includes("items"));
+            }
+          } finally {
+            connectMock.mock.restore();
+            await coordinator.query("rollback").catch(() => {});
+            await coordinator.end();
+            if (scenario === "rename") await sql(url, "alter table if exists public.items_renamed rename to items;");
+          }
+        }
+      });
+
+      await t.test("when the snapshot is ruled out up front, the caller hears 'releasable' once and 'read end' once", async () => {
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        await coordinator.query("begin isolation level repeatable read read only");
+        const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+        await coordinator.query("rollback");
+        await coordinator.end();
+        const events = [];
+        const mem = memoryStore();
+        await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url }, { store: mem.store, incremental: {
+          snapshotId: id,
+          onDumpMode: (mode) => events.push(`mode ${mode}`),
+          onSnapshotReleasable: () => events.push("releasable"),
+          onDumpReadEnd: () => events.push("read end"),
+        } });
+        assert.deepEqual(events, ["mode plain", "releasable", "read end"]);
+      });
+
       await t.test("a snapshot that cannot be imported at all: the whole backup runs the usual way and says plain", async () => {
         // 调用方已经放掉了快照:元数据读不到快照,主 dump 也不导入它
         const coordinator = new pg.Client({ connectionString: url });
