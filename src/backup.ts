@@ -835,6 +835,23 @@ async function dumpWithAuth(
   };
 }
 
+/** 连接名额满了("too many connections"等)稍等再试,最多三次;别的错误照常抛 */
+async function retryWhenConnectionsFull<T>(work: () => Promise<T>): Promise<T> {
+  const delays = [1000, 3000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await work();
+    } catch (error) {
+      if (!connectionsFull(error) || attempt >= delays.length) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+    }
+  }
+}
+
+function connectionsFull(error: unknown): boolean {
+  return /too many connections|remaining connection slots|connection limit/i.test(shortReason(error));
+}
+
 /**
  * 共享快照那次失败后,按今天的方式重导主 dump。刚放掉的 Auth 连接在服务端要过一小会儿才真正退出,
  * 连接名额紧(角色或连接池上限)时立刻重连可能还会撞上"连接满了":这类错误稍等再试,最多三次。
@@ -867,8 +884,7 @@ async function plainDumpAfterAuthReleased(
         boundedCleanup: true,
       });
     } catch (error) {
-      const connectionsFull = /too many connections|remaining connection slots|connection limit/i.test(shortReason(error));
-      if (started || !connectionsFull || attempt >= delays.length) throw error;
+      if (started || !connectionsFull(error) || attempt >= delays.length) throw error;
       await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
     }
   }
@@ -997,7 +1013,12 @@ export async function runBackup(
   // 增量钩子:元数据和"转储前"那次授权都在调用方的快照里读,和导入同一快照的 pg_dump 是同一刻
   // (快照之后才建的表不能进 manifest,之后才加的授权也不能记下)。快照读不到就整次按普通方式备份
   const pinned = hooks && callerSnapshotId ? await inspectUnderSnapshot(config.databaseUrl, config.schemas, callerSnapshotId) : null;
-  let db = pinned?.db ?? (await inspectDatabase(config.databaseUrl, config.schemas));
+  // 调用方的快照用不了:马上告诉它这次是 plain,它就能放掉快照和占着的那条连接。读快照常常就是因为连接名额满了才失败,
+  // 普通路径接着要连库:名额满了稍等再试(调用方放掉连接要一点时间),和普通重导同一个规矩
+  const snapshotRuledOut = hooks !== undefined && pinned === null;
+  if (snapshotRuledOut) notifyDumpMode(hooks, "plain");
+  const connect = <T>(work: () => Promise<T>) => (snapshotRuledOut ? retryWhenConnectionsFull(work) : work());
+  let db = pinned?.db ?? (await connect(() => inspectDatabase(config.databaseUrl, config.schemas)));
   // 授权、Auth 判断、manifest 用解析出来的 schema 名字;pg_dump 拿原样的模式(见 schema-patterns.ts)
   const serverMajor = majorOf(db.serverVersionNum);
   log.ok(
@@ -1033,7 +1054,7 @@ export async function runBackup(
   // 按 Supabase 以前的默认授权开放 public,会把源库关着的表打开。
   // 钩子路径另有一次在调用方快照里读的(pinned.grants):三次都有才记。授权不完全按 MVCC 读,
   // 快照之后收回的权限在快照里还看得见,只信快照那一次会把收回的权限记下、恢复时多开放
-  let grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
+  let grantsBeforeDump = await connect(() => readGrants(config.databaseUrl, db.schemas));
   // 导入快照的 pg_dump 失败、退回普通 dump 时,快照里读的元数据和授权就和这份 dump 不是同一刻了:
   // 在普通 dump 开始前重读,之后按普通路径前后两次核对
   let underSnapshot = pinned !== null;
@@ -1041,18 +1062,10 @@ export async function runBackup(
   const refreshForPlain = pinned
     ? async (): Promise<{ relationBytes: number | null }> => {
         underSnapshot = false;
-        const delays = [1000, 3000];
-        for (let attempt = 0; ; attempt++) {
-          try {
-            db = await inspectDatabase(config.databaseUrl, config.schemas);
-            grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
-            break;
-          } catch (error) {
-            const connectionsFull = /too many connections|remaining connection slots|connection limit/i.test(shortReason(error));
-            if (!connectionsFull || attempt >= delays.length) throw error;
-            await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
-          }
-        }
+        await retryWhenConnectionsFull(async () => {
+          db = await inspectDatabase(config.databaseUrl, config.schemas);
+          grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
+        });
         // 主 dump 带不带 Auth、要不要提醒 token,都按重读的元数据重算(快照前后 auth 里的表变了,普通 dump 里的就跟着变)。
         // 结论不取决于主 dump 的(目标放不了、名字不普通、库太老),照旧
         if (authPlan.kind !== "dump") {
@@ -1090,8 +1103,7 @@ export async function runBackup(
   } else if (snapshotHooks) {
     ({ bytes, sha256 } = await dumpUnderCallerSnapshot(config, writer, pgDumpBin, db.relationBytes, snapshotHooks, callerSnapshotId!, refreshForPlain));
   } else if (hooks) {
-    // 调用方的快照读不到:按普通方式导,副本和通知照常给调用方;先说是 plain,再开副本
-    notifyDumpMode(hooks, "plain");
+    // 调用方的快照读不到:按普通方式导,副本和通知照常给调用方(plain 在上面读元数据之前就报过了)
     ({ bytes, sha256 } = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks));
   } else {
     ({ bytes, sha256 } = await streamPgDump({

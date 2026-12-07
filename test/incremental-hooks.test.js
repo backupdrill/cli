@@ -409,6 +409,36 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         }
       });
 
+      await t.test("a role at its connection limit: plain is reported at once, the caller lets go, and the usual backup gets through", async (t) => {
+        // 调用方(像 worker 的协调连接)占着角色唯一的连接名额:引擎读快照那条连不上(53300),马上报 plain;
+        // 调用方据此放掉快照和连接,引擎的普通路径稍等再试,备份照常完成
+        await sql(url, "create role limited login password 'pw' connection limit 1; grant usage on schema public to limited; grant select on all tables in schema public to limited;");
+        t.after(() => sql(url, "drop owned by limited; drop role limited;"));
+        const limitedUrl = url.replace("postgres:pw@", "limited:pw@");
+        const coordinator = new pg.Client({ connectionString: limitedUrl });
+        await coordinator.connect();
+        let released = false;
+        const release = async () => {
+          if (released) return;
+          released = true;
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+        };
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          const mem = memoryStore();
+          const modes = [];
+          const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: limitedUrl },
+            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (mode) => { modes.push(mode); if (mode === "plain") void release(); } } });
+          assert.deepEqual(modes, ["plain"]);
+          assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+          assert.ok(manifest.database.tables.some((table) => table.name === "items"));
+        } finally {
+          await release();
+        }
+      });
+
       await t.test("a snapshot that cannot be imported at all: the whole backup runs the usual way and says plain", async () => {
         // 调用方已经放掉了快照:元数据读不到快照,主 dump 也不导入它
         const coordinator = new pg.Client({ connectionString: url });
