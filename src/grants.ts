@@ -175,6 +175,15 @@ export async function captureGrants(client: Client, schemas: string[]): Promise<
   return withEmptySearchPath(client, () => catalogObjects(client, schemas));
 }
 
+/**
+ * 同 captureIdentifiedGrants,但在调用方已经开着的事务里读(增量备份在导入了调用方快照的事务里读):
+ * 不另开、不提交事务,search_path 用 set local 只改这个事务
+ */
+export async function captureIdentifiedGrantsInTransaction(client: Client, schemas: string[]): Promise<IdentifiedGrants[]> {
+  await client.query("set local search_path = ''");
+  return catalogEntries(client, schemas);
+}
+
 /** 同 captureGrants,另带每个对象的身份,供 grantsHeldThroughout 比较前后两次读取。 */
 export async function captureIdentifiedGrants(client: Client, schemas: string[]): Promise<IdentifiedGrants[]> {
   return withEmptySearchPath(client, () => catalogEntries(client, schemas));

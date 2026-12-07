@@ -27,7 +27,7 @@ import { log } from "./log.js";
 import { TOOL_VERSION } from "./version.js";
 import { parsePgDumpMajor } from "./pgbin.js";
 import { relationBytes } from "./estimate.js";
-import { captureIdentifiedGrants, grantsHeldThroughout, type IdentifiedGrants } from "./grants.js";
+import { captureIdentifiedGrants, captureIdentifiedGrantsInTransaction, grantsHeldThroughout, type IdentifiedGrants } from "./grants.js";
 import { resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
 
 // 解析函数搬到了 pgbin(演练与恢复都要读 pg_restore 版本,放这里会成环);保留旧出口
@@ -113,7 +113,8 @@ async function inspectUnderSnapshot(
       // SET TRANSACTION SNAPSHOT 不收参数,只能拼进语句:快照号在 runBackup 入口按格式核过、取成固定的字符串,这里再按 SQL 字面量转义
       await client.query(`set transaction snapshot '${snapshotId.replace(/'/g, "''")}'`);
       const db = await inspectWith(client, patterns, { inTransaction: true });
-      const grants = await captureIdentifiedGrants(client, db.schemas);
+      // 不能用 captureIdentifiedGrants:它自己开、自己提交事务,会提前结束这个导入了快照的事务
+      const grants = await captureIdentifiedGrantsInTransaction(client, db.schemas);
       return { db, grants };
     } catch (error) {
       // 快照导入不了,或者快照里读不通(比如备份范围的 schema 是快照之后才建的):整次按普通方式备份,
@@ -782,8 +783,9 @@ async function dumpWithAuth(
     // 重导再失败,就是今天也会失败的情况,照常报错
     if (!mainStarted) {
       log.warn(`The database dump couldn't start alongside the Auth export (${shortReason(error)}); dumping it the usual way.`);
-      const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks, beforePlain);
+      // 先说这次是 plain,再开重导那次的副本:调用方不会把它当成快照里的字节、去起旁路读取
       notifyDumpMode(hooks, "plain");
+      const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks, beforePlain);
       return { main: plain, auth: authNotDone(mode, "snapshot_unavailable") };
     }
     throw error;
@@ -944,9 +946,9 @@ async function dumpUnderCallerSnapshot(
   } catch (error) {
     if (started) throw error;
     log.warn(`The database dump couldn't import the incremental snapshot (${shortReason(error)}); dumping it the usual way.`);
-    const plain = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks, beforePlain);
+    // 先说这次是 plain,再开重导那次的副本:调用方不会把它当成快照里的字节、去起旁路读取
     notifyDumpMode(hooks, "plain");
-    return plain;
+    return await plainDumpAfterAuthReleased(config, writer, pgDumpBin, relationBytes, hooks, beforePlain);
   }
 }
 
@@ -1046,10 +1048,13 @@ export async function runBackup(
             await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
           }
         }
-        // 主 dump 带不带 Auth 也按重读的元数据重算(快照之后删了 auth 里的表,普通 dump 里就没有了)
-        if (authPlan.kind !== "dump" && authFromMainDump) {
-          const again = authInMainDump(authMode, db, false);
-          auth = again?.kind === "settled" ? again.section : again?.kind === "none" ? undefined : authNotDone(authMode, "snapshot_unavailable");
+        // 主 dump 带不带 Auth、要不要提醒 token,都按重读的元数据重算(快照前后 auth 里的表变了,普通 dump 里的就跟着变)。
+        // 结论不取决于主 dump 的(目标放不了、名字不普通、库太老),照旧
+        if (authPlan.kind !== "dump") {
+          const again = authInMainDump(authMode, db, !tokensWarned);
+          if (again?.kind === "settled") auth = again.section;
+          else if (again?.kind === "none") auth = undefined;
+          else if (authFromMainDump) auth = authNotDone(authMode, "snapshot_unavailable");
         }
         return { relationBytes: db.relationBytes };
       }
@@ -1060,8 +1065,9 @@ export async function runBackup(
   // Auth 用户另备一份(2.10.0 起,见 auth-backup.ts)。库调用方没传 = 关闭:不另导 auth.dump、pg_dump 不带 --snapshot,
   // manifest 里没有 auth 段。共享快照在转储前一刻才导出,尽量少占连接
   const authMode: AuthMode = config.auth ?? "off";
-  // 这次的 Auth 结论是不是"主 dump 自己带着 Auth"定下的:退回普通 dump 时要按重读的元数据重算
+  // 这次的 Auth 结论是不是"主 dump 自己带着 Auth"定下的、token 提醒说过没有:退回普通 dump 时按重读的元数据重算
   const authFromMainDump = authInMainDump(authMode, db, false)?.kind === "settled";
+  const tokensWarned = db.authTablesDumped.includes("users");
   let authPlan = await planAuth(writer, authMode, db, config.databaseUrl, callerSnapshotId);
   // 调用方的快照读元数据时导入不了、给 Auth 时却导入了(几乎不会):主 dump 不能用它(元数据不是那一刻的),Auth 这次也不做
   if (hooks && !pinned && authPlan.kind === "dump") {
@@ -1080,9 +1086,9 @@ export async function runBackup(
   } else if (snapshotHooks) {
     ({ bytes, sha256 } = await dumpUnderCallerSnapshot(config, writer, pgDumpBin, db.relationBytes, snapshotHooks, callerSnapshotId!, refreshForPlain));
   } else if (hooks) {
-    // 调用方的快照读不到:按普通方式导,副本和通知照常给调用方
-    ({ bytes, sha256 } = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks));
+    // 调用方的快照读不到:按普通方式导,副本和通知照常给调用方;先说是 plain,再开副本
     notifyDumpMode(hooks, "plain");
+    ({ bytes, sha256 } = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks));
   } else {
     ({ bytes, sha256 } = await streamPgDump({
       databaseUrl: config.databaseUrl,
@@ -1098,7 +1104,14 @@ export async function runBackup(
   // manifest 却记着之前的名字,两边对不上。pg_dump 的快照落在这两次解析之间,两次一样就说明它看到的也一样。
   // 钩子路径(名字在调用方快照里解析)照样核:快照之后改了 schema,这次备份按"改过了"失败,下一次再来
   const schemasAfterDump = await readSchemaNames(config.databaseUrl, config.schemas);
-  if (schemasAfterDump.join("\u0000") !== db.schemas.join("\u0000")) {
+  if (schemasAfterDump.join("\u0000") !== db.schemas.join("\u0000") && underSnapshot) {
+    // 钩子路径:dump 和 manifest 都是调用方快照那一刻的(pg_dump 也在快照里解析 schema 模式),两边对得上;
+    // 快照之后才建、才改的 schema 不在这一份里,下一次备份会带上。不能为此让客户这次的全量失败
+    log.step(
+      `The schemas matching your patterns changed after the backup's snapshot ` +
+        `(snapshot: ${schemaNamesText(db.schemas)}; now: ${schemaNamesText(schemasAfterDump)}); this backup is as of the snapshot.`
+    );
+  } else if (schemasAfterDump.join("\u0000") !== db.schemas.join("\u0000")) {
     throw new Error(
       `The schemas matching your patterns changed while the backup ran ` +
         `(before: ${schemaNamesText(db.schemas)}; after: ${schemaNamesText(schemasAfterDump)}), ` +

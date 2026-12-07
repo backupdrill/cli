@@ -126,10 +126,14 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
       });
 
       await t.test("metadata and grants come from the caller's snapshot; a plain fallback re-reads them", async (t) => {
-        await sql(url, "do $$ begin if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if; end $$;");
+        // authenticated 只为这个用例建,用完删掉(后面 Auth 的用例自己建它)
+        await sql(url, "do $$ begin if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if; end $$;" +
+          " create role authenticated nologin;");
+        t.after(() => sql(url, "revoke all on public.items from authenticated; drop role authenticated;"));
         const config = { projectName: "demo", schemas: ["public"], databaseUrl: url };
         const tableNames = (manifest) => manifest.database.tables.map((table) => table.name);
-        const anonOnItems = (manifest) => manifest.database.grants.find((g) => g.kind === "table" && g.name === "items")?.privileges.anon;
+        const onItems = (manifest, role) => manifest.database.grants.find((g) => g.kind === "table" && g.name === "items")?.privileges[role];
+        const anonOnItems = (manifest) => onItems(manifest, "anon");
         const restoredList = async (dump) => {
           const dir = mkdtempSync(join(tmpdir(), "bd-incr-hooks-"));
           const file = join(dir, "dump.pgcustom");
@@ -168,7 +172,7 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
 
         // 快照之后、dump 结束之前收回的权限:授权不完全按 MVCC 读,快照里还看得见它;快照、转储前、转储后三次都有才记,
         // 收回的不能进 manifest(恢复时会多开放)
-        await sql(url, "grant select on public.items to anon;");
+        await sql(url, "grant select on public.items to anon; grant select on public.items to authenticated;");
         held = await holdSnapshot();
         try {
           await sql(url, "revoke select on public.items from anon;");
@@ -177,9 +181,27 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
           const manifest = await runBackup(config, { store: mem.store, incremental: { snapshotId: held.id, onDumpMode: (mode) => modes.push(mode) } });
           assert.deepEqual(modes, ["snapshot"]);
           assert.equal(anonOnItems(manifest), undefined, "a privilege revoked after the snapshot is not recorded");
+          assert.deepEqual(onItems(manifest, "authenticated"), ["SELECT"], "a privilege held in all three reads is recorded");
         } finally {
           await held.release();
-          await sql(url, cleanUp);
+          await sql(url, cleanUp + " revoke select on public.items from authenticated;");
+        }
+
+        // 快照之后才建、也匹配备份范围的 schema:这一份是快照那一刻的(dump 和 manifest 都没有它),备份照常完成
+        await sql(url, "create schema app_a; create table app_a.t (id int primary key);");
+        held = await holdSnapshot();
+        try {
+          await sql(url, "create schema app_b; create table app_b.t (id int primary key);");
+          const mem = memoryStore();
+          const modes = [];
+          const manifest = await runBackup({ ...config, schemas: ["public", "app_*"] },
+            { store: mem.store, incremental: { snapshotId: held.id, onDumpMode: (mode) => modes.push(mode) } });
+          assert.deepEqual(modes, ["snapshot"]);
+          assert.ok(!manifest.database.tables.some((table) => table.schema === "app_b"));
+          assert.ok(!(await restoredList(mem.files.get("dump.pgcustom"))).includes("app_b"));
+        } finally {
+          await held.release();
+          await sql(url, "drop schema if exists app_a cascade; drop schema if exists app_b cascade;");
         }
 
         // 主 dump 导入快照失败、退回普通 dump:元数据和授权在普通 dump 开始前重读,和这份 dump 对得上
@@ -238,6 +260,23 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         } finally {
           await coordinator.query("rollback").catch(() => {});
           await coordinator.end();
+        }
+        // 反过来:快照时 auth 里只有一张表(结论是"没备上"),之后补上第二张、退回普通 dump,两张都在 dump 里了
+        const second = new pg.Client({ connectionString: url });
+        await second.connect();
+        try {
+          await second.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await second.query("select pg_export_snapshot() as id");
+          await sql(url, "create table auth.identities (id uuid primary key);");
+          const mem = memoryStore();
+          const manifest = await runBackup(
+            { projectName: "demo", schemas: ["public", "auth"], databaseUrl: url, auth: "on" },
+            { store: mem.store, incremental: { snapshotId: id } },
+          );
+          assert.deepEqual(manifest.auth, { status: "skipped", reason: "schemas_include_auth" });
+        } finally {
+          await second.query("rollback").catch(() => {});
+          await second.end();
           await sql(url, "drop schema if exists auth cascade;");
         }
       });
