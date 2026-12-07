@@ -33,6 +33,7 @@ import { connectPg } from "./supabase-ca.js";
 import { connectCancellable } from "./auth-backup.js";
 import { orphanedForeignKeysCheck, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck } from "./grants.js";
+import { restoreStoragePolicies, storagePoliciesCheck, storagePoliciesMissingNote, type StoragePolicyRestore } from "./storage-policies.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
@@ -83,6 +84,29 @@ export interface RestoreResult {
    * 不含 Auth 的快照没有这一项,输出和以前一样
    */
   auth?: RestoreAuthResult;
+  /**
+   * 2.16.0 起,快照记了 Storage 访问规则时:有没有在目标上照原样建好。没记的快照没有这一项。
+   * 不算数据库检查,不进 databaseChecks、不改变 databaseVerified(数据是全的,只是文件对 API 角色一律拒绝);
+   * 和 Storage 回传的问题一样,CLI 没建上时以 1 退出,托管调用方据此在报告里留下"重建规则"那一项
+   */
+  storagePolicies?: StoragePolicyRestore;
+}
+
+/**
+ * 数据库恢复完之后建 Storage 访问规则,结果写进 result.storagePolicies(见 storage-policies.ts)。
+ * 快照没记成(skipped,或以后版本的状态)和旧快照一样:不建,只提醒人手重建
+ */
+async function recreateStoragePolicies(targetUrl: string, manifest: Manifest, result: RestoreResult): Promise<void> {
+  const section = manifest.storagePolicies;
+  if (section === undefined) return;
+  if (section.status !== "included") {
+    log.warn(storagePoliciesMissingNote(section) ?? "This snapshot has no usable copy of the Storage access rules; recreate them by hand.");
+    return;
+  }
+  log.step("Recreating Storage access rules…");
+  result.storagePolicies = await restoreStoragePolicies(targetUrl, section);
+  const check = storagePoliciesCheck(result.storagePolicies, "restore");
+  (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
 }
 
 export interface RestoreAuthResult {
@@ -1048,6 +1072,7 @@ export async function runRestore(
 
       const grantsToRestore = { schemas: manifest.database.schemas, recorded: manifest.database.grants };
       let engine: Awaited<ReturnType<typeof restoreDatabaseArtifact>>;
+      let markRecordDone: (() => Promise<void>) | undefined;
       if (authArchive) {
         log.step("Restoring the Auth users and the database into target in one transaction…");
         const records = opts.restoreRecords;
@@ -1093,7 +1118,8 @@ export async function runRestore(
             transaction === "committed" ? advance("committed") : transaction === "rolled_back" ? advance("rolled_back") : undefined,
           onGrantsApplied: () => advance("grants"),
         });
-        if (run.transaction === "committed" && run.afterCommit!.pass.failures.length === 0) await advance("done");
+        // 记"做完了"要等访问规则也建过之后(见下):中途断了,restore --finish 还能接着把规则建上
+        if (run.transaction === "committed" && run.afterCommit!.pass.failures.length === 0) markRecordDone = () => advance("done");
         if (run.transaction !== "committed") {
           // 结果由事务本身说了算(没写 COMMIT,或 pg_xact_status 的回答),不再数 schema 里的对象去推断
           throw new Error(authRestoreFailureMessage(run) + restoreFailureAdvice(run.failure ? [primaryAuthRestoreError(run.failure)] : []));
@@ -1162,6 +1188,9 @@ export async function runRestore(
       for (const check of verified.checks) {
         (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
       }
+      await recreateStoragePolicies(targetUrl, manifest, result);
+      // 规则是因为出错(断线之类)没建成的:记录停在上一步,修好后 restore --finish 接着建
+      if (!result.storagePolicies?.retryable) await markRecordDone?.();
       log.ok(
         `Database restored (${verified.tableCount} tables, ` +
           `${verified.rowTotal.toLocaleString()} rows)`
@@ -1181,6 +1210,12 @@ export async function runRestore(
     // 2a. Storage → 目标项目回传(P0-D:给了目标 Storage 凭据时)
     if (opts.skipStorage) {
       // DB-only 阶段(hosted 检查点重试):既不回传也不本地下载,Storage 单独一段跑
+    } else if (manifest.storage && storageTarget && (result.storagePolicies?.targetMismatch || result.storagePolicies?.retryable)) {
+      // 目标的访问控制和备份对不上(已有别的规则、没开行级安全),或没核对成:这时传进去的私有文件可能马上被人读到
+      throw new Error(
+        `the database was restored, but the files weren't uploaded: ${result.storagePolicies.reason}. ` +
+          `Fix the access rules on the target's Storage tables, then run restore again without --database to upload the files.`
+      );
     } else if (manifest.storage && storageTarget) {
       const summary = await restoreStorage(storageSource!, storageTarget, manifest);
       result.storageSummary = summary;
@@ -1416,7 +1451,6 @@ export async function finishRestore(
     if (after.pass.failures.length) {
       throw new Error(`finishing the restore failed: ${after.pass.failures.join(" | ")}. Run restore --finish again once the cause is fixed.`);
     }
-    await save("done");
     const result: RestoreResult = { snapshot: record.snapshot, restoredToDatabase: true, storageFilesWritten: 0 };
     log.step("Verifying restored tables…");
     const verified = await verifyRestored(targetUrl, manifest, dumpPath);
@@ -1428,6 +1462,10 @@ export async function finishRestore(
     }
     result.databaseVerified = result.databaseChecks.every((c) => c.pass);
     for (const check of result.databaseChecks) (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
+    await recreateStoragePolicies(targetUrl, manifest, result);
+    // 访问规则也建过了才记做完:在这之前断了,或规则因为出错没建成,再跑一次 --finish
+    // 授权和外键都是幂等的,规则一样的会认出来
+    if (!result.storagePolicies?.retryable) await save("done");
     // 只有带 Auth 的单事务恢复才写恢复记录:能接着做,就说明 Auth 用户已经随那次提交写进了目标。
     // 结果里照实带上(和一次做完的恢复一样),调用方的报告才不会说"Auth 用户没恢复"
     if (manifest.auth?.status === "included" && manifest.auth.rows) {

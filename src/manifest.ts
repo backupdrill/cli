@@ -69,6 +69,7 @@ export interface ExtensionInfo {
  *  - (仍是 2)2.10.0 加 auth:同样是可加字段。旧读取端忽略它和 auth.dump,演练和恢复与之前完全一样。
  *  - (仍是 2)2.12.0 加 storage.vanished / storage.partial / storageFailure:可加字段。旧读取端把部分
  *    复制的快照当成"文件清单就是这些",恢复与演练照旧只处理清单里的文件。
+ *  - (仍是 2)2.16.0 加 storagePolicies:可加字段。旧读取端忽略它,恢复后照旧要人手重建 Storage 访问规则。
  */
 export const MANIFEST_SCHEMA_VERSION = 2;
 
@@ -124,7 +125,50 @@ export interface Manifest {
   };
   /** 2.12.0 起:这次 Storage 整体失败(列不出、读不了、写不进),数据库照常完成;此时 storage 为 null */
   storageFailure?: { reason: string };
+  /**
+   * 2.16.0 起:storage schema 里各表上的访问规则(RLS 策略),见 storage-policies.ts。
+   * 缺席 = 没记(旧快照、源库没有 storage schema、或备份范围本来就含 storage,策略已在 dump 里)
+   */
+  storagePolicies?: StoragePoliciesSection;
 }
+
+/** storage schema 里一张表上的一条访问规则(pg_policy),恢复时照它 CREATE POLICY */
+export interface StoragePolicy {
+  /** storage schema 里的表名,多数是 objects */
+  table: string;
+  name: string;
+  permissive: boolean;
+  command: (typeof STORAGE_POLICY_COMMANDS)[number];
+  /** 规则作用的角色;"public" = PUBLIC(所有角色) */
+  roles: string[];
+  /** pg_get_expr 在空 search_path 下的输出,名字都带 schema */
+  using: string | null;
+  withCheck: string | null;
+  /** 表达式里调用的函数所在的 schema(含平台 schema);不在目标上的,规则建不出来 */
+  functionSchemas: string[];
+}
+
+/** 演练沙箱没有 storage schema:照这些表的列建出同形的空表,才能把规则建一遍 */
+export interface StorageTableShape {
+  table: string;
+  /** type:pg_catalog 的类型是 format_type 的输出;storage 自己的类型记 storage.<名字>(可带 []);别的 schema 的记成 text */
+  columns: Array<{ name: string; type: string }>;
+}
+
+export const STORAGE_POLICY_COMMANDS = ["ALL", "SELECT", "INSERT", "UPDATE", "DELETE"] as const;
+
+/**
+ * - included:规则在 policies 里(可以是空数组 = 源库没有任何规则)
+ * - skipped:读不到,或备份期间规则变了;reason 是给人看的一句话
+ */
+export type StoragePoliciesSection =
+  | {
+      status: "included";
+      policies: StoragePolicy[];
+      /** 演练用:storage schema 里每张表的列 */
+      tables: StorageTableShape[];
+    }
+  | { status: "skipped"; reason: string };
 
 /**
  * Auth 用户备份的结果。只有 included 的快照带 dump 和统计;其余状态说明为什么没备上。
@@ -423,12 +467,44 @@ function assertManifestShape(m: Manifest): void {
       }
     }
   }
+  if (m.storagePolicies !== undefined) assertStoragePolicies(m.storagePolicies);
   if (m.storageFailure !== undefined) {
     if (typeof m.storageFailure !== "object" || m.storageFailure === null || typeof m.storageFailure.reason !== "string") {
       malformed("storageFailure");
     }
     // 失败的那次 Storage 一个文件也不算进快照:两者同时出现说明 manifest 被拼错了
     if (m.storage !== null) malformed("storageFailure with a storage section");
+  }
+}
+
+/**
+ * storagePolicies 的结构校验:included 会驱动恢复端往目标里 CREATE POLICY,名字、命令、角色错型要在这里拦下。
+ * 不认识的状态(以后版本新增的)当作没记,不把整份快照判成坏的
+ */
+function assertStoragePolicies(s: StoragePoliciesSection): void {
+  if (typeof s !== "object" || s === null || Array.isArray(s)) malformed("storagePolicies");
+  if (!isName(s.status)) malformed("storagePolicies.status");
+  if (s.status === "skipped") {
+    if (typeof s.reason !== "string") malformed("storagePolicies.reason");
+    return;
+  }
+  if (s.status !== "included") return;
+  if (!Array.isArray(s.policies)) malformed("storagePolicies.policies");
+  for (const p of s.policies) {
+    const what = "storagePolicies.policies[]";
+    if (typeof p !== "object" || p === null || !isName(p.table) || !isName(p.name)) malformed(what);
+    if (typeof p.permissive !== "boolean" || !STORAGE_POLICY_COMMANDS.includes(p.command)) malformed(what);
+    if (!Array.isArray(p.roles) || p.roles.length === 0 || !p.roles.every(isName)) malformed(`${what}.roles`);
+    if (p.using !== null && typeof p.using !== "string") malformed(`${what}.using`);
+    if (p.withCheck !== null && typeof p.withCheck !== "string") malformed(`${what}.withCheck`);
+    if (!Array.isArray(p.functionSchemas) || !p.functionSchemas.every(isName)) malformed(`${what}.functionSchemas`);
+  }
+  if (!Array.isArray(s.tables)) malformed("storagePolicies.tables");
+  for (const t of s.tables) {
+    if (typeof t !== "object" || t === null || !isName(t.table) || !Array.isArray(t.columns)) malformed("storagePolicies.tables[]");
+    if (!t.columns.every((c) => typeof c === "object" && c !== null && isName(c.name) && isName(c.type))) {
+      malformed("storagePolicies.tables[].columns");
+    }
   }
 }
 
