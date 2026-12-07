@@ -855,8 +855,10 @@ function connectionsFull(error: unknown): boolean {
   // 驱动报的错带 SQLSTATE(53300 = too_many_connections,角色上限和全局名额都是它);pg_dump 的报错只有文本。
   // Supabase 的连接池(Supavisor)名额满了报 XX000 "Max client connections reached",只能认文字
   if ((error as { code?: unknown })?.code === "53300") return true;
+  // 用完整的报错判断(pg_dump 连多个地址时,名额满的那句可能不在第一行);日志照旧只用 shortReason 的摘要
+  const text = String((error as Error)?.message ?? error);
   // Session pooler(5432,README 推荐的连法)名额满了报 EMAXCONNSESSION,旧版报 MaxClientsInSessionMode
-  return /too many connections|too many clients|remaining connection slots|connection limit|max client connections reached|emaxconnsession|maxclientsinsessionmode/i.test(shortReason(error));
+  return /too many connections|too many clients|remaining connection slots|connection limit|max client connections reached|emaxconnsession|maxclientsinsessionmode/i.test(text);
 }
 
 /**
@@ -1096,9 +1098,12 @@ export async function runBackup(
       if (again?.kind === "settled") auth = again.section;
       else if (again?.kind === "none") auth = undefined;
       else if (authFromMainDump) auth = authNotDone(authMode, "snapshot_unavailable");
+      // 下一次重读按这次的结论比:某次重读时 auth 进了范围、再下一次又出去了,也要改回"没备上"
+      authFromMainDump = again?.kind === "settled";
     }
     return { relationBytes: db.relationBytes };
   };
+  // 等连接名额的那几秒里表结构可能变了,两条退回路的元数据都会过时:
   // 元数据来自调用方快照时,退回普通 dump 的每次尝试前都重读
   const refreshForPlain = pinned ? refreshMetadata : undefined;
   // 快照一开始就用不了时,元数据刚按普通方式读过:第一次尝试直接用,之后的每次重试前重读(等待期间可能有人改表)
@@ -1121,7 +1126,7 @@ export async function runBackup(
   // manifest 里没有 auth 段。共享快照在转储前一刻才导出,尽量少占连接
   const authMode: AuthMode = config.auth ?? "off";
   // 这次的 Auth 结论是不是"主 dump 自己带着 Auth"定下的、token 提醒说过没有:退回普通 dump 时按重读的元数据重算
-  const authFromMainDump = authInMainDump(authMode, db, false)?.kind === "settled";
+  let authFromMainDump = authInMainDump(authMode, db, false)?.kind === "settled";
   const tokensWarned = db.authTablesDumped.includes("users");
   // 调用方的快照读元数据时就用不了:Auth 也不再去导入它、不去扫 Auth 表(就算成了也不能用:主 dump 不在那个快照里),
   // 只按主 dump 自己带不带 Auth 定结论,另备 auth.dump 这次不做

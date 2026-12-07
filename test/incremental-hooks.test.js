@@ -513,7 +513,12 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
 
       await t.test("Session pooler limit errors are retried too, from the driver and from pg_dump", async (t) => {
         const realConnect = pg.Client.prototype.connect;
-        for (const text of ["EMAXCONNSESSION: max clients reached in session mode", "MaxClientsInSessionMode: max clients reached"]) {
+        for (const text of [
+          "EMAXCONNSESSION: max clients reached in session mode",
+          "MaxClientsInSessionMode: max clients reached",
+          // 连多个地址时,名额满的那句可能在第二行
+          "connection to server at \"10.0.0.1\", port 5432 failed: timeout\nconnection to server at \"10.0.0.2\", port 5432 failed: FATAL: (EMAXCONNSESSION) max clients reached",
+        ]) {
           let calls = 0;
           const connectMock = t.mock.method(pg.Client.prototype, "connect", async function (...args) {
             calls++;
@@ -545,12 +550,13 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         usePgDumpWrapper(t, "bd-incr-ruledout-", `for a in "$@"; do case "$a" in --version) exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@";; esac; done
 if [ ! -e "$BACKUPDRILL_TEST_MARKER" ]; then
   touch "$BACKUPDRILL_TEST_MARKER"
-  psql "$BACKUPDRILL_TEST_DB_URL" -qc "alter table public.items rename to items_renamed" >/dev/null
+  psql "$BACKUPDRILL_TEST_DB_URL" -qc "alter table public.items rename to items_renamed; grant select on public.items_renamed to anon" >/dev/null
   echo "pg_dump: error: connection to server failed: FATAL: (EMAXCONNSESSION) max clients reached in session mode" >&2
   exit 1
 fi
 exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
 `);
+        await sql(url, "do $$ begin if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if; end $$;");
         try {
           const mem = memoryStore();
           const modes = [];
@@ -561,8 +567,48 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
           const names = manifest.database.tables.map((table) => table.name);
           assert.ok(names.includes("items_renamed") && !names.includes("items"), `the table list was re-read before the retry: ${names}`);
           assert.ok((await restoredListOf(mem.files.get("dump.pgcustom"))).includes("items_renamed"));
+          // 授权也重读了:等待期间加的授权在成功那次的前后都在,要记下
+          const renamed = manifest.database.grants.find((g) => g.kind === "table" && g.name === "items_renamed");
+          assert.deepEqual(renamed?.privileges.anon, ["SELECT"]);
         } finally {
-          await sql(url, "alter table if exists public.items_renamed rename to items;");
+          await sql(url, "revoke all on public.items_renamed from anon; alter table if exists public.items_renamed rename to items;").catch(() => {});
+        }
+      });
+
+      await t.test("a ruled-out snapshot: Auth is re-decided on every retry, also when auth leaves the scope again", async (t) => {
+        // 备份范围 public + a*:一开始没有 auth;第一次普通 pg_dump 失败前建了 auth(两张表),第二次失败前又删了,
+        // 第三次成功的那份里没有 auth,Auth 结论要回到"没备上",不能留着第二次重读时的"主 dump 带着 Auth"
+        await sql(url, "create schema app_x; create table app_x.t (id int primary key);");
+        const dir = mkdtempSync(join(tmpdir(), "bd-incr-authflip-"));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        process.env.BACKUPDRILL_TEST_DB_URL = url;
+        process.env.BACKUPDRILL_TEST_DIR = dir;
+        t.after(() => { delete process.env.BACKUPDRILL_TEST_DB_URL; delete process.env.BACKUPDRILL_TEST_DIR; });
+        usePgDumpWrapper(t, "bd-incr-authflip-", `for a in "$@"; do case "$a" in --version) exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@";; esac; done
+if [ ! -e "$BACKUPDRILL_TEST_DIR/one" ]; then
+  touch "$BACKUPDRILL_TEST_DIR/one"
+  psql "$BACKUPDRILL_TEST_DB_URL" -qc "create schema auth; create table auth.users (id uuid primary key); create table auth.identities (id uuid primary key)" >/dev/null
+  echo "pg_dump: error: FATAL: sorry, too many clients already" >&2
+  exit 1
+fi
+if [ ! -e "$BACKUPDRILL_TEST_DIR/two" ]; then
+  touch "$BACKUPDRILL_TEST_DIR/two"
+  psql "$BACKUPDRILL_TEST_DB_URL" -qc "drop schema auth cascade" >/dev/null
+  echo "pg_dump: error: FATAL: sorry, too many clients already" >&2
+  exit 1
+fi
+exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
+`);
+        try {
+          const mem = memoryStore();
+          const modes = [];
+          const manifest = await runBackup({ projectName: "demo", schemas: ["public", "a*"], databaseUrl: url, auth: "on" },
+            { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpMode: (mode) => modes.push(mode) } });
+          assert.deepEqual(modes, ["plain"]);
+          assert.ok(!manifest.database.schemas.includes("auth"));
+          assert.deepEqual(manifest.auth, { status: "failed", reason: "snapshot_unavailable" });
+        } finally {
+          await sql(url, "drop schema if exists auth cascade; drop schema if exists app_x cascade;");
         }
       });
 
