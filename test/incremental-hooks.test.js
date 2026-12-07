@@ -191,14 +191,54 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
           await sql(url, afterSnapshot);
           const mem = memoryStore();
           const modes = [];
-          const manifest = await runBackup(config, { store: mem.store, incremental: { snapshotId: held.id, onDumpMode: (mode) => modes.push(mode) } });
+          const taps = [];
+          let readEnds = 0;
+          const manifest = await runBackup(config, { store: mem.store, incremental: {
+            snapshotId: held.id, onDumpMode: (mode) => modes.push(mode), onDumpReadEnd: () => { readEnds++; },
+            tap: (copy) => taps.push(readAll(copy).catch((error) => error)),
+          } });
           assert.deepEqual(modes, ["plain"]);
+          // 每次尝试各通知一次:导入快照失败的那次、普通重导的那次;失败那次的副本带错结束,重导那份和上传的逐字节相同
+          assert.equal(readEnds, 2);
+          const results = await Promise.all(taps);
+          assert.equal(results.length, 2);
+          assert.ok(results[0] instanceof Error, "the failed attempt's copy ends with an error");
+          assert.ok(results[1].equals(mem.files.get("dump.pgcustom")));
+          assert.equal(createHash("sha256").update(results[1]).digest("hex"), manifest.dump.sha256);
           assert.ok(tableNames(manifest).includes("after_snapshot"), "the plain dump has the new table, so the manifest lists it");
           assert.ok((await restoredList(mem.files.get("dump.pgcustom"))).includes("after_snapshot"));
           assert.deepEqual(anonOnItems(manifest), ["SELECT"], "the grant held across the plain dump is recorded");
         } finally {
           await held.release();
           await sql(url, cleanUp);
+        }
+      });
+
+      await t.test("a plain fallback re-decides Auth from the re-read metadata", async (t) => {
+        // 备份范围含 auth:主 dump 自己带着 Auth。快照之后删了 auth.identities、主 dump 又退回普通方式,
+        // 普通 dump 里就没有这张表了,Auth 的结论要按重读的元数据改
+        await sql(url, "create schema auth; create table auth.users (id uuid primary key); create table auth.identities (id uuid primary key);");
+        usePgDumpWrapper(t, "bd-incr-authfallback-", `for a in "$@"; do case "$a" in --snapshot=*) echo "pg_dump: error: could not import snapshot" >&2; exit 1;; esac; done
+exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
+`);
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          await sql(url, "drop table auth.identities;");
+          const mem = memoryStore();
+          const modes = [];
+          const manifest = await runBackup(
+            { projectName: "demo", schemas: ["public", "auth"], databaseUrl: url, auth: "on" },
+            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (mode) => modes.push(mode) } },
+          );
+          assert.deepEqual(modes, ["plain"]);
+          assert.deepEqual(manifest.auth, { status: "failed", reason: "no_auth_schema" });
+        } finally {
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+          await sql(url, "drop schema if exists auth cascade;");
         }
       });
 

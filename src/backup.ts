@@ -110,22 +110,24 @@ async function inspectUnderSnapshot(
   try {
     await client.query("begin isolation level repeatable read read only");
     try {
-      // 快照号在 runBackup 入口已按格式核过(只有十六进制和连字符),才能直接拼进语句;SET TRANSACTION SNAPSHOT 不收参数
-      await client.query(`set transaction snapshot '${snapshotId}'`);
+      // SET TRANSACTION SNAPSHOT 不收参数,只能拼进语句:快照号在 runBackup 入口按格式核过、取成固定的字符串,这里再按 SQL 字面量转义
+      await client.query(`set transaction snapshot '${snapshotId.replace(/'/g, "''")}'`);
+      const db = await inspectWith(client, patterns, { inTransaction: true });
+      const grants = await captureIdentifiedGrants(client, db.schemas);
+      return { db, grants };
     } catch (error) {
+      // 快照导入不了,或者快照里读不通(比如备份范围的 schema 是快照之后才建的):整次按普通方式备份,
+      // 普通路径照今天的规矩读、照今天的规矩报错
       log.warn(`Couldn't read the database under the incremental snapshot (${shortReason(error)}); backing it up the usual way.`);
       return null;
     }
-    const db = await inspectWith(client, patterns);
-    const grants = await captureIdentifiedGrants(client, db.schemas);
-    return { db, grants };
   } finally {
     await client.query("rollback").catch(() => {});
     await client.end();
   }
 }
 
-async function inspectWith(client: Client, patterns: string[]): Promise<DbFacts> {
+async function inspectWith(client: Client, patterns: string[], opts: { inTransaction?: boolean } = {}): Promise<DbFacts> {
   {
     const version = await client.query<{ server_version: string }>(
       "show server_version"
@@ -187,9 +189,13 @@ async function inspectWith(client: Client, patterns: string[]): Promise<DbFacts>
     );
     // 量体积失败不该让备份失败:分片退回保底值,200 GiB 以内的转储照常上传
     let measuredBytes: number | null = null;
+    // 在事务里(调用方的快照)量体积出错会让整个事务作废,后面读授权就跟着失败:用保存点隔开
+    if (opts.inTransaction) await client.query("savepoint measure_size");
     try {
       measuredBytes = await relationBytes(client, schemas);
+      if (opts.inTransaction) await client.query("release savepoint measure_size");
     } catch (error) {
+      if (opts.inTransaction) await client.query("rollback to savepoint measure_size");
       log.warn(
         `Could not measure database size (${(error as Error).message}); ` +
           `uploading with the baseline part size, which fits a dump of up to 200 GiB.`
@@ -576,22 +582,20 @@ type AuthPlan =
   | { kind: "dump"; shared: SharedSnapshot; inspection: ReadableAuth; key: string; upload: (body: Readable) => DumpUpload };
 
 /**
- * 决定这次要不要、能不能另外备 Auth。任何"不能"都在这里落成 skipped/failed,不抛错——
- * 主 dump 永远不因 Auth 受影响。返回 dump 时,共享快照已经导出,调用方负责释放。
+ * planAuth 的前半段:Auth 关着,或者主 dump 自己就带上 Auth(备份范围含 auth)时,这次的 Auth 结论在这里就定了;
+ * 否则返回 null,要不要另备 auth.dump 由 planAuth 往下判。退回普通 dump 重读元数据之后也用它重算
  */
-async function planAuth(
-  writer: SnapshotWriter,
+function authInMainDump(
   mode: AuthMode,
-  db: Pick<DbFacts, "schemas" | "authTablesDumped" | "serverVersionNum">,
-  databaseUrl: string,
-  hooks?: IncrementalHooks
-): Promise<AuthPlan> {
+  db: Pick<DbFacts, "schemas" | "authTablesDumped">,
+  warn = true
+): AuthPlan | null {
   // db.schemas 是备份范围在源库上解析出来的 schema 名字,和主 dump 导出的一致(见 schema-patterns.ts)
   const authDumped = db.schemas.includes("auth");
   const authTablesDumped = AUTH_TABLES.every((name) => db.authTablesDumped.includes(name));
   // 2.11.1 起只有 auth.dump 抹掉待处理 token;主 dump 带着 auth.users 时,里面的 token 还是原样,
   // 每次备份提醒一句(只看 auth.users,token 都在这张表里)。不管 Auth 备份开没开都提醒:主 dump 的内容和它无关
-  if (db.authTablesDumped.includes("users")) {
+  if (warn && db.authTablesDumped.includes("users")) {
     log.warn(
       "Your schema list includes auth, so dump.pgcustom holds the Auth tables as they are, " +
         "including pending password-reset and confirmation tokens. Only auth.dump has them cleared."
@@ -607,6 +611,23 @@ async function planAuth(
       section: authTablesDumped ? { status: "skipped", reason: "schemas_include_auth" } : authNotDone(mode, "no_auth_schema"),
     };
   }
+  return null;
+}
+
+/**
+ * 决定这次要不要、能不能另外备 Auth。任何"不能"都在这里落成 skipped/failed,不抛错——
+ * 主 dump 永远不因 Auth 受影响。返回 dump 时,共享快照已经导出,调用方负责释放。
+ */
+async function planAuth(
+  writer: SnapshotWriter,
+  mode: AuthMode,
+  db: Pick<DbFacts, "schemas" | "authTablesDumped" | "serverVersionNum">,
+  databaseUrl: string,
+  /** 增量备份调用方导出的快照号(入口核过格式的那个值);给了就不另导快照 */
+  callerSnapshotId?: string
+): Promise<AuthPlan> {
+  const fromMainDump = authInMainDump(mode, db);
+  if (fromMainDump) return fromMainDump;
   // 单独的 auth.dump 只在每个 schema 名字都是小写普通名字时才做:名字会进 RECOVERY.md 里给人复制的 SQL 和 shell,
   // 恢复端也按这个规则读(plainSchemaName)。带大写、$ 这类字符的名字(加引号建的 schema)不给拼接出错的机会
   if (!db.schemas.every((name) => plainSchemaName(name) === name)) {
@@ -623,7 +644,7 @@ async function planAuth(
   // 不能让数据库备份陪着等。到点就按"快照不可用"放弃,并立刻断开 Auth 的两条连接
   // (不管它们还在排队还是在跑查询),把连接让给主 dump
   const stop = new AbortController();
-  const prepared = prepareAuthDump(databaseUrl, writer, mode, stop.signal, hooks);
+  const prepared = prepareAuthDump(databaseUrl, writer, mode, stop.signal, callerSnapshotId);
   prepared.catch(() => {});
   let deadline: NodeJS.Timeout | undefined;
   const timedOut = new Promise<AuthPlan>((resolve) => {
@@ -643,11 +664,11 @@ async function prepareAuthDump(
   writer: SnapshotWriter,
   mode: AuthMode,
   signal: AbortSignal,
-  hooks?: IncrementalHooks
+  callerSnapshotId?: string
 ): Promise<AuthPlan> {
   // 增量备份的调用方已经导出并持有快照:Auth 和主 dump 都导入它,不另开一个(释放归调用方,这里什么都不做)
-  const shared: SharedSnapshot | null = hooks
-    ? { id: hooks.snapshotId, release: async () => {} }
+  const shared: SharedSnapshot | null = callerSnapshotId
+    ? { id: callerSnapshotId, release: async () => {} }
     : await exportSharedSnapshot(databaseUrl, signal);
   if (!shared) return { kind: "settled", section: authNotDone(mode, "snapshot_unavailable") };
   let inspection: Awaited<ReturnType<typeof inspectAuth>>;
@@ -693,7 +714,7 @@ async function dumpWithAuth(
   mode: AuthMode,
   plan: Extract<AuthPlan, { kind: "dump" }>,
   hooks?: IncrementalHooks,
-  beforePlain?: () => Promise<void>
+  beforePlain?: () => Promise<{ relationBytes: number | null }>
 ): Promise<{ main: { bytes: number; sha256: string }; auth: AuthSection }> {
   const { shared, inspection } = plan;
   let mainStarted = false;
@@ -820,10 +841,10 @@ async function plainDumpAfterAuthReleased(
   pgDumpBin: string,
   relationBytes: number | null,
   hooks?: IncrementalHooks,
-  /** 退回普通 dump 之前:在快照里读的元数据和授权不再对得上,重读(见 runBackup 的 refreshForPlain) */
-  beforePlain?: () => Promise<void>
+  /** 退回普通 dump 之前:在快照里读的元数据和授权不再对得上,重读(见 runBackup 的 refreshForPlain);返回重量的体积 */
+  beforePlain?: () => Promise<{ relationBytes: number | null }>
 ): Promise<{ bytes: number; sha256: string }> {
-  await beforePlain?.();
+  if (beforePlain) ({ relationBytes } = await beforePlain());
   const delays = [1000, 3000];
   for (let attempt = 0; ; attempt++) {
     let started = false;
@@ -900,14 +921,16 @@ async function dumpUnderCallerSnapshot(
   pgDumpBin: string,
   relationBytes: number | null,
   hooks: IncrementalHooks,
-  beforePlain?: () => Promise<void>
+  /** 入口核过格式、取成固定字符串的快照号(不再从 hooks 上读:getter 可能每次给不同的值) */
+  snapshotId: string,
+  beforePlain?: () => Promise<{ relationBytes: number | null }>
 ): Promise<{ bytes: number; sha256: string }> {
   let started = false;
   try {
     const result = await streamPgDump({
       databaseUrl: config.databaseUrl,
       pgDumpBin,
-      args: mainDumpArgs(config.schemas, hooks.snapshotId),
+      args: mainDumpArgs(config.schemas, snapshotId),
       upload: (body) => writer.uploadDump(body, relationBytes),
       tap: openTap(hooks),
       onReadEnd: () => notifyDumpReadEnd(hooks),
@@ -939,7 +962,9 @@ export async function runBackup(
   } = {}
 ): Promise<Manifest> {
   // 增量钩子:空的或不像快照号的 id 会让主 dump 不带 --snapshot 照常成功,却被报成导入了快照。调用方的错,开工前就拒绝
-  if (opts.incremental && !/^[0-9A-F]+-[0-9A-F]+(?:-[0-9]+)?$/i.test(opts.incremental.snapshotId)) {
+  // 快照号只读一次、取成字符串:钩子对象上的 getter 每次可能给不同的值,核过的和用的必须是同一个
+  const callerSnapshotId = opts.incremental ? String(opts.incremental.snapshotId) : undefined;
+  if (callerSnapshotId !== undefined && !/^[0-9A-F]+-[0-9A-F]+(?:-[0-9]+)?$/i.test(callerSnapshotId)) {
     throw new Error("incremental backup hooks need the exported snapshot ID");
   }
   // 源身份先于一切传输(评审第 12 轮):①连接串不许带 ?host=/user= 覆盖——否则
@@ -964,7 +989,7 @@ export async function runBackup(
   // 增量钩子:元数据和"转储前"那次授权都在调用方的快照里读,和导入同一快照的 pg_dump 是同一刻
   // (快照之后才建的表不能进 manifest,之后才加的授权也不能记下)。快照读不到就整次按普通方式备份
   const hooks = opts.incremental;
-  const pinned = hooks ? await inspectUnderSnapshot(config.databaseUrl, config.schemas, hooks.snapshotId) : null;
+  const pinned = hooks && callerSnapshotId ? await inspectUnderSnapshot(config.databaseUrl, config.schemas, callerSnapshotId) : null;
   let db = pinned?.db ?? (await inspectDatabase(config.databaseUrl, config.schemas));
   // 授权、Auth 判断、manifest 用解析出来的 schema 名字;pg_dump 拿原样的模式(见 schema-patterns.ts)
   const serverMajor = majorOf(db.serverVersionNum);
@@ -1005,18 +1030,39 @@ export async function runBackup(
   // 导入快照的 pg_dump 失败、退回普通 dump 时,快照里读的元数据和授权就和这份 dump 不是同一刻了:
   // 在普通 dump 开始前重读,之后按普通路径前后两次核对
   let underSnapshot = pinned !== null;
-  const refreshForPlain = async () => {
-    underSnapshot = false;
-    db = await inspectDatabase(config.databaseUrl, config.schemas);
-    grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
-  };
+  // 只在元数据确实来自调用方快照时才需要;连接名额一时满了(刚放掉的 Auth 连接还没退出)稍等再试,和普通重导同一个规矩
+  const refreshForPlain = pinned
+    ? async (): Promise<{ relationBytes: number | null }> => {
+        underSnapshot = false;
+        const delays = [1000, 3000];
+        for (let attempt = 0; ; attempt++) {
+          try {
+            db = await inspectDatabase(config.databaseUrl, config.schemas);
+            grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
+            break;
+          } catch (error) {
+            const connectionsFull = /too many connections|remaining connection slots|connection limit/i.test(shortReason(error));
+            if (!connectionsFull || attempt >= delays.length) throw error;
+            await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+          }
+        }
+        // 主 dump 带不带 Auth 也按重读的元数据重算(快照之后删了 auth 里的表,普通 dump 里就没有了)
+        if (authPlan.kind !== "dump" && authFromMainDump) {
+          const again = authInMainDump(authMode, db, false);
+          auth = again?.kind === "settled" ? again.section : again?.kind === "none" ? undefined : authNotDone(authMode, "snapshot_unavailable");
+        }
+        return { relationBytes: db.relationBytes };
+      }
+    : undefined;
   // 快照读不到时,主 dump 不导入调用方的快照(钩子只用来送副本和通知)
   const snapshotHooks = pinned ? hooks : undefined;
 
   // Auth 用户另备一份(2.10.0 起,见 auth-backup.ts)。库调用方没传 = 关闭:不另导 auth.dump、pg_dump 不带 --snapshot,
   // manifest 里没有 auth 段。共享快照在转储前一刻才导出,尽量少占连接
   const authMode: AuthMode = config.auth ?? "off";
-  let authPlan = await planAuth(writer, authMode, db, config.databaseUrl, hooks);
+  // 这次的 Auth 结论是不是"主 dump 自己带着 Auth"定下的:退回普通 dump 时要按重读的元数据重算
+  const authFromMainDump = authInMainDump(authMode, db, false)?.kind === "settled";
+  let authPlan = await planAuth(writer, authMode, db, config.databaseUrl, callerSnapshotId);
   // 调用方的快照读元数据时导入不了、给 Auth 时却导入了(几乎不会):主 dump 不能用它(元数据不是那一刻的),Auth 这次也不做
   if (hooks && !pinned && authPlan.kind === "dump") {
     await authPlan.shared.release();
@@ -1032,7 +1078,7 @@ export async function runBackup(
     ({ bytes, sha256 } = result.main);
     auth = result.auth;
   } else if (snapshotHooks) {
-    ({ bytes, sha256 } = await dumpUnderCallerSnapshot(config, writer, pgDumpBin, db.relationBytes, snapshotHooks, refreshForPlain));
+    ({ bytes, sha256 } = await dumpUnderCallerSnapshot(config, writer, pgDumpBin, db.relationBytes, snapshotHooks, callerSnapshotId!, refreshForPlain));
   } else if (hooks) {
     // 调用方的快照读不到:按普通方式导,副本和通知照常给调用方
     ({ bytes, sha256 } = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks));
