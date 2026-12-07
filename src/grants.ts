@@ -193,9 +193,16 @@ export async function captureIdentifiedGrants(client: Client, schemas: string[])
  * 代价:转储期间新开放的权限要等下一次备份才记上,在那之前恢复,应用对这些对象会报 42501。
  * 转储期间新建的对象(转储前没有)记成没有授权;转储期间删掉的不记,恢复端同样按没有授权处理。
  */
-export function grantsHeldThroughout(before: IdentifiedGrants[], after: IdentifiedGrants[]): GrantedObject[] {
+export function grantsHeldThroughout(...reads: [IdentifiedGrants[], IdentifiedGrants[], ...IdentifiedGrants[][]]): GrantedObject[] {
+  // 按时间先后传入的几次读取(增量备份的钩子路径是三次:调用方快照里、转储前、转储后),只记每一次都有的
+  const [first, ...later] = reads;
+  return later.reduce(heldInBoth, first).map((entry) => entry.object);
+}
+
+/** 两次读取里同一个对象(身份也相同)都有的权限;对象以后一次读到的为准(见 grantsHeldThroughout) */
+function heldInBoth(before: IdentifiedGrants[], after: IdentifiedGrants[]): IdentifiedGrants[] {
   const readBefore = new Map(before.map((entry) => [objectKey(entry.object), entry]));
-  const held: GrantedObject[] = [];
+  const held: IdentifiedGrants[] = [];
   for (const { identity, object } of after) {
     const previous = readBefore.get(objectKey(object));
     const earlier = previous?.identity === identity ? previous.object.privileges : {};
@@ -206,7 +213,7 @@ export function grantsHeldThroughout(before: IdentifiedGrants[], after: Identifi
     }
     // 和 catalogObjects 一样,列只在有授权时记
     if (object.kind === "column" && Object.keys(privileges).length === 0) continue;
-    held.push({ ...object, privileges });
+    held.push({ identity, object: { ...object, privileges } });
   }
   return held;
 }

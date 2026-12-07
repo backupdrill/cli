@@ -999,8 +999,9 @@ export async function runBackup(
   // 授权在转储前后各读一次,只记两次都有的(为什么见 grantsHeldThroughout)。
   // 哪次读不到都让备份失败,不留一份缺授权记录的快照:恢复端把"没有记录"当成 2.9.0 之前的旧快照,
   // 按 Supabase 以前的默认授权开放 public,会把源库关着的表打开。
-  // 钩子路径在快照里读过了:那就是 pg_dump 那一刻的授权,不用前后两次
-  let grantsBeforeDump = pinned?.grants ?? (await readGrants(config.databaseUrl, db.schemas));
+  // 钩子路径另有一次在调用方快照里读的(pinned.grants):三次都有才记。授权不完全按 MVCC 读,
+  // 快照之后收回的权限在快照里还看得见,只信快照那一次会把收回的权限记下、恢复时多开放
+  let grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
   // 导入快照的 pg_dump 失败、退回普通 dump 时,快照里读的元数据和授权就和这份 dump 不是同一刻了:
   // 在普通 dump 开始前重读,之后按普通路径前后两次核对
   let underSnapshot = pinned !== null;
@@ -1049,8 +1050,8 @@ export async function runBackup(
 
   // 转储前解析的 schema 名字要在转储后还是同一份:中间有人建、删、改名了 schema,pg_dump 按它那一刻的样子导出,
   // manifest 却记着之前的名字,两边对不上。pg_dump 的快照落在这两次解析之间,两次一样就说明它看到的也一样。
-  // 在调用方的快照里读的(钩子路径):和 pg_dump 本来就是同一刻,不用再核
-  const schemasAfterDump = underSnapshot ? db.schemas : await readSchemaNames(config.databaseUrl, config.schemas);
+  // 钩子路径(名字在调用方快照里解析)照样核:快照之后改了 schema,这次备份按"改过了"失败,下一次再来
+  const schemasAfterDump = await readSchemaNames(config.databaseUrl, config.schemas);
   if (schemasAfterDump.join("\u0000") !== db.schemas.join("\u0000")) {
     throw new Error(
       `The schemas matching your patterns changed while the backup ran ` +
@@ -1058,11 +1059,10 @@ export async function runBackup(
         `so this snapshot's manifest might not match its dump. Run the backup again.`
     );
   }
-  // 在调用方快照里读的那一份就是 pg_dump 那一刻的授权:和它自己取交集,只是换成 manifest 记的形状
-  const grants = grantsHeldThroughout(
-    grantsBeforeDump,
-    underSnapshot ? grantsBeforeDump : await readGrants(config.databaseUrl, db.schemas)
-  );
+  const grantsAfterDump = await readGrants(config.databaseUrl, db.schemas);
+  const grants = underSnapshot && pinned
+    ? grantsHeldThroughout(pinned.grants, grantsBeforeDump, grantsAfterDump)
+    : grantsHeldThroughout(grantsBeforeDump, grantsAfterDump);
 
   // Storage 文件同步(源配置存在才做;否则只备数据库)。2.12.0 起 Storage 失败不拖累数据库:
   // 列不出来、读不了、写不进目标时这份快照照常完成,manifest 记 storageFailure,storage 为 null

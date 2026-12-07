@@ -166,6 +166,22 @@ test("incremental hooks: the dump imports the caller's snapshot and the tap carr
           await sql(url, cleanUp);
         }
 
+        // 快照之后、dump 结束之前收回的权限:授权不完全按 MVCC 读,快照里还看得见它;快照、转储前、转储后三次都有才记,
+        // 收回的不能进 manifest(恢复时会多开放)
+        await sql(url, "grant select on public.items to anon;");
+        held = await holdSnapshot();
+        try {
+          await sql(url, "revoke select on public.items from anon;");
+          const mem = memoryStore();
+          const modes = [];
+          const manifest = await runBackup(config, { store: mem.store, incremental: { snapshotId: held.id, onDumpMode: (mode) => modes.push(mode) } });
+          assert.deepEqual(modes, ["snapshot"]);
+          assert.equal(anonOnItems(manifest), undefined, "a privilege revoked after the snapshot is not recorded");
+        } finally {
+          await held.release();
+          await sql(url, cleanUp);
+        }
+
         // 主 dump 导入快照失败、退回普通 dump:元数据和授权在普通 dump 开始前重读,和这份 dump 对得上
         usePgDumpWrapper(t, "bd-incr-nosnap-", `for a in "$@"; do case "$a" in --snapshot=*) echo "pg_dump: error: could not import snapshot" >&2; exit 1;; esac; done
 exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
