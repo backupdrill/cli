@@ -364,6 +364,20 @@ grant all on all sequences in schema public to anon, authenticated, service_role
 grant execute on all functions in schema public to anon, authenticated, service_role;
 ```
 
+### Storage access rules
+
+Private buckets rely on the policies on `storage.objects` (and sometimes `storage.buckets`) to decide who can read and upload which files. They live in the `storage` schema, which isn't in the dump unless you back it up on purpose, so a new project gets your files back with no rules at all, and nobody can reach them through the API.
+
+Since 2.16.0, each backup also records those policies in `manifest.json` under `storagePolicies`: name, table, permissive or restrictive, command, roles, and the `USING` and `WITH CHECK` expressions. It reads them before the dump and again after the Storage copy, and keeps them only if both reads match. If they changed in between, or the backup's role can't read them, the manifest says why and the restore leaves them to you, as before. A backup whose schema list already includes `storage` has the policies in the dump and doesn't record them separately.
+
+After the data and the grants are in, `restore` creates the recorded policies in one transaction and reads them back. If any one of them fails (say it calls a function from a schema that isn't in the backup, or names a role the new project doesn't have), none are created, so a restrictive rule can't go missing while the permissive ones it limits are in place. It also creates none if the target's Storage tables already have policies that differ from the recorded ones or have row level security turned off. In those cases, and when it can't check or create the policies, `restore` doesn't upload the files either.
+
+Restored files come back without an owner and with new upload times and metadata. A policy can read those columns in a way that changes what it allows: `owner_id IS NULL`, for example, matches every restored file. So `restore` leaves all the policies to you when one reads a column that changes, uses `owner` or `owner_id` other than in a plain `=` comparison, or passes the file's columns to a function of your own. The files are still uploaded, and nobody can reach them through the API until the policies exist. Set the columns the policies need, then run the SQL in `RECOVERY.md`.
+
+Whenever recorded policies aren't created, the database restore still stands, `restore` exits with status 1 and says why, and `RECOVERY.md` has the SQL. When the snapshot has no copy of the policies (they changed during the backup, or couldn't be read), `restore` prints a warning and you recreate them from your own migrations. `drill` rebuilds the policies one by one in the sandbox against empty copies of the Storage tables and fails if one can't be created; a policy that needs something the sandbox doesn't have, such as `auth.users` or a Storage function of your own, is reported as not checked.
+
+Restoring by hand, run the SQL in step 6 of the snapshot's `RECOVERY.md` after the grants. It stops without changing anything if the project's Storage tables already have policies or have row level security turned off.
+
 ### Tables that reference auth.users
 
 This section is about snapshots without Auth users: those taken before 2.10.0, with `--no-auth`, or by a role that couldn't read the Auth tables, and restores with `--skip-auth`. (A snapshot's `manifest.json` says under `auth` whether it has them.) Plenty of Supabase apps have a table like `profiles` whose `id` is a foreign key to `auth.users(id)`. When the restore recreates that key in a new project, Postgres checks every `profiles` row against `auth.users`, and in a new project that table is empty, so the restore fails.
