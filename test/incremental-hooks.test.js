@@ -365,6 +365,50 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         }
       });
 
+      await t.test("a one-time connection or BEGIN failure while reading under the snapshot falls back to the usual backup", async (t) => {
+        // 钩子路径多开的那条读元数据的连接一时连不上、BEGIN 失败:客户这次的全量照常按普通方式完成,不跟着失败
+        for (const failing of ["connect", "begin"]) {
+          const coordinator = new pg.Client({ connectionString: url });
+          await coordinator.connect();
+          try {
+            await coordinator.query("begin isolation level repeatable read read only");
+            const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+            let failed = false;
+            const realConnect = pg.Client.prototype.connect;
+            const realQuery = pg.Client.prototype.query;
+            const connectMock = t.mock.method(pg.Client.prototype, "connect", function (...args) {
+              if (failing === "connect" && !failed) {
+                failed = true;
+                return Promise.reject(new Error("Connection terminated unexpectedly"));
+              }
+              return realConnect.apply(this, args);
+            });
+            const queryMock = t.mock.method(pg.Client.prototype, "query", function (...args) {
+              if (failing === "begin" && !failed && typeof args[0] === "string" && args[0].startsWith("begin isolation level repeatable read")) {
+                failed = true;
+                return Promise.reject(new Error("Connection terminated unexpectedly"));
+              }
+              return realQuery.apply(this, args);
+            });
+            const mem = memoryStore();
+            const modes = [];
+            try {
+              const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url },
+                { store: mem.store, incremental: { snapshotId: id, onDumpMode: (mode) => modes.push(mode) } });
+              assert.ok(failed, `the ${failing} failure was injected`);
+              assert.deepEqual(modes, ["plain"], failing);
+              assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+            } finally {
+              connectMock.mock.restore();
+              queryMock.mock.restore();
+            }
+          } finally {
+            await coordinator.query("rollback").catch(() => {});
+            await coordinator.end();
+          }
+        }
+      });
+
       await t.test("a snapshot that cannot be imported at all: the whole backup runs the usual way and says plain", async () => {
         // 调用方已经放掉了快照:元数据读不到快照,主 dump 也不导入它
         const coordinator = new pg.Client({ connectionString: url });

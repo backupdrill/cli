@@ -106,25 +106,28 @@ async function inspectUnderSnapshot(
   patterns: string[],
   snapshotId: string
 ): Promise<{ db: DbFacts; grants: IdentifiedGrants[] } | null> {
-  const client = await connectPg(databaseUrl);
+  // 连接、开事务、导入快照、读,哪一步出错都退回普通方式备份:这是钩子路径多开的一条连接,
+  // 它一时连不上(连接池满了、网络抖一下)不能让客户这次本来能成功的全量失败
+  let client: Client | undefined;
   try {
+    client = await connectPg(databaseUrl);
     await client.query("begin isolation level repeatable read read only");
-    try {
-      // SET TRANSACTION SNAPSHOT 不收参数,只能拼进语句:快照号在 runBackup 入口按格式核过、取成固定的字符串,这里再按 SQL 字面量转义
-      await client.query(`set transaction snapshot '${snapshotId.replace(/'/g, "''")}'`);
-      const db = await inspectWith(client, patterns, { inTransaction: true });
-      // 不能用 captureIdentifiedGrants:它自己开、自己提交事务,会提前结束这个导入了快照的事务
-      const grants = await captureIdentifiedGrantsInTransaction(client, db.schemas);
-      return { db, grants };
-    } catch (error) {
-      // 快照导入不了,或者快照里读不通(比如备份范围的 schema 是快照之后才建的):整次按普通方式备份,
-      // 普通路径照今天的规矩读、照今天的规矩报错
-      log.warn(`Couldn't read the database under the incremental snapshot (${shortReason(error)}); backing it up the usual way.`);
-      return null;
-    }
+    // SET TRANSACTION SNAPSHOT 不收参数,只能拼进语句:快照号在 runBackup 入口按格式核过、取成固定的字符串,这里再按 SQL 字面量转义
+    await client.query(`set transaction snapshot '${snapshotId.replace(/'/g, "''")}'`);
+    const db = await inspectWith(client, patterns, { inTransaction: true });
+    // 不能用 captureIdentifiedGrants:它自己开、自己提交事务,会提前结束这个导入了快照的事务
+    const grants = await captureIdentifiedGrantsInTransaction(client, db.schemas);
+    return { db, grants };
+  } catch (error) {
+    // 快照导入不了,或者快照里读不通(比如备份范围的 schema 是快照之后才建的):整次按普通方式备份,
+    // 普通路径照今天的规矩读、照今天的规矩报错
+    log.warn(`Couldn't read the database under the incremental snapshot (${shortReason(error)}); backing it up the usual way.`);
+    return null;
   } finally {
-    await client.query("rollback").catch(() => {});
-    await client.end();
+    if (client) {
+      await client.query("rollback").catch(() => {});
+      await client.end().catch(() => {});
+    }
   }
 }
 
