@@ -91,10 +91,14 @@ export interface RestoreResult {
    */
   auth?: RestoreAuthResult;
   /**
-   * 2.16.0 起,快照记了 Storage 访问规则、且这次连同文件一起恢复进目标时:有没有在目标上照原样建好。
-   * 没记的快照、只恢复数据库的运行(2.16.2 起,含托管恢复)没有这一项。
+   * 2.16.0 起,快照记了 Storage 访问规则时:
+   *  - 这次连同文件一起恢复进目标:有没有在目标上照原样建好;
+   *  - 只恢复数据库(2.16.2 起,含托管恢复)、快照里有文件或桶要以后传:不建规则,只读地查目标。
+   *    目标没问题就没有这一项;传进去的文件会被人读到(没开行级安全、已有别的规则)或查不成时,
+   *    给 restored:false + targetMismatch:true + reason,调用方要据此先别让人传文件。
+   * 没记规则的快照没有这一项。
    * 不算数据库检查,不进 databaseChecks、不改变 databaseVerified(数据是全的,只是文件对 API 角色一律拒绝);
-   * 和 Storage 回传的问题一样,CLI 没建上时以 1 退出
+   * restored 为 false 时 CLI 以 1 退出
    */
   storagePolicies?: StoragePolicyRestore;
 }
