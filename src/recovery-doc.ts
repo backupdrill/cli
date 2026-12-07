@@ -8,7 +8,7 @@
 //    不把部分恢复表述成完整项目恢复(PRD §2.2 禁用表述)。
 import type { Manifest } from "./manifest.js";
 import { recoveryGrantsSql } from "./grants.js";
-import { ownerSensitivePolicy, recoveryStoragePoliciesSql } from "./storage-policies.js";
+import { manualOnlyReason, recoveryStoragePoliciesSql } from "./storage-policies.js";
 import { plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
 import { authRestoreNotes, CLEAR_PENDING_AUTH_SQL } from "./auth-restore.js";
 import { SUPABASE_ROOT_CA } from "./supabase-ca.js";
@@ -480,7 +480,12 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext | Download
   // Storage 访问规则(2.16.0 起):记下来了就在第 6 步给出重建的 SQL,表达式取自源库,同样可能带反引号
   const recordedPolicies = manifest.storagePolicies?.status === "included" ? manifest.storagePolicies : null;
   const policiesSql = recordedPolicies?.policies.length ? recoveryStoragePoliciesSql(recordedPolicies) : null;
-  const ownerSensitive = (recordedPolicies?.policies ?? []).filter(ownerSensitivePolicy).map((p) => p.name);
+  const manualOnly = recordedPolicies
+    ? recordedPolicies.policies.flatMap((p) => {
+        const reason = manualOnlyReason(p, recordedPolicies);
+        return reason ? [`${JSON.stringify(p.name)} ${reason}`] : [];
+      })
+    : [];
   let longestBacktickRun = 0;
   for (const run of `${grantsSql}\n${policiesSql ?? ""}`.matchAll(/`+/g)) longestBacktickRun = Math.max(longestBacktickRun, run[0].length);
   const sqlFence = "`".repeat(Math.max(3, longestBacktickRun + 1));
@@ -853,10 +858,12 @@ ${
    the dump; BackupDrill recorded them at backup time (manifest.json,
    \`storagePolicies\`). Run this in the SQL editor or psql. It stops without changing
    anything if the new project already has policies on its Storage tables.${
-     ownerSensitive.length
+     manualOnly.length
        ? `
-   Restored files have no owner. ${ownerSensitive.map((name) => JSON.stringify(name)).join(", ")} may treat
-   files without an owner differently, so set \`owner_id\` on the restored files first.`
+   Some of these rules read columns that a restore doesn't bring back as they were:
+   ${manualOnly.join("; ")}. Upload the files first, set those columns on the
+   restored rows (\`owner\` and \`owner_id\` come back empty) and check them, and only
+   then run this SQL.`
        : ""
    }
 

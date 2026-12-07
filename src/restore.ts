@@ -1189,7 +1189,8 @@ export async function runRestore(
         (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
       }
       await recreateStoragePolicies(targetUrl, manifest, result);
-      await markRecordDone?.();
+      // 规则是因为出错(断线之类)没建成的:记录停在上一步,修好后 restore --finish 接着建
+      if (!result.storagePolicies?.retryable) await markRecordDone?.();
       log.ok(
         `Database restored (${verified.tableCount} tables, ` +
           `${verified.rowTotal.toLocaleString()} rows)`
@@ -1209,6 +1210,12 @@ export async function runRestore(
     // 2a. Storage → 目标项目回传(P0-D:给了目标 Storage 凭据时)
     if (opts.skipStorage) {
       // DB-only 阶段(hosted 检查点重试):既不回传也不本地下载,Storage 单独一段跑
+    } else if (manifest.storage && storageTarget && result.storagePolicies?.targetMismatch) {
+      // 目标的访问控制和备份对不上(已有别的规则、没开行级安全):这时传进去的私有文件可能马上被人读到
+      throw new Error(
+        `the database was restored, but the files weren't uploaded: ${result.storagePolicies.reason}. ` +
+          `Fix the access rules on the target's Storage tables, then run restore again without --database to upload the files.`
+      );
     } else if (manifest.storage && storageTarget) {
       const summary = await restoreStorage(storageSource!, storageTarget, manifest);
       result.storageSummary = summary;
@@ -1456,8 +1463,9 @@ export async function finishRestore(
     result.databaseVerified = result.databaseChecks.every((c) => c.pass);
     for (const check of result.databaseChecks) (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
     await recreateStoragePolicies(targetUrl, manifest, result);
-    // 访问规则也建过了才记做完:在这之前断了,再跑一次 --finish 授权和外键都是幂等的,规则一样的会认出来
-    await save("done");
+    // 访问规则也建过了才记做完:在这之前断了,或规则因为出错没建成,再跑一次 --finish
+    // 授权和外键都是幂等的,规则一样的会认出来
+    if (!result.storagePolicies?.retryable) await save("done");
     // 只有带 Auth 的单事务恢复才写恢复记录:能接着做,就说明 Auth 用户已经随那次提交写进了目标。
     // 结果里照实带上(和一次做完的恢复一样),调用方的报告才不会说"Auth 用户没恢复"
     if (manifest.auth?.status === "included" && manifest.auth.rows) {

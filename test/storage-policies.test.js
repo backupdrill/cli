@@ -9,6 +9,7 @@ import pg from "pg";
 import {
   createPolicySql,
   drillStoragePolicies,
+  manualOnlyReason,
   ownerSensitivePolicy,
   recoveryStoragePoliciesSql,
   readStoragePolicies,
@@ -94,9 +95,13 @@ const SOURCE_POLICIES = `
   create policy "Owner's ""upload"" rule" on storage.objects for insert to authenticated
     with check (bucket_id = 'docs' and owner = auth.uid());
   create policy "no pdf for anon" on storage.objects as restrictive for all to anon, authenticated
-    using (name not like '%\.exe') with check (name not like '%\.exe');
+    using (name not like '%\\.exe') with check (name not like '%\\.exe');
   create policy admins on storage.objects for delete to authenticated using (public.is_admin());
   create policy "list public buckets" on storage.buckets for select to public using (public);
+`;
+
+// 读 storage 自己的枚举列:演练里要建得上;真实恢复时桶类型不按原样带回,不自动建
+const ENUM_POLICY = `
   create policy "analytics buckets" on storage.buckets for select to authenticated
     using (type = 'ANALYTICS'::storage.buckettype);
 `;
@@ -117,9 +122,10 @@ test(
     try {
       const port = await startPostgres(ids);
       const source = await createDatabase(port, "source", SUPABASE_LIKE + SOURCE_POLICIES);
-      const section = await readStoragePolicies(source);
+      const section = (await readStoragePolicies(source)).section;
       assert.equal(section.status, "included");
-      assert.equal(section.policies.length, 6);
+      assert.equal(section.policies.length, 5);
+      assert.ok(section.policies.find((p) => p.name === "no pdf for anon").using.includes("\\."), "反斜杠原样记下");
       const read = section.policies.find((p) => p.name === "Read own folder");
       assert.deepEqual(read.roles, ["authenticated"]);
       assert.equal(read.command, "SELECT");
@@ -136,20 +142,20 @@ test(
 
       const target = await createDatabase(port, "target", SUPABASE_LIKE);
       const outcome = await restoreStoragePolicies(target, section);
-      assert.deepEqual(outcome, { restored: true, count: 6 });
+      assert.deepEqual(outcome, { restored: true, count: 5 });
       assert.deepEqual((await run(target, READ_BACK)).rows, (await run(source, READ_BACK)).rows, "目标上的规则和源库逐条一样");
       assert.equal(storagePoliciesCheck(outcome, "restore").pass, true);
 
       // restore --finish 之类再跑一次:同一套已经在了,不重复建、不报错
-      assert.deepEqual(await restoreStoragePolicies(target, section), { restored: true, count: 6 });
-      assert.equal((await run(target, READ_BACK)).rows.length, 6);
+      assert.deepEqual(await restoreStoragePolicies(target, section), { restored: true, count: 5 });
+      assert.equal((await run(target, READ_BACK)).rows.length, 5);
 
       // RECOVERY.md 里给人手动跑的 SQL:新项目上建出同样的一套;已有规则的项目上整段停下
       const manual = await createDatabase(port, "manual", SUPABASE_LIKE);
       await run(manual, recoveryStoragePoliciesSql(section));
       assert.deepEqual((await run(manual, READ_BACK)).rows, (await run(source, READ_BACK)).rows);
       await assert.rejects(run(manual, recoveryStoragePoliciesSql(section)), /already have access rules/);
-      assert.equal((await run(manual, READ_BACK)).rows.length, 6, "第二次一条没加");
+      assert.equal((await run(manual, READ_BACK)).rows.length, 5, "第二次一条没加");
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", "-v", id]).catch(() => {})));
     }
@@ -164,7 +170,7 @@ test(
     try {
       const port = await startPostgres(ids);
       const source = await createDatabase(port, "source", SUPABASE_LIKE + SOURCE_POLICIES);
-      const section = await readStoragePolicies(source);
+      const section = (await readStoragePolicies(source)).section;
 
       // 目标少了 public.is_admin():admins 这一条建不出来,其余也都不留(RESTRICTIVE 那条若单独没建上就会放开)
       const withoutAdmin = SUPABASE_LIKE.replace(/\n\s*create function public\.is_admin\(\)[^\n]*\n/, "\n");
@@ -193,7 +199,16 @@ test(
         "using (bucket_id = 'docs' and (storage.foldername(name))[1] = auth.uid()::text)", "using (true)"));
       const different = await restoreStoragePolicies(lookalike, section);
       assert.equal(different.restored, false);
-      assert.match(different.reason, /differ from the 6 in the backup/);
+      assert.match(different.reason, /differ from the 5 in the backup/);
+      assert.equal(different.targetMismatch, true);
+
+      // 目标的 storage.objects 没开行级安全:规则建了也不起作用,不建,也不该往里传文件
+      const rlsOff = await createDatabase(port, "rls_off", SUPABASE_LIKE + "alter table storage.objects disable row level security;");
+      const offOutcome = await restoreStoragePolicies(rlsOff, section);
+      assert.equal(offOutcome.restored, false);
+      assert.equal(offOutcome.targetMismatch, true);
+      assert.match(offOutcome.reason, /row level security is off on storage\.objects/);
+      assert.equal((await run(rlsOff, READ_BACK)).rows.length, 0);
 
       // 源库一条规则都没有,目标上却有:同样不算恢复好了
       const empty = { ...section, policies: [] };
@@ -209,11 +224,13 @@ test(
       const unsafe = await restoreStoragePolicies(fresh, ownerless);
       assert.equal(unsafe.restored, false);
       assert.match(unsafe.reason, /"orphans are public".*no owner/);
+      assert.equal(unsafe.targetMismatch, undefined);
       assert.equal((await run(fresh, READ_BACK)).rows.length, 0);
 
       // 连不上目标:不抛错(数据库已经提交,后面的文件回传还要做),只记没建上
       const unreachable = await restoreStoragePolicies(`postgresql://postgres:pw@127.0.0.1:1/target`, section);
       assert.equal(unreachable.restored, false);
+      assert.equal(unreachable.retryable, true, "出错没建成:restore --finish 还能接着建");
       assert.match(unreachable.reason, /^none were added, because /);
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", "-v", id]).catch(() => {})));
@@ -229,14 +246,22 @@ test(
     try {
       const port = await startPostgres(ids);
       const source = await createDatabase(port, "source", SUPABASE_LIKE + SOURCE_POLICIES);
-      const section = await readStoragePolicies(source);
+      const section = (await readStoragePolicies(source)).section;
       // 沙箱:裸库 + auth 桩 + 恢复出来的 public 函数,没有 storage schema
       const sandboxSql = `${sandboxShimSql({ authFunctions: true })}
         create function public.is_admin() returns boolean language sql stable as $f$ select false $f$;`;
       const sandbox = await createDatabase(port, "sandbox", sandboxSql);
       const ok = await drillStoragePolicies(sandbox, section);
       assert.equal(ok.pass, true);
-      assert.match(ok.detail, /all 6 rule\(s\).*rebuilt in the test database/);
+      assert.match(ok.detail, /all 5 rule\(s\).*rebuilt in the test database/);
+      assert.ok(!ok.detail.includes("won't recreate"));
+
+      // 枚举列的规则在沙箱里照样建得上;演练写明真实恢复时这一条要人手建
+      const enumSource = await createDatabase(port, "source_enum", SUPABASE_LIKE + SOURCE_POLICIES + ENUM_POLICY);
+      const enumSection = (await readStoragePolicies(enumSource)).section;
+      const enumDrill = await drillStoragePolicies(sandbox, enumSection);
+      assert.equal(enumDrill.pass, true);
+      assert.match(enumDrill.detail, /all 6 rule\(s\).*A restore won't recreate them automatically, because rule "analytics buckets" on storage\.buckets reads type/);
       const left = await run(sandbox, "select to_regnamespace('storage') is null as gone");
       assert.equal(left.rows[0].gone, true, "沙箱里什么都没留下");
 
@@ -260,10 +285,10 @@ test(
       };
       const notChecked = await drillStoragePolicies(sandbox, withAuthUsers);
       assert.equal(notChecked.pass, true);
-      assert.match(notChecked.detail, /^6 of 7 rule\(s\) rebuilt in the test database; not checked: .*auth\.users/);
+      assert.match(notChecked.detail, /^5 of 6 rule\(s\) rebuilt in the test database; not checked: .*auth\.users/);
 
       // 没测成的那条排在前面,后面一条真建不上的照样判失败(每条一个保存点)
-      const skippableFirst = { ...withAuthUsers, policies: [withAuthUsers.policies[6], ...section.policies] };
+      const skippableFirst = { ...withAuthUsers, policies: [withAuthUsers.policies[5], ...section.policies] };
       const stillFails = await drillStoragePolicies(noAdmin, skippableFirst);
       assert.equal(stillFails.pass, false);
       assert.match(stillFails.detail, /admins/);
@@ -283,14 +308,17 @@ test(
 );
 
 test("备份前后两次读到的规则不一样就不记;读不到的原因原样带过来", () => {
-  const a = { status: "included", policies: [], tables: [] };
-  const b = { status: "included", policies: [policy()], tables: [] };
+  const a = { section: { status: "included", policies: [policy()], tables: [] }, versions: ["16500:900"] };
+  const b = { section: { status: "included", policies: [policy({ using: "true" })], tables: [] }, versions: ["16500:901"] };
+  const changed = { status: "skipped", reason: "they changed while the backup ran" };
   assert.equal(settleStoragePolicies(null, null), undefined, "没有 storage schema:不记这一段");
-  assert.deepEqual(settleStoragePolicies(a, structuredClone(a)), a);
-  assert.deepEqual(settleStoragePolicies(a, b), { status: "skipped", reason: "they changed while the backup ran" });
-  const denied = { status: "skipped", reason: "they couldn't be read (permission denied)" };
-  assert.deepEqual(settleStoragePolicies(denied, a), denied);
-  assert.deepEqual(settleStoragePolicies(a, denied), denied);
+  assert.deepEqual(settleStoragePolicies(a, structuredClone(a)), a.section);
+  assert.deepEqual(settleStoragePolicies(a, b), changed);
+  // 定义一样,规则行的版本却变了:中途改过又改回
+  assert.deepEqual(settleStoragePolicies(a, { ...structuredClone(a), versions: ["16500:950"] }), changed);
+  const denied = { section: { status: "skipped", reason: "they couldn't be read (permission denied)" } };
+  assert.deepEqual(settleStoragePolicies(denied, a), denied.section);
+  assert.deepEqual(settleStoragePolicies(a, denied), denied.section);
 });
 
 test("文件主人:只有主人列只出现在相等比较里才算安全,拿不准的都算会放开", () => {
@@ -317,6 +345,20 @@ test("文件主人:只有主人列只出现在相等比较里才算安全,拿不
   ];
   for (const using of risky) assert.equal(ownerSensitivePolicy(policy({ using })), true, using);
   assert.equal(ownerSensitivePolicy(policy({ using: null, withCheck: "(owner IS NULL)" })), true);
+});
+
+test("恢复不按原样带回的列:规则读到就只能人手建", () => {
+  const section = {
+    status: "included",
+    policies: [],
+    tables: [{ table: "objects", columns: ["id", "bucket_id", "name", "owner", "owner_id", "created_at", "metadata"].map((name) => ({ name, type: "text" })) }],
+  };
+  assert.equal(manualOnlyReason(policy({ using: "((bucket_id = 'created_at'::text) AND (storage.filename(name) <> ''::text))" }), section), null);
+  assert.equal(manualOnlyReason(policy({ using: "(owner_id = ( SELECT (auth.uid())::text AS uid))" }), section), null);
+  assert.equal(manualOnlyReason(policy({ using: "(EXISTS ( SELECT 1 FROM public.t m WHERE (m.created_at > now())))" }), section), null);
+  assert.match(manualOnlyReason(policy({ using: "(created_at > (now() - '1 day'::interval))" }), section), /reads created_at/);
+  assert.match(manualOnlyReason(policy({ using: "((objects.metadata ->> 'mimetype'::text) = 'image/png'::text)" }), section), /reads metadata/);
+  assert.match(manualOnlyReason(policy({ using: "(owner IS NULL)" }), section), /no owner/);
 });
 
 test("CREATE POLICY:名字加引号、PUBLIC 不加引号、表达式原样括起来", () => {
@@ -357,13 +399,13 @@ test("恢复手册:记了规则就在第 6 步给出建规则的 SQL,不再让�
   assert.ok(!doc.includes("Storage access policies, secret values"));
   assert.ok(doc.includes("set local standard_conforming_strings = on;"));
   assert.ok(doc.includes("raise exception 'the Storage tables already have access rules"), "新项目已有规则就停下");
-  assert.ok(!doc.includes("set `owner_id` on the restored files first"));
+  assert.ok(!doc.includes("read columns that a restore doesn't bring back"));
   const ownerless = renderRecoveryDoc(
     baseManifest({ storagePolicies: { status: "included", policies: [policy({ name: "orphans", using: "(owner IS NULL)" })], tables: [] } }),
     ctx
   );
-  assert.ok(ownerless.includes(`"orphans" may treat`));
-  assert.ok(ownerless.includes("set `owner_id` on the restored files first"));
+  assert.ok(ownerless.includes(`"orphans" may let anyone in to files that have no owner`));
+  assert.ok(ownerless.includes("Upload the files first, set those columns"));
 
   const skipped = baseManifest({ storagePolicies: { status: "skipped", reason: "they changed while the backup ran" } });
   const old = renderRecoveryDoc(skipped, ctx);
