@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import pg from "pg";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { runBackup } from "../dist/backup.js";
 import { log } from "../dist/log.js";
@@ -298,7 +298,7 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         // 第二次成功的那份里没有这张表,manifest 和 Auth 结论要按第二次之前重读的元数据来
         await sql(url, "create schema auth; create table auth.users (id uuid primary key); create table auth.identities (id uuid primary key);");
         const marker = join(mkdtempSync(join(tmpdir(), "bd-incr-retry-")), "first-plain-attempt");
-        t.after(() => rmSync(marker, { force: true }));
+        t.after(() => rmSync(dirname(marker), { recursive: true, force: true }));
         process.env.BACKUPDRILL_TEST_DB_URL = url;
         process.env.BACKUPDRILL_TEST_MARKER = marker;
         t.after(() => { delete process.env.BACKUPDRILL_TEST_DB_URL; delete process.env.BACKUPDRILL_TEST_MARKER; });
@@ -363,6 +363,271 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
           await coordinator.end();
           await sql(url, "drop schema if exists solo_a cascade; drop schema if exists other_b cascade;");
         }
+      });
+
+      await t.test("a one-time connection or BEGIN failure while reading under the snapshot falls back to the usual backup", async (t) => {
+        // 钩子路径多开的那条读元数据的连接一时连不上、BEGIN 失败:客户这次的全量照常按普通方式完成,不跟着失败
+        for (const failing of ["connect", "begin"]) {
+          const coordinator = new pg.Client({ connectionString: url });
+          await coordinator.connect();
+          try {
+            await coordinator.query("begin isolation level repeatable read read only");
+            const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+            let failed = false;
+            const realConnect = pg.Client.prototype.connect;
+            const realQuery = pg.Client.prototype.query;
+            const connectMock = t.mock.method(pg.Client.prototype, "connect", function (...args) {
+              if (failing === "connect" && !failed) {
+                failed = true;
+                return Promise.reject(new Error("Connection terminated unexpectedly"));
+              }
+              return realConnect.apply(this, args);
+            });
+            const queryMock = t.mock.method(pg.Client.prototype, "query", function (...args) {
+              if (failing === "begin" && !failed && typeof args[0] === "string" && args[0].startsWith("begin isolation level repeatable read")) {
+                failed = true;
+                return Promise.reject(new Error("Connection terminated unexpectedly"));
+              }
+              return realQuery.apply(this, args);
+            });
+            const mem = memoryStore();
+            const modes = [];
+            try {
+              const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url },
+                { store: mem.store, incremental: { snapshotId: id, onDumpMode: (mode) => modes.push(mode) } });
+              assert.ok(failed, `the ${failing} failure was injected`);
+              assert.deepEqual(modes, ["plain"], failing);
+              assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+            } finally {
+              connectMock.mock.restore();
+              queryMock.mock.restore();
+            }
+          } finally {
+            await coordinator.query("rollback").catch(() => {});
+            await coordinator.end();
+          }
+        }
+      });
+
+      await t.test("a role at its connection limit: the caller is told at once, lets go, and the usual backup gets through on a retry", async (t) => {
+        // 调用方(像 worker 的协调连接)占着角色唯一的连接名额:引擎读快照那条连不上(53300),马上报 plain 并说快照可以放了;
+        // 调用方像 worker 那样收到"可以放快照"才放,而且放得慢一点:普通路径第一次连接也撞上 53300,稍等再试才成
+        await sql(url, "create role limited login password 'pw' connection limit 1; grant usage on schema public to limited; grant select on all tables in schema public to limited;");
+        t.after(() => sql(url, "drop owned by limited; drop role limited;"));
+        const limitedUrl = url.replace("postgres:pw@", "limited:pw@");
+        const coordinator = new pg.Client({ connectionString: limitedUrl });
+        await coordinator.connect();
+        let released;
+        const release = () => (released ??= (async () => {
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+        })());
+        const realConnect = pg.Client.prototype.connect;
+        let refused = 0;
+        let releasable = false;
+        const connectMock = t.mock.method(pg.Client.prototype, "connect", async function (...args) {
+          try {
+            return await realConnect.apply(this, args);
+          } catch (error) {
+            if (error?.code === "53300") {
+              refused++;
+              // 像 worker 那样等"可以放快照"才放,而且等到普通路径第一次连接确实被拒之后才放:重试一定被测到
+              if (releasable) void release();
+            }
+            throw error;
+          }
+        });
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          const mem = memoryStore();
+          const modes = [];
+          const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: limitedUrl }, { store: mem.store, incremental: {
+            snapshotId: id,
+            onDumpMode: (mode) => modes.push(mode),
+            onSnapshotReleasable: () => { releasable = true; },
+          } });
+          assert.deepEqual(modes, ["plain"]);
+          assert.ok(refused >= 2, `the snapshot read and the first usual connect were both refused (${refused})`);
+          assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+          assert.ok(manifest.database.tables.some((table) => table.name === "items"));
+        } finally {
+          connectMock.mock.restore();
+          await release();
+        }
+      });
+
+      await t.test("on the usual path a full pool is retried as one group: Supavisor's limit error, and a rename during the wait", async (t) => {
+        const realConnect = pg.Client.prototype.connect;
+        const supavisorFull = () => Object.assign(new Error("Max client connections reached"), { code: "XX000" });
+        // 不经过下面的替身直接连库(改表名用)
+        const realQueryOn = async (target, text) => {
+          const client = new pg.Client({ connectionString: target });
+          await realConnect.call(client);
+          try {
+            await client.query(text);
+          } finally {
+            await client.end();
+          }
+        };
+        for (const scenario of ["supavisor", "rename"]) {
+          const coordinator = new pg.Client({ connectionString: url });
+          await coordinator.connect();
+          let calls = 0;
+          const connectMock = t.mock.method(pg.Client.prototype, "connect", async function (...args) {
+            calls++;
+            // 第 1 次是读快照的那条:连接池满了,快照用不了
+            if (calls === 1) throw supavisorFull();
+            // supavisor:普通路径第一次连库也撞上池满,稍等再试
+            if (scenario === "supavisor" && calls === 2) throw supavisorFull();
+            // rename:读完表清单、读授权那次池满;等待期间有人把表改了名,重试要把表清单和授权一起重读
+            if (scenario === "rename" && calls === 3) {
+              await realQueryOn(url, "alter table public.items rename to items_renamed;");
+              throw supavisorFull();
+            }
+            return realConnect.apply(this, args);
+          });
+          try {
+            await coordinator.query("begin isolation level repeatable read read only");
+            const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+            const mem = memoryStore();
+            const modes = [];
+            const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url },
+              { store: mem.store, incremental: { snapshotId: id, onDumpMode: (mode) => modes.push(mode) } });
+            assert.deepEqual(modes, ["plain"], scenario);
+            const names = manifest.database.tables.map((table) => table.name);
+            if (scenario === "rename") {
+              assert.ok(names.includes("items_renamed") && !names.includes("items"), `the table list was re-read with the grants: ${names}`);
+              assert.ok((await restoredListOf(mem.files.get("dump.pgcustom"))).includes("items_renamed"));
+            } else {
+              assert.ok(names.includes("items"));
+            }
+          } finally {
+            connectMock.mock.restore();
+            await coordinator.query("rollback").catch(() => {});
+            await coordinator.end();
+            if (scenario === "rename") await sql(url, "alter table if exists public.items_renamed rename to items;");
+          }
+        }
+      });
+
+      await t.test("Session pooler limit errors are retried too, from the driver and from pg_dump", async (t) => {
+        const realConnect = pg.Client.prototype.connect;
+        for (const text of [
+          "EMAXCONNSESSION: max clients reached in session mode",
+          "MaxClientsInSessionMode: max clients reached",
+          // 连多个地址时,名额满的那句可能在第二行
+          "connection to server at \"10.0.0.1\", port 5432 failed: timeout\nconnection to server at \"10.0.0.2\", port 5432 failed: FATAL: (EMAXCONNSESSION) max clients reached",
+        ]) {
+          let calls = 0;
+          const connectMock = t.mock.method(pg.Client.prototype, "connect", async function (...args) {
+            calls++;
+            // 读快照那条和普通路径第一次连库都撞上 Session pooler 的名额满
+            if (calls <= 2) throw Object.assign(new Error(text), { code: "XX000" });
+            return realConnect.apply(this, args);
+          });
+          try {
+            const mem = memoryStore();
+            const modes = [];
+            const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url },
+              { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpMode: (mode) => modes.push(mode) } });
+            assert.deepEqual(modes, ["plain"], text);
+            assert.ok(calls >= 3, text);
+            assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
+          } finally {
+            connectMock.mock.restore();
+          }
+        }
+      });
+
+      await t.test("a ruled-out snapshot: pg_dump hits the pool limit, a table is renamed while it waits, and the retry re-reads the table list", async (t) => {
+        const marker = join(mkdtempSync(join(tmpdir(), "bd-incr-ruledout-")), "first-plain-attempt");
+        t.after(() => rmSync(dirname(marker), { recursive: true, force: true }));
+        process.env.BACKUPDRILL_TEST_DB_URL = url;
+        process.env.BACKUPDRILL_TEST_MARKER = marker;
+        t.after(() => { delete process.env.BACKUPDRILL_TEST_DB_URL; delete process.env.BACKUPDRILL_TEST_MARKER; });
+        // 第一次普通 pg_dump:等待前有人把表改了名,pg_dump 报 Session pooler 的名额满(只有文字);第二次照常导
+        usePgDumpWrapper(t, "bd-incr-ruledout-", `for a in "$@"; do case "$a" in --version) exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@";; esac; done
+if [ ! -e "$BACKUPDRILL_TEST_MARKER" ]; then
+  touch "$BACKUPDRILL_TEST_MARKER"
+  psql "$BACKUPDRILL_TEST_DB_URL" -qc "alter table public.items rename to items_renamed; grant select on public.items_renamed to anon" >/dev/null
+  echo "pg_dump: error: connection to server failed: FATAL: (EMAXCONNSESSION) max clients reached in session mode" >&2
+  exit 1
+fi
+exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
+`);
+        await sql(url, "do $$ begin if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if; end $$;");
+        try {
+          const mem = memoryStore();
+          const modes = [];
+          // 快照号对不上任何快照:一开始就用不了,整次走普通方式
+          const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url },
+            { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpMode: (mode) => modes.push(mode) } });
+          assert.deepEqual(modes, ["plain"]);
+          const names = manifest.database.tables.map((table) => table.name);
+          assert.ok(names.includes("items_renamed") && !names.includes("items"), `the table list was re-read before the retry: ${names}`);
+          assert.ok((await restoredListOf(mem.files.get("dump.pgcustom"))).includes("items_renamed"));
+          // 授权也重读了:等待期间加的授权在成功那次的前后都在,要记下
+          const renamed = manifest.database.grants.find((g) => g.kind === "table" && g.name === "items_renamed");
+          assert.deepEqual(renamed?.privileges.anon, ["SELECT"]);
+        } finally {
+          await sql(url, "revoke all on public.items_renamed from anon; alter table if exists public.items_renamed rename to items;").catch(() => {});
+        }
+      });
+
+      await t.test("a ruled-out snapshot: Auth is re-decided on every retry, also when auth leaves the scope again", async (t) => {
+        // 备份范围 public + a*:一开始没有 auth;第一次普通 pg_dump 失败前建了 auth(两张表),第二次失败前又删了,
+        // 第三次成功的那份里没有 auth,Auth 结论要回到"没备上",不能留着第二次重读时的"主 dump 带着 Auth"
+        await sql(url, "create schema app_x; create table app_x.t (id int primary key);");
+        const dir = mkdtempSync(join(tmpdir(), "bd-incr-authflip-"));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        process.env.BACKUPDRILL_TEST_DB_URL = url;
+        process.env.BACKUPDRILL_TEST_DIR = dir;
+        t.after(() => { delete process.env.BACKUPDRILL_TEST_DB_URL; delete process.env.BACKUPDRILL_TEST_DIR; });
+        usePgDumpWrapper(t, "bd-incr-authflip-", `for a in "$@"; do case "$a" in --version) exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@";; esac; done
+if [ ! -e "$BACKUPDRILL_TEST_DIR/one" ]; then
+  touch "$BACKUPDRILL_TEST_DIR/one"
+  psql "$BACKUPDRILL_TEST_DB_URL" -qc "create schema auth; create table auth.users (id uuid primary key); create table auth.identities (id uuid primary key)" >/dev/null
+  echo "pg_dump: error: FATAL: sorry, too many clients already" >&2
+  exit 1
+fi
+if [ ! -e "$BACKUPDRILL_TEST_DIR/two" ]; then
+  touch "$BACKUPDRILL_TEST_DIR/two"
+  psql "$BACKUPDRILL_TEST_DB_URL" -qc "drop schema auth cascade" >/dev/null
+  echo "pg_dump: error: FATAL: sorry, too many clients already" >&2
+  exit 1
+fi
+exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
+`);
+        try {
+          const mem = memoryStore();
+          const modes = [];
+          const manifest = await runBackup({ projectName: "demo", schemas: ["public", "a*"], databaseUrl: url, auth: "on" },
+            { store: mem.store, incremental: { snapshotId: "00000003-0000000F-1", onDumpMode: (mode) => modes.push(mode) } });
+          assert.deepEqual(modes, ["plain"]);
+          assert.ok(!manifest.database.schemas.includes("auth"));
+          assert.deepEqual(manifest.auth, { status: "failed", reason: "snapshot_unavailable" });
+        } finally {
+          await sql(url, "drop schema if exists auth cascade; drop schema if exists app_x cascade;");
+        }
+      });
+
+      await t.test("when the snapshot is ruled out up front, the caller hears 'releasable' once and 'read end' once", async () => {
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        await coordinator.query("begin isolation level repeatable read read only");
+        const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+        await coordinator.query("rollback");
+        await coordinator.end();
+        const events = [];
+        const mem = memoryStore();
+        await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: url }, { store: mem.store, incremental: {
+          snapshotId: id,
+          onDumpMode: (mode) => events.push(`mode ${mode}`),
+          onSnapshotReleasable: () => events.push("releasable"),
+          onDumpReadEnd: () => events.push("read end"),
+        } });
+        assert.deepEqual(events, ["mode plain", "releasable", "read end"]);
       });
 
       await t.test("a snapshot that cannot be imported at all: the whole backup runs the usual way and says plain", async () => {
