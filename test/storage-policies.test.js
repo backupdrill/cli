@@ -23,7 +23,9 @@ import {
 } from "../dist/storage-policies.js";
 import { parseManifest } from "../dist/manifest.js";
 import { renderRecoveryDoc } from "../dist/recovery-doc.js";
-import { runRestore } from "../dist/restore.js";
+import { finishRestore, runRestore } from "../dist/restore.js";
+import { fileRestoreRecords, restoreRecordKey } from "../dist/restore-record.js";
+import { targetIdentity } from "../dist/auth-restore.js";
 import { sandboxShimSql } from "../dist/restore-engine.js";
 
 const x = promisify(execFile);
@@ -338,7 +340,7 @@ test(
 );
 
 test(
-  "只恢复数据库(托管恢复的 skipStorage、快照里没有文件)时不建 Storage 规则,目标的规则原样不动",
+  "只恢复数据库(托管恢复的 skipStorage、快照里没有文件)时不建 Storage 规则;文件以后要传的,只读地查目标;--finish 照恢复记录",
   { skip: canRestore ? false : "requires Docker + pg_dump", timeout: 300_000 },
   async () => {
     const ids = [];
@@ -418,6 +420,90 @@ test(
       assert.equal(plain.restoredToDatabase, true);
       assert.equal(plain.storagePolicies, undefined);
       assert.equal((await run(plainTarget, READ_BACK)).rows.length, 0);
+
+      // 文件以后要单独传(托管恢复交给用户用 CLI 传):目标的规则会让文件被人读到时写进结果,调用方据此先别让人传;
+      // 只读,不建也不改
+      const rlsOffTarget = (
+        await createDatabase(port, "rls_off_target", emptyProject + "alter table storage.objects disable row level security;")
+      ).replace("127.0.0.1", "localhost");
+      const rlsOff = await runRestore(config, {
+        store: localStore(withFiles),
+        targetDatabaseUrl: rlsOffTarget,
+        confirmTarget: "localhost",
+        skipStorage: true,
+      });
+      assert.equal(rlsOff.restoredToDatabase, true);
+      assert.equal(rlsOff.storagePolicies.restored, false);
+      assert.equal(rlsOff.storagePolicies.targetMismatch, true);
+      assert.match(rlsOff.storagePolicies.reason, /row level security is off on storage\.objects/);
+      assert.equal((await run(rlsOffTarget, READ_BACK)).rows.length, 0);
+      const otherRuleTarget = (
+        await createDatabase(port, "other_rule_target", emptyProject + `create policy "anyone reads" on storage.objects for select to anon using (true);`)
+      ).replace("127.0.0.1", "localhost");
+      const otherRule = await runRestore(config, {
+        store: localStore(withFiles),
+        targetDatabaseUrl: otherRuleTarget,
+        confirmTarget: "localhost",
+        skipStorage: true,
+      });
+      assert.equal(otherRule.storagePolicies.targetMismatch, true);
+      assert.match(otherRule.storagePolicies.reason, /already have 1 access rule/);
+      assert.deepEqual((await run(otherRuleTarget, READ_BACK)).rows.map((r) => r.name), ["anyone reads"], "别人的规则原样");
+
+      // Storage 一节在、但一个文件一个桶都没有:没东西可传,不建也不查
+      const emptyStorage = { ...withFiles, storage: { fileCount: 0, totalBytes: 0, files: [], buckets: [] } };
+      const emptyStorageTarget = (
+        await createDatabase(port, "empty_storage_target", emptyProject + "alter table storage.objects disable row level security;")
+      ).replace("127.0.0.1", "localhost");
+      const nothingToUpload = await runRestore(config, {
+        store: localStore(emptyStorage),
+        targetDatabaseUrl: emptyStorageTarget,
+        confirmTarget: "localhost",
+        skipStorage: true,
+      });
+      assert.equal(nothingToUpload.storagePolicies, undefined);
+
+      // restore --finish:只在恢复记录说原来那次连同文件一起传进目标时补建规则(--finish 命令本身不带目标 Storage)
+      const records = fileRestoreRecords(join(work, "records"));
+      const finishInto = async (name, extra) => {
+        const url = await target(name);
+        const done = await runRestore(config, { store: localStore(withFiles), targetDatabaseUrl: url, confirmTarget: "localhost", skipStorage: true });
+        assert.equal(done.restoredToDatabase, true);
+        const client = new pg.Client({ connectionString: url });
+        await client.connect();
+        const identity = await targetIdentity(client);
+        const xid = (await client.query("select pg_current_xact_id()::text as xid")).rows[0].xid;
+        await client.end();
+        const now = new Date().toISOString();
+        await records.save(restoreRecordKey(url), {
+          version: 1,
+          snapshot: "snap",
+          projectName: withFiles.projectName,
+          dumpSha256: withFiles.dump.sha256,
+          manifestSha256: createHash("sha256").update(JSON.stringify(withFiles)).digest("hex"),
+          target: "test",
+          identity,
+          xid,
+          ...extra,
+          phase: "committed",
+          startedAt: now,
+          updatedAt: now,
+        });
+        const finished = await finishRestore(config, {
+          targetDatabaseUrl: url,
+          confirmTarget: "localhost",
+          restoreRecords: records,
+          store: localStore(withFiles),
+        });
+        assert.equal((await records.load(restoreRecordKey(url))).phase, "done");
+        return { url, finished };
+      };
+      const hostedFinish = await finishInto("finish_hosted", {});
+      assert.equal(hostedFinish.finished.storagePolicies, undefined);
+      assert.equal((await run(hostedFinish.url, READ_BACK)).rows.length, 0, "托管恢复的接着做:不建规则");
+      const combinedFinish = await finishInto("finish_combined", { restoresStorage: true });
+      assert.deepEqual(combinedFinish.finished.storagePolicies, { restored: true, count: 5 });
+      assert.equal((await run(combinedFinish.url, READ_BACK)).rows.length, 5, "连同文件的恢复接着做:规则补上");
     } finally {
       rmSync(work, { recursive: true, force: true });
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", "-v", id]).catch(() => {})));

@@ -43,6 +43,11 @@ export interface RestoreRecord {
   target: string;
   identity: TargetIdentity;
   xid: string;
+  /**
+   * 2.16.2 起:这次恢复连同 Storage 文件一起传进目标(给了目标 Storage、快照里有文件)。
+   * restore --finish 只在为 true 时补建 Storage 访问规则;没有这一项(托管恢复、只恢复数据库、旧记录)不建
+   */
+  restoresStorage?: boolean;
   phase: RestorePhase;
   startedAt: string;
   updatedAt: string;
