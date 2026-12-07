@@ -385,8 +385,6 @@ program
           restoreRecords: fileRestoreRecords(),
           snapshot: opts.snapshot,
           store,
-          // 给了目标 Storage 才是连同文件一起恢复,这时才建 Storage 访问规则(和 restore 同一个规矩)
-          restoresStorage: Boolean(opts.targetSupabaseUrl),
         });
         console.log(JSON.stringify(finished));
         if ((finished.databaseChecks ?? []).some((c) => !c.pass) || finished.storagePolicies?.restored === false) process.exitCode = 1;

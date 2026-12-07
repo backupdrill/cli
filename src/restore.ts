@@ -33,7 +33,13 @@ import { connectPg } from "./supabase-ca.js";
 import { connectCancellable } from "./auth-backup.js";
 import { orphanedForeignKeysCheck, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck } from "./grants.js";
-import { restoreStoragePolicies, storagePoliciesCheck, storagePoliciesMissingNote, type StoragePolicyRestore } from "./storage-policies.js";
+import {
+  checkStorageTargetForLaterUpload,
+  restoreStoragePolicies,
+  storagePoliciesCheck,
+  storagePoliciesMissingNote,
+  type StoragePolicyRestore,
+} from "./storage-policies.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
@@ -85,9 +91,10 @@ export interface RestoreResult {
    */
   auth?: RestoreAuthResult;
   /**
-   * 2.16.0 起,快照记了 Storage 访问规则时:有没有在目标上照原样建好。没记的快照没有这一项。
+   * 2.16.0 起,快照记了 Storage 访问规则、且这次连同文件一起恢复进目标时:有没有在目标上照原样建好。
+   * 没记的快照、只恢复数据库的运行(2.16.2 起,含托管恢复)没有这一项。
    * 不算数据库检查,不进 databaseChecks、不改变 databaseVerified(数据是全的,只是文件对 API 角色一律拒绝);
-   * 和 Storage 回传的问题一样,CLI 没建上时以 1 退出,托管调用方据此在报告里留下"重建规则"那一项
+   * 和 Storage 回传的问题一样,CLI 没建上时以 1 退出
    */
   storagePolicies?: StoragePolicyRestore;
 }
@@ -109,13 +116,33 @@ async function recreateStoragePolicies(targetUrl: string, manifest: Manifest, re
   (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
 }
 
-/** 这次不恢复 Storage 文件、所以没建访问规则:快照里记了规则的,提醒一句(以后连同文件一起恢复时会建) */
-function noteStoragePoliciesNotRecreated(manifest: Manifest): void {
-  if (manifest.storagePolicies?.status !== "included") return;
+/** 快照里有没有要传进目标的 Storage 东西(文件,或要建的桶)。Storage 一节在、但空的,不算 */
+function hasStorageToRestore(manifest: Manifest): boolean {
+  return !!manifest.storage && (manifest.storage.files.length > 0 || (manifest.storage.buckets?.length ?? 0) > 0);
+}
+
+/**
+ * 数据库恢复完之后的 Storage 访问规则:这次连同文件一起传进目标(uploadsFiles)才建。
+ * 只恢复数据库时(托管恢复、--database 不带目标 Storage)不建,免得放开目标里本来关着的文件;
+ * 文件以后还要单独传的,只读地看一眼目标,规则不安全时写进结果,让调用方先别传
+ */
+async function settleStoragePoliciesAfterDatabase(
+  targetUrl: string,
+  manifest: Manifest,
+  result: RestoreResult,
+  uploadsFiles: boolean
+): Promise<void> {
+  if (uploadsFiles) return recreateStoragePolicies(targetUrl, manifest, result);
+  const section = manifest.storagePolicies;
+  if (section?.status !== "included" || !hasStorageToRestore(manifest)) return;
   log.step(
-    "Storage access rules weren't recreated: this run doesn't restore Storage files into the target, so the target's own " +
-      "rules are left as they are. RECOVERY.md has the SQL to add them."
+    "Storage access rules weren't recreated: this run doesn't upload the Storage files into the target, so the target's " +
+      "own rules are left as they are. RECOVERY.md has the SQL to add them."
   );
+  const unsafe = await checkStorageTargetForLaterUpload(targetUrl, section);
+  if (!unsafe) return;
+  result.storagePolicies = unsafe;
+  log.warn(`Don't upload the Storage files into this target yet: ${unsafe.reason}.`);
 }
 
 export interface RestoreAuthResult {
@@ -874,6 +901,8 @@ export async function runRestore(
   // 这次运行会不会碰 Storage(回传到目标,或下载到本地)。只有会碰时,空目标门才该
   // 提示"库已恢复、只重试 Storage";skipStorage 的纯数据库运行(托管恢复)不该看到这句。
   const alsoRestoringStorage = !!manifest.storage && !opts.skipStorage;
+  // 这次会不会把 Storage 文件(或桶)传进目标项目:只有这时才建 Storage 访问规则
+  const uploadsFiles = !opts.skipStorage && !!storageTarget && hasStorageToRestore(manifest);
   // 本地目录(restore --from-dir)只提供 storageSource;桶里的快照按 storageFiles 的位置读
   const storageLocation = manifest.storage && !reader.storageSource ? reader.storageFiles(manifest) : null;
   const storageSource: StorageObjectSource | null = manifest.storage
@@ -1117,6 +1146,7 @@ export async function runRestore(
               target: describeTarget(targetUrl),
               identity,
               xid,
+              ...(uploadsFiles ? { restoresStorage: true } : {}),
               phase: "transaction",
               startedAt: now,
               updatedAt: now,
@@ -1197,10 +1227,7 @@ export async function runRestore(
       for (const check of verified.checks) {
         (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
       }
-      // Storage 访问规则只在这次真的要恢复 Storage 文件时才建(manifest 里有文件、给了目标 Storage、不是只恢复数据库):
-      // 只恢复数据库时(托管恢复、--database 不带 Storage 目标)不碰目标的 Storage 规则,免得放开目标里本来关着的文件
-      if (!opts.skipStorage && manifest.storage && storageTarget) await recreateStoragePolicies(targetUrl, manifest, result);
-      else noteStoragePoliciesNotRecreated(manifest);
+      await settleStoragePoliciesAfterDatabase(targetUrl, manifest, result, uploadsFiles);
       // 规则是因为出错(断线之类)没建成的:记录停在上一步,修好后 restore --finish 接着建
       if (!result.storagePolicies?.retryable) await markRecordDone?.();
       log.ok(
@@ -1390,11 +1417,6 @@ export async function finishRestore(
     restoreRecords: RestoreRecordStore;
     snapshot?: string;
     store?: SnapshotStore;
-    /**
-     * 这次恢复要不要把 Storage 文件也恢复进目标(CLI 给了目标 Storage 时为 true)。
-     * 不给(托管恢复只做数据库)就不建 Storage 访问规则,和 restore 的 skipStorage 同一个规矩
-     */
-    restoresStorage?: boolean;
   }
 ): Promise<RestoreResult> {
   const targetUrl = opts.targetDatabaseUrl;
@@ -1479,8 +1501,8 @@ export async function finishRestore(
     }
     result.databaseVerified = result.databaseChecks.every((c) => c.pass);
     for (const check of result.databaseChecks) (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
-    if (opts.restoresStorage && manifest.storage) await recreateStoragePolicies(targetUrl, manifest, result);
-    else noteStoragePoliciesNotRecreated(manifest);
+    // 原来那次恢复连同文件一起传进目标时才补建规则(记在恢复记录里;--finish 命令本身不带目标 Storage)
+    await settleStoragePoliciesAfterDatabase(targetUrl, manifest, result, record.restoresStorage === true && hasStorageToRestore(manifest));
     // 访问规则也建过了才记做完:在这之前断了,或规则因为出错没建成,再跑一次 --finish
     // 授权和外键都是幂等的,规则一样的会认出来
     if (!result.storagePolicies?.retryable) await save("done");
