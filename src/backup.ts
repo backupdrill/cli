@@ -256,14 +256,18 @@ export function mainDumpArgs(patterns: string[], snapshotId?: string): string[] 
 
 class AuthDumpTooLarge extends Error {}
 
-/** 等 p 最多 ms 毫秒(到点就不等了,p 仍在后台结束);谁先完成都会清掉计时器,不拖住进程退出 */
-async function waitAtMost(p: Promise<unknown>, ms: number): Promise<void> {
+/**
+ * 等 p 最多 ms 毫秒(到点就不等了,p 仍在后台结束);谁先完成都会清掉计时器,不拖住进程退出。
+ * 返回 p 是不是在时限内结束了
+ */
+async function waitAtMost(p: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
-  await Promise.race([
-    p.then(() => {}, () => {}),
-    new Promise<void>((resolve) => (timer = setTimeout(resolve, ms))),
+  const settled = await Promise.race([
+    p.then(() => true, () => true),
+    new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), ms))),
   ]);
   clearTimeout(timer);
+  return settled;
 }
 
 /**
@@ -553,6 +557,12 @@ export const AUTH_TIMEOUTS = {
    * 把名额让给主 dump(它若还没导入快照,稍后会在写出任何东西之前失败,再按今天的方式重导)
    */
   mainStartGraceMs: 60 * 1000,
+  /**
+   * 钩子路径上主 dump 在调用方快照里没起来、要改用引擎自己的快照重做 Auth 时,最多等这么久让第一次的 Auth 上传
+   * 完全收尾(写完或取消完)。两次写的是同一个 auth.dump 键:第一次没收尾就开第二次,第一次可能晚到、盖掉第二次。
+   * 到点还没收尾就不重做 Auth,和以前一样这次不带 Auth
+   */
+  retrySettleMs: 60 * 1000,
 };
 
 /** 做不了 Auth 备份时记什么:默认开启记 skipped(不算失败);显式要求记 failed */
@@ -746,11 +756,13 @@ async function dumpWithAuth(
   void Promise.all([mainStartedP, authStartedP]).then(() => shared.release());
 
   const authAbort = new AbortController();
+  // 这次的 Auth 上传:改用自己的快照重做 Auth 之前要等它收尾(见下)
+  let authUpload: DumpUpload | undefined;
   const authRun = streamPgDump({
     databaseUrl: config.databaseUrl,
     pgDumpBin,
     args: authDumpArgs(shared.id),
-    upload: plan.upload,
+    upload: (body) => (authUpload = plan.upload(body)),
     onFirstByte: () => markAuthStarted(),
     maxBytes: AUTH_DUMP_MAX_BYTES,
     signal: authAbort.signal,
@@ -799,14 +811,19 @@ async function dumpWithAuth(
     // 收尾都有上限:Auth 那边的清理(或者释放快照连接)就算卡住,也不能挡住下面的回退重导
     await waitAtMost(authRun, 5000);
     await waitAtMost(shared.release(), 5000);
+    // 要改用自己的快照重做 Auth 时:第一次的 Auth 上传和第二次写同一个键,必须先完全收尾(写完或取消完)。
+    // 叫停时 streamPgDump 不等上传收尾就返回,所以这里等上传本身(见 retrySettleMs);没开始上传就不用等
+    const authSettled = options.ownSnapshotFallback
+      ? await waitAtMost(authUpload?.done ?? Promise.resolve(), AUTH_TIMEOUTS.retrySettleMs)
+      : true;
     // 主 dump 一个字节都没写出就失败了(导入快照失败、连接名额被 Auth 的两条连接占满……原因不限):
     // Auth 的连接上面已经全部放掉,Auth 这次不做,主 dump 按今天的方式重导一次。
     // 重导再失败,就是今天也会失败的情况,照常报错
     if (!mainStarted) {
-      if (options.ownSnapshotFallback) {
+      if (options.ownSnapshotFallback && authSettled) {
         log.warn(
           `The database dump couldn't start under the incremental snapshot (${shortReason(error)}); ` +
-            `backing up the usual way, Auth users included.`
+            `backing up the usual way with a snapshot of its own, so the Auth users can be backed up too.`
         );
         // 先说这次是 plain、快照可以放了,再开下一次导出:调用方不会把之后的字节当成它快照里的,也能马上放掉协调连接
         // (失败那次可能在 pg_dump 起来之前就失败了,没发过"可以放快照";多发一次调用方本来就要接得住)
@@ -1184,14 +1201,20 @@ export async function runBackup(
     : await planAuth(writer, authMode, db, config.databaseUrl, callerSnapshotId);
   // 元数据在调用方的快照里读成了,Auth 却导入不了它(或连接一直排不上):同上,改用引擎自己的快照。
   // 先告诉调用方 plain、快照可以放了;元数据和授权按普通方式重读(之后的 dump 不在调用方的快照里)
+  // refreshMetadata 会改它(重读元数据后重算 Auth),所以要在下面可能调用 refreshMetadata 之前就有值
+  let auth: AuthSection | undefined = authPlan.kind === "settled" ? authPlan.section : undefined;
   if (pinned && separateAuth && authPlan.kind === "settled" && authPlan.section.reason === "snapshot_unavailable") {
-    log.warn("The Auth export couldn't use the incremental snapshot; backing up the usual way, Auth users included.");
+    log.warn(
+      "The Auth export couldn't use the incremental snapshot; backing up the usual way with a snapshot of its own, " +
+        "so the Auth users can be backed up too."
+    );
     notifyDumpMode(hooks, "plain");
     callHook(() => hooks?.onSnapshotReleasable?.());
     await refreshMetadata();
     useOwnSnapshot = true;
   }
-  let auth: AuthSection | undefined = authPlan.kind === "settled" && !useOwnSnapshot ? authPlan.section : undefined;
+  // 改用自己的快照:Auth 的结论等那次 planAuth / 导出来定
+  if (useOwnSnapshot) auth = undefined;
 
   log.step(`Dumping → ${writer.describe("dump.pgcustom")}`);
   let bytes: number;
