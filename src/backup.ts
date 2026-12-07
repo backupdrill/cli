@@ -849,7 +849,9 @@ async function retryWhenConnectionsFull<T>(work: () => Promise<T>): Promise<T> {
 }
 
 function connectionsFull(error: unknown): boolean {
-  return /too many connections|remaining connection slots|connection limit/i.test(shortReason(error));
+  // 驱动报的错带 SQLSTATE(53300 = too_many_connections,角色上限和全局名额都是它);pg_dump 的报错只有文本
+  if ((error as { code?: unknown })?.code === "53300") return true;
+  return /too many connections|too many clients|remaining connection slots|connection limit/i.test(shortReason(error));
 }
 
 /**
@@ -1016,7 +1018,11 @@ export async function runBackup(
   // 调用方的快照用不了:马上告诉它这次是 plain,它就能放掉快照和占着的那条连接。读快照常常就是因为连接名额满了才失败,
   // 普通路径接着要连库:名额满了稍等再试(调用方放掉连接要一点时间),和普通重导同一个规矩
   const snapshotRuledOut = hooks !== undefined && pinned === null;
-  if (snapshotRuledOut) notifyDumpMode(hooks, "plain");
+  if (snapshotRuledOut) {
+    notifyDumpMode(hooks, "plain");
+    // 调用方(worker 的影子期、基线日)等这个通知才放掉协调连接:引擎从这里起不再导入它的快照
+    callHook(() => hooks?.onSnapshotReleasable?.());
+  }
   const connect = <T>(work: () => Promise<T>) => (snapshotRuledOut ? retryWhenConnectionsFull(work) : work());
   let db = pinned?.db ?? (await connect(() => inspectDatabase(config.databaseUrl, config.schemas)));
   // 授权、Auth 判断、manifest 用解析出来的 schema 名字;pg_dump 拿原样的模式(见 schema-patterns.ts)

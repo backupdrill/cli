@@ -409,32 +409,45 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         }
       });
 
-      await t.test("a role at its connection limit: plain is reported at once, the caller lets go, and the usual backup gets through", async (t) => {
-        // 调用方(像 worker 的协调连接)占着角色唯一的连接名额:引擎读快照那条连不上(53300),马上报 plain;
-        // 调用方据此放掉快照和连接,引擎的普通路径稍等再试,备份照常完成
+      await t.test("a role at its connection limit: the caller is told at once, lets go, and the usual backup gets through on a retry", async (t) => {
+        // 调用方(像 worker 的协调连接)占着角色唯一的连接名额:引擎读快照那条连不上(53300),马上报 plain 并说快照可以放了;
+        // 调用方像 worker 那样收到"可以放快照"才放,而且放得慢一点:普通路径第一次连接也撞上 53300,稍等再试才成
         await sql(url, "create role limited login password 'pw' connection limit 1; grant usage on schema public to limited; grant select on all tables in schema public to limited;");
         t.after(() => sql(url, "drop owned by limited; drop role limited;"));
         const limitedUrl = url.replace("postgres:pw@", "limited:pw@");
         const coordinator = new pg.Client({ connectionString: limitedUrl });
         await coordinator.connect();
-        let released = false;
-        const release = async () => {
-          if (released) return;
-          released = true;
+        let released;
+        const release = () => (released ??= (async () => {
           await coordinator.query("rollback").catch(() => {});
           await coordinator.end();
-        };
+        })());
+        const realConnect = pg.Client.prototype.connect;
+        let refused = 0;
+        const connectMock = t.mock.method(pg.Client.prototype, "connect", async function (...args) {
+          try {
+            return await realConnect.apply(this, args);
+          } catch (error) {
+            if (error?.code === "53300") refused++;
+            throw error;
+          }
+        });
         try {
           await coordinator.query("begin isolation level repeatable read read only");
           const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
           const mem = memoryStore();
           const modes = [];
-          const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: limitedUrl },
-            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (mode) => { modes.push(mode); if (mode === "plain") void release(); } } });
+          const manifest = await runBackup({ projectName: "demo", schemas: ["public"], databaseUrl: limitedUrl }, { store: mem.store, incremental: {
+            snapshotId: id,
+            onDumpMode: (mode) => modes.push(mode),
+            onSnapshotReleasable: () => { setTimeout(() => void release(), 600); },
+          } });
           assert.deepEqual(modes, ["plain"]);
+          assert.ok(refused >= 2, `the snapshot read and the first usual connect were both refused (${refused})`);
           assert.equal(createHash("sha256").update(mem.files.get("dump.pgcustom")).digest("hex"), manifest.dump.sha256);
           assert.ok(manifest.database.tables.some((table) => table.name === "items"));
         } finally {
+          connectMock.mock.restore();
           await release();
         }
       });
