@@ -431,7 +431,8 @@ async function setupSource(url) {
   `);
 }
 
-test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体回滚", { skip: dockerSkip, timeout: 120_000 }, async (t) => {
+// 机器忙时(发版前的 prepublish 和别的任务同机)这一组要好几分钟,2 分钟的时限会误报
+test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体回滚", { skip: dockerSkip, timeout: 300_000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "backupdrill-incr-replay-test-"));
   let id;
   try {

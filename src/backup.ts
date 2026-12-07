@@ -846,10 +846,11 @@ async function plainDumpAfterAuthReleased(
   /** 退回普通 dump 之前:在快照里读的元数据和授权不再对得上,重读(见 runBackup 的 refreshForPlain);返回重量的体积 */
   beforePlain?: () => Promise<{ relationBytes: number | null }>
 ): Promise<{ bytes: number; sha256: string }> {
-  if (beforePlain) ({ relationBytes } = await beforePlain());
   const delays = [1000, 3000];
   for (let attempt = 0; ; attempt++) {
     let started = false;
+    // 每次尝试前都重读:两次尝试之间(连接名额满了要等几秒)也可能有人改表
+    if (beforePlain) ({ relationBytes } = await beforePlain());
     try {
       return await streamPgDump({
         databaseUrl: config.databaseUrl,
@@ -965,7 +966,9 @@ export async function runBackup(
 ): Promise<Manifest> {
   // 增量钩子:空的或不像快照号的 id 会让主 dump 不带 --snapshot 照常成功,却被报成导入了快照。调用方的错,开工前就拒绝
   // 快照号只读一次、取成字符串:钩子对象上的 getter 每次可能给不同的值,核过的和用的必须是同一个
-  const callerSnapshotId = opts.incremental ? String(opts.incremental.snapshotId) : undefined;
+  // 钩子对象只读一次:回调和快照号都从这同一个对象上取(getter 每次可能给不同的对象)
+  const hooks = opts.incremental;
+  const callerSnapshotId = hooks ? String(hooks.snapshotId) : undefined;
   if (callerSnapshotId !== undefined && !/^[0-9A-F]+-[0-9A-F]+(?:-[0-9]+)?$/i.test(callerSnapshotId)) {
     throw new Error("incremental backup hooks need the exported snapshot ID");
   }
@@ -990,7 +993,6 @@ export async function runBackup(
   log.step("Inspecting database…");
   // 增量钩子:元数据和"转储前"那次授权都在调用方的快照里读,和导入同一快照的 pg_dump 是同一刻
   // (快照之后才建的表不能进 manifest,之后才加的授权也不能记下)。快照读不到就整次按普通方式备份
-  const hooks = opts.incremental;
   const pinned = hooks && callerSnapshotId ? await inspectUnderSnapshot(config.databaseUrl, config.schemas, callerSnapshotId) : null;
   let db = pinned?.db ?? (await inspectDatabase(config.databaseUrl, config.schemas));
   // 授权、Auth 判断、manifest 用解析出来的 schema 名字;pg_dump 拿原样的模式(见 schema-patterns.ts)
@@ -1068,12 +1070,11 @@ export async function runBackup(
   // 这次的 Auth 结论是不是"主 dump 自己带着 Auth"定下的、token 提醒说过没有:退回普通 dump 时按重读的元数据重算
   const authFromMainDump = authInMainDump(authMode, db, false)?.kind === "settled";
   const tokensWarned = db.authTablesDumped.includes("users");
-  let authPlan = await planAuth(writer, authMode, db, config.databaseUrl, callerSnapshotId);
-  // 调用方的快照读元数据时导入不了、给 Auth 时却导入了(几乎不会):主 dump 不能用它(元数据不是那一刻的),Auth 这次也不做
-  if (hooks && !pinned && authPlan.kind === "dump") {
-    await authPlan.shared.release();
-    authPlan = { kind: "settled", section: authNotDone(authMode, "snapshot_unavailable") };
-  }
+  // 调用方的快照读元数据时就用不了:Auth 也不再去导入它、不去扫 Auth 表(就算成了也不能用:主 dump 不在那个快照里),
+  // 只按主 dump 自己带不带 Auth 定结论,另备 auth.dump 这次不做
+  const authPlan: AuthPlan = hooks && !pinned
+    ? authInMainDump(authMode, db) ?? { kind: "settled", section: authNotDone(authMode, "snapshot_unavailable") }
+    : await planAuth(writer, authMode, db, config.databaseUrl, callerSnapshotId);
   let auth: AuthSection | undefined = authPlan.kind === "settled" ? authPlan.section : undefined;
 
   log.step(`Dumping → ${writer.describe("dump.pgcustom")}`);
@@ -1102,21 +1103,29 @@ export async function runBackup(
 
   // 转储前解析的 schema 名字要在转储后还是同一份:中间有人建、删、改名了 schema,pg_dump 按它那一刻的样子导出,
   // manifest 却记着之前的名字,两边对不上。pg_dump 的快照落在这两次解析之间,两次一样就说明它看到的也一样。
-  // 钩子路径(名字在调用方快照里解析)照样核:快照之后改了 schema,这次备份按"改过了"失败,下一次再来
-  const schemasAfterDump = await readSchemaNames(config.databaseUrl, config.schemas);
-  if (schemasAfterDump.join("\u0000") !== db.schemas.join("\u0000") && underSnapshot) {
-    // 钩子路径:dump 和 manifest 都是调用方快照那一刻的(pg_dump 也在快照里解析 schema 模式),两边对得上;
-    // 快照之后才建、才改的 schema 不在这一份里,下一次备份会带上。不能为此让客户这次的全量失败
-    log.step(
-      `The schemas matching your patterns changed after the backup's snapshot ` +
-        `(snapshot: ${schemaNamesText(db.schemas)}; now: ${schemaNamesText(schemasAfterDump)}); this backup is as of the snapshot.`
-    );
-  } else if (schemasAfterDump.join("\u0000") !== db.schemas.join("\u0000")) {
-    throw new Error(
-      `The schemas matching your patterns changed while the backup ran ` +
-        `(before: ${schemaNamesText(db.schemas)}; after: ${schemaNamesText(schemasAfterDump)}), ` +
-        `so this snapshot's manifest might not match its dump. Run the backup again.`
-    );
+  // 钩子路径:pg_dump 也在调用方的快照里解析 schema 模式,dump 和 manifest 本来就是同一刻。照样核一遍,
+  // 但快照之后改了 schema(包括改得一个都不匹配了)只记一句,不让客户这次的全量失败,下一次备份按新的样子来
+  let schemasAfterDump: string[] | null;
+  try {
+    schemasAfterDump = await readSchemaNames(config.databaseUrl, config.schemas);
+  } catch (error) {
+    if (!underSnapshot) throw error;
+    schemasAfterDump = null;
+  }
+  if (schemasAfterDump?.join("\u0000") !== db.schemas.join("\u0000")) {
+    if (underSnapshot) {
+      log.step(
+        `The schemas matching your patterns changed after the backup's snapshot ` +
+          `(snapshot: ${schemaNamesText(db.schemas)}; now: ${schemasAfterDump ? schemaNamesText(schemasAfterDump) : "none match"}); ` +
+          `this backup is as of the snapshot.`
+      );
+    } else {
+      throw new Error(
+        `The schemas matching your patterns changed while the backup ran ` +
+          `(before: ${schemaNamesText(db.schemas)}; after: ${schemaNamesText(schemasAfterDump ?? [])}), ` +
+          `so this snapshot's manifest might not match its dump. Run the backup again.`
+      );
+    }
   }
   const grantsAfterDump = await readGrants(config.databaseUrl, db.schemas);
   const grants = underSnapshot && pinned

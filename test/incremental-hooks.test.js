@@ -70,6 +70,18 @@ function memoryStore() {
   };
 }
 
+/** dump 的目录清单(pg_restore -l),用来核某个对象在不在 dump 里 */
+async function restoredListOf(dump) {
+  const dir = mkdtempSync(join(tmpdir(), "bd-incr-hooks-"));
+  const file = join(dir, "dump.pgcustom");
+  writeFileSync(file, dump);
+  try {
+    return String((await x(process.env.BACKUPDRILL_PG_RESTORE || "pg_restore", ["-l", file], { maxBuffer: 16 * 1024 * 1024 })).stdout);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function readAll(stream) {
   const chunks = [];
   for await (const chunk of stream) chunks.push(chunk);
@@ -278,6 +290,78 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
           await second.query("rollback").catch(() => {});
           await second.end();
           await sql(url, "drop schema if exists auth cascade;");
+        }
+      });
+
+      await t.test("a plain retry after a full connection pool re-reads metadata before every attempt", async (t) => {
+        // 导入快照的 dump 失败、退回普通 dump;第一次普通重导撞上"连接满了",两次尝试之间有人删了 auth.identities。
+        // 第二次成功的那份里没有这张表,manifest 和 Auth 结论要按第二次之前重读的元数据来
+        await sql(url, "create schema auth; create table auth.users (id uuid primary key); create table auth.identities (id uuid primary key);");
+        const marker = join(mkdtempSync(join(tmpdir(), "bd-incr-retry-")), "first-plain-attempt");
+        t.after(() => rmSync(marker, { force: true }));
+        process.env.BACKUPDRILL_TEST_DB_URL = url;
+        process.env.BACKUPDRILL_TEST_MARKER = marker;
+        t.after(() => { delete process.env.BACKUPDRILL_TEST_DB_URL; delete process.env.BACKUPDRILL_TEST_MARKER; });
+        usePgDumpWrapper(t, "bd-incr-retry-", `for a in "$@"; do case "$a" in --version) exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@";; --snapshot=*) echo "pg_dump: error: could not import snapshot" >&2; exit 1;; esac; done
+if [ ! -e "$BACKUPDRILL_TEST_MARKER" ]; then
+  touch "$BACKUPDRILL_TEST_MARKER"
+  psql "$BACKUPDRILL_TEST_DB_URL" -qc "drop table auth.identities" >/dev/null
+  echo "pg_dump: error: connection failed: FATAL: sorry, too many connections for role" >&2
+  exit 1
+fi
+exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
+`);
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          const mem = memoryStore();
+          const modes = [];
+          const manifest = await runBackup(
+            { projectName: "demo", schemas: ["public", "auth"], databaseUrl: url, auth: "on" },
+            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (mode) => modes.push(mode) } },
+          );
+          assert.deepEqual(modes, ["plain"]);
+          assert.ok(!manifest.database.tables.some((table) => table.schema === "auth" && table.name === "identities"));
+          assert.deepEqual(manifest.auth, { status: "failed", reason: "no_auth_schema" });
+        } finally {
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+          await sql(url, "drop schema if exists auth cascade;");
+        }
+      });
+
+      await t.test("the last matching schema renamed after the dump: the backup is as of the snapshot and completes", async () => {
+        // pg_dump 在快照里导完之后、转储后的复核之前,唯一匹配的 schema 改了名:复核一个都匹配不上,
+        // 但 dump 和 manifest 都是快照那一刻的,备份照常完成(普通路径照旧失败)
+        await sql(url, "create schema solo_a; create table solo_a.t (id int primary key);");
+        const coordinator = new pg.Client({ connectionString: url });
+        await coordinator.connect();
+        try {
+          await coordinator.query("begin isolation level repeatable read read only");
+          const { rows: [{ id }] } = await coordinator.query("select pg_export_snapshot() as id");
+          const mem = memoryStore();
+          const createSnapshot = mem.store.createSnapshot;
+          mem.store.createSnapshot = async (name) => {
+            const writer = await createSnapshot(name);
+            const uploadDump = writer.uploadDump;
+            writer.uploadDump = (body, size) => {
+              const upload = uploadDump(body, size);
+              return { ...upload, done: upload.done.then(() => sql(url, "alter schema solo_a rename to other_b;")) };
+            };
+            return writer;
+          };
+          const modes = [];
+          const manifest = await runBackup({ projectName: "demo", schemas: ["solo_*"], databaseUrl: url },
+            { store: mem.store, incremental: { snapshotId: id, onDumpMode: (mode) => modes.push(mode) } });
+          assert.deepEqual(modes, ["snapshot"]);
+          assert.ok(manifest.database.tables.some((table) => table.schema === "solo_a"), "the snapshot's schema is in the manifest");
+          assert.ok((await restoredListOf(mem.files.get("dump.pgcustom"))).includes("solo_a"));
+        } finally {
+          await coordinator.query("rollback").catch(() => {});
+          await coordinator.end();
+          await sql(url, "drop schema if exists solo_a cascade; drop schema if exists other_b cascade;");
         }
       });
 
