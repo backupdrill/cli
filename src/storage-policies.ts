@@ -372,6 +372,28 @@ function guardedTables(section: Included): string[] {
   return [...new Set([...section.policies.map((p) => p.table), ...["objects", "buckets"].filter((t) => shapes.has(t))])].sort();
 }
 
+/**
+ * 这些 storage 表里哪些已经有行。先锁住(读不挡,写要等到这个事务结束;建规则本来也要在同一事务里锁这张表),
+ * 检查和随后建规则之间不会有人往里写。row_security 关掉:连接用的角色要是受行级安全限制,
+ * 查询直接报错(当没核对成),不会因为规则把行藏起来而误判成空表。表不存在的跳过
+ */
+async function tablesWithRows(client: Client, tables: string[]): Promise<string[]> {
+  await client.query("set local row_security = off");
+  const occupied: string[] = [];
+  for (const table of tables) {
+    const { rows: [{ present }] } = await client.query<{ present: boolean }>(
+      `select pg_catalog.to_regclass(pg_catalog.format('storage.%I', $1::text)) is not null as present`,
+      [table]
+    );
+    if (!present) continue;
+    const name = `storage.${quoteIdent(table)}`;
+    await client.query(`lock table ${name} in share row exclusive mode`);
+    const { rows: [{ any }] } = await client.query<{ any: boolean }>(`select exists (select 1 from ${name}) as any`);
+    if (any) occupied.push(table);
+  }
+  return occupied;
+}
+
 /** 这些 storage 表里,有没有没开行级安全的(没开,规则一条都不起作用) */
 async function tablesWithoutRls(client: Client, tables: string[]): Promise<string[]> {
   if (!tables.length) return [];
@@ -454,6 +476,22 @@ export async function restoreStoragePolicies(
         reason:
           `none were added, because ${describeManualOnly(manual)}. ` +
           `Upload the files and set those columns first, then run the SQL in RECOVERY.md`,
+      };
+    }
+    // 目标的 Storage 表里已经有东西(别人的文件、桶):备份里的规则一建上,就可能把这些原本对 API 角色关着的文件放开。
+    // 在建规则的同一个事务里锁住这些表(挡住并发写入到提交为止)再看,有就一条都不建,也不往里传文件
+    // 规则挂的表之外,文件(objects)和桶(buckets)总要看:放开的是这两张表里的东西
+    const occupied = await tablesWithRows(client, [...new Set([...tables, "objects", "buckets"])].sort());
+    if (occupied.length) {
+      await client.query("rollback");
+      return {
+        restored: false,
+        count,
+        targetMismatch: true,
+        reason:
+          `the target project's ${occupied.map((t) => `storage.${t}`).join(", ")} already ` +
+          `${occupied.length === 1 ? "has" : "have"} data, so none were added: the backup's rules could open up ` +
+          `files that are private there now`,
       };
     }
     await createPolicies(client, section.policies);

@@ -109,6 +109,15 @@ async function recreateStoragePolicies(targetUrl: string, manifest: Manifest, re
   (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
 }
 
+/** 这次不恢复 Storage 文件、所以没建访问规则:快照里记了规则的,提醒一句(以后连同文件一起恢复时会建) */
+function noteStoragePoliciesNotRecreated(manifest: Manifest): void {
+  if (manifest.storagePolicies?.status !== "included") return;
+  log.step(
+    "Storage access rules weren't recreated: this run doesn't restore Storage files into the target, so the target's own " +
+      "rules are left as they are. RECOVERY.md has the SQL to add them."
+  );
+}
+
 export interface RestoreAuthResult {
   /** true:Auth 用户、identities 和数据库在同一个事务里写进了目标 */
   restored: boolean;
@@ -1188,7 +1197,10 @@ export async function runRestore(
       for (const check of verified.checks) {
         (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
       }
-      await recreateStoragePolicies(targetUrl, manifest, result);
+      // Storage 访问规则只在这次真的要恢复 Storage 文件时才建(manifest 里有文件、给了目标 Storage、不是只恢复数据库):
+      // 只恢复数据库时(托管恢复、--database 不带 Storage 目标)不碰目标的 Storage 规则,免得放开目标里本来关着的文件
+      if (!opts.skipStorage && manifest.storage && storageTarget) await recreateStoragePolicies(targetUrl, manifest, result);
+      else noteStoragePoliciesNotRecreated(manifest);
       // 规则是因为出错(断线之类)没建成的:记录停在上一步,修好后 restore --finish 接着建
       if (!result.storagePolicies?.retryable) await markRecordDone?.();
       log.ok(
@@ -1378,6 +1390,11 @@ export async function finishRestore(
     restoreRecords: RestoreRecordStore;
     snapshot?: string;
     store?: SnapshotStore;
+    /**
+     * 这次恢复要不要把 Storage 文件也恢复进目标(CLI 给了目标 Storage 时为 true)。
+     * 不给(托管恢复只做数据库)就不建 Storage 访问规则,和 restore 的 skipStorage 同一个规矩
+     */
+    restoresStorage?: boolean;
   }
 ): Promise<RestoreResult> {
   const targetUrl = opts.targetDatabaseUrl;
@@ -1462,7 +1479,8 @@ export async function finishRestore(
     }
     result.databaseVerified = result.databaseChecks.every((c) => c.pass);
     for (const check of result.databaseChecks) (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
-    await recreateStoragePolicies(targetUrl, manifest, result);
+    if (opts.restoresStorage && manifest.storage) await recreateStoragePolicies(targetUrl, manifest, result);
+    else noteStoragePoliciesNotRecreated(manifest);
     // 访问规则也建过了才记做完:在这之前断了,或规则因为出错没建成,再跑一次 --finish
     // 授权和外键都是幂等的,规则一样的会认出来
     if (!result.storagePolicies?.retryable) await save("done");

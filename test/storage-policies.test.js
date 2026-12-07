@@ -4,6 +4,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import pg from "pg";
 import {
@@ -19,6 +23,7 @@ import {
 } from "../dist/storage-policies.js";
 import { parseManifest } from "../dist/manifest.js";
 import { renderRecoveryDoc } from "../dist/recovery-doc.js";
+import { runRestore } from "../dist/restore.js";
 import { sandboxShimSql } from "../dist/restore-engine.js";
 
 const x = promisify(execFile);
@@ -32,6 +37,8 @@ async function available(cmd, args) {
   }
 }
 const canRun = await available("docker", ["version"]);
+const pgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
+const canRestore = canRun && (await available(pgDump, ["--version"]));
 
 async function startPostgres(ids) {
   const { stdout } = await x("docker", [
@@ -249,6 +256,170 @@ test(
       assert.equal(unreachable.retryable, true, "出错没建成:restore --finish 还能接着建");
       assert.match(unreachable.reason, /^none were added, because /);
     } finally {
+      await Promise.all(ids.map((id) => x("docker", ["rm", "-f", "-v", id]).catch(() => {})));
+    }
+  }
+);
+
+// 目标项目里一个私有文件:RLS 开着、没有规则,API 角色谁都读不到
+const PRIVATE_FILE = `
+  insert into storage.buckets (id, name) values ('private', 'private');
+  insert into storage.objects (bucket_id, name) values ('private', 'contracts/secret.pdf');
+`;
+
+test(
+  "目标的 Storage 里已经有文件或桶:一条规则都不建,不放开目标上原本关着的文件",
+  { skip: canRun ? false : "requires Docker", timeout: 180_000 },
+  async () => {
+    const ids = [];
+    try {
+      const port = await startPostgres(ids);
+      const source = await createDatabase(port, "source", SUPABASE_LIKE + SOURCE_POLICIES);
+      const section = (await readStoragePolicies(source)).section;
+
+      const withFile = await createDatabase(port, "with_file", SUPABASE_LIKE + PRIVATE_FILE);
+      const refused = await restoreStoragePolicies(withFile, section);
+      assert.equal(refused.restored, false);
+      assert.equal(refused.targetMismatch, true, "也不往里传文件");
+      assert.equal(refused.retryable, undefined, "不是出错,restore --finish 再跑也一样");
+      assert.match(refused.reason, /storage\.buckets, storage\.objects already have data, so none were added/);
+      assert.equal((await run(withFile, READ_BACK)).rows.length, 0, "一条都没建");
+      assert.equal(storagePoliciesCheck(refused, "restore").pass, false);
+
+      // 只有桶没有文件:桶上的规则照样会放开它,不建
+      const bucketOnly = await createDatabase(
+        port,
+        "bucket_only",
+        SUPABASE_LIKE + "insert into storage.buckets (id, name) values ('private', 'private');"
+      );
+      assert.match((await restoreStoragePolicies(bucketOnly, section)).reason, /storage\.buckets already has data/);
+      assert.equal((await run(bucketOnly, READ_BACK)).rows.length, 0);
+
+      // 备份里的规则只挂在 buckets 上:文件表照样要看
+      const bucketRules = {
+        ...section,
+        policies: section.policies.filter((p) => p.table === "buckets"),
+        tables: section.tables.filter((t) => t.table === "buckets"),
+      };
+      assert.ok(bucketRules.policies.length > 0);
+      const fileOnly = await createDatabase(
+        port,
+        "file_only",
+        SUPABASE_LIKE + "insert into storage.objects (name) values ('loose.pdf');"
+      );
+      assert.match((await restoreStoragePolicies(fileOnly, bucketRules)).reason, /storage\.objects already has data/);
+      assert.equal((await run(fileOnly, READ_BACK)).rows.length, 0);
+
+      // 连接用的角色受行级安全限制、看不到行:不当成空表,当没核对成,一条不建
+      const rlsBound = await createDatabase(
+        port,
+        "rls_bound",
+        SUPABASE_LIKE +
+          PRIVATE_FILE +
+          `do $r$ begin
+             if not exists (select 1 from pg_roles where rolname = 'restorer') then create role restorer login password 'pw'; end if;
+           end $r$;
+           grant usage on schema storage to restorer;
+           grant select, update on storage.objects, storage.buckets to restorer;`
+      );
+      const blind = await restoreStoragePolicies(rlsBound.replace("postgres:pw@", "restorer:pw@"), section);
+      assert.equal(blind.restored, false);
+      assert.equal(blind.retryable, true);
+      assert.match(blind.reason, /row-level security/);
+      assert.equal((await run(rlsBound, READ_BACK)).rows.length, 0);
+
+      // 空的新项目照常建(对照)
+      const fresh = await createDatabase(port, "fresh", SUPABASE_LIKE);
+      assert.deepEqual(await restoreStoragePolicies(fresh, section), { restored: true, count: 5 });
+    } finally {
+      await Promise.all(ids.map((id) => x("docker", ["rm", "-f", "-v", id]).catch(() => {})));
+    }
+  }
+);
+
+test(
+  "只恢复数据库(托管恢复的 skipStorage、快照里没有文件)时不建 Storage 规则,目标的规则原样不动",
+  { skip: canRestore ? false : "requires Docker + pg_dump", timeout: 300_000 },
+  async () => {
+    const ids = [];
+    const work = mkdtempSync(join(tmpdir(), "bd-policies-dbonly-"));
+    try {
+      const port = await startPostgres(ids);
+      const source = await createDatabase(
+        port,
+        "source",
+        SUPABASE_LIKE +
+          SOURCE_POLICIES +
+          `create table public.notes (id int primary key, body text);
+           insert into public.notes select g, 'n' || g from generate_series(1, 5) g;`
+      );
+      const section = (await readStoragePolicies(source)).section;
+      const dumpPath = join(work, "dump.pgcustom");
+      await x(pgDump, ["--format=custom", "--no-owner", "--no-privileges", "--schema=public", "--dbname", source, "-f", dumpPath]);
+      const buf = readFileSync(dumpPath);
+      const withFiles = baseManifest({
+        projectName: "policies",
+        database: {
+          serverVersion: "17.6",
+          pgDumpVersion: (await x(pgDump, ["--version"])).stdout.trim(),
+          schemas: ["public"],
+          tableCount: 1,
+          estimatedRowTotal: 5,
+          tables: [{ schema: "public", name: "notes", estimatedRows: 5 }],
+          grants: [],
+        },
+        dump: {
+          key: "backupdrill/policies/snap/dump.pgcustom",
+          format: "custom",
+          bytes: buf.length,
+          sha256: createHash("sha256").update(buf).digest("hex"),
+        },
+        storage: { fileCount: 1, totalBytes: 3, files: [{ bucket: "docs", key: "a/readme.txt", bytes: 3, sha256: "0".repeat(64) }] },
+        storagePolicies: section,
+      });
+      const noFiles = { ...withFiles, storage: null };
+      const localStore = (manifest) => ({
+        createSnapshot: async () => {
+          throw new Error("read-only test store");
+        },
+        openSnapshot: async () => ({
+          name: "snap",
+          readManifest: async () => JSON.stringify(manifest),
+          downloadDump: async (_m, dest) => {
+            copyFileSync(dumpPath, dest);
+            return { bytes: buf.length, sha256: manifest.dump.sha256 };
+          },
+          storageFiles: () => null,
+        }),
+      });
+      const config = { databaseUrl: source, projectName: "policies", schemas: ["public"], storage: { bucket: "unused" } };
+      // 目标:同形的空项目(public 里没东西,过得了空目标门;storage 表空着,旧版本会在这里把规则建上)。
+      // localhost 而不是 127.0.0.1:同源阻断按主机+用户比
+      const emptyProject = SUPABASE_LIKE.replace(/\n\s*create function public\.is_admin\(\)[^\n]*\n/, "\n");
+      assert.ok(!emptyProject.includes("public.is_admin"));
+      const target = async (name) => (await createDatabase(port, name, emptyProject)).replace("127.0.0.1", "localhost");
+
+      // 托管恢复:快照里有文件,但只恢复数据库
+      const hostedTarget = await target("hosted_target");
+      const hosted = await runRestore(config, {
+        store: localStore(withFiles),
+        targetDatabaseUrl: hostedTarget,
+        confirmTarget: "localhost",
+        skipStorage: true,
+      });
+      assert.equal(hosted.restoredToDatabase, true);
+      assert.equal(hosted.databaseVerified, true);
+      assert.equal(hosted.storagePolicies, undefined, "没碰 Storage 规则");
+      assert.equal((await run(hostedTarget, READ_BACK)).rows.length, 0, "目标上一条规则都没加");
+
+      // 快照里本来就没有文件:这次没有 Storage 要恢复,同样不建
+      const plainTarget = await target("plain_target");
+      const plain = await runRestore(config, { store: localStore(noFiles), targetDatabaseUrl: plainTarget, confirmTarget: "localhost" });
+      assert.equal(plain.restoredToDatabase, true);
+      assert.equal(plain.storagePolicies, undefined);
+      assert.equal((await run(plainTarget, READ_BACK)).rows.length, 0);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", "-v", id]).catch(() => {})));
     }
   }
