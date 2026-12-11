@@ -781,6 +781,47 @@ function materializedViewsSql(existing: number[]): string {
   ) select coalesce(json_agg(json_build_object('schema', schema, 'name', name) order by n, oid), '[]') from ordered`;
 }
 
+/**
+ * replayChain 在连库、下载之前做的全部检查(目标、选项、计划和目录能不能回放)。导出给恢复的 dry run:
+ * 预检通过就意味着回放不会因为这些原因一上来就拒绝
+ */
+export function checkReplayable(opts: Pick<Parameters<typeof replayChain>[0],
+  "target" | "reconcile" | "auth" | "onTransactionId" | "grantsSql" | "databaseUrl" | "database" | "targetCatalog" | "plan">,
+): { real: boolean; byteaOutput: ReturnType<typeof sourceByteaOutput>; catalog: Map<number, CatalogTable> } {
+  if (opts.target !== "sandbox" && opts.target !== "real") {
+    throw new Error("incremental replay needs an explicit target: \"sandbox\" (a drill sandbox) or \"real\" (an empty restore target)");
+  }
+  const real = opts.target === "real";
+  // 恢复目标是灾难现场要用的库:没对过账的数据不能提交进去(PRD §3.7 真实目标提交前对账)
+  if (real && opts.reconcile === undefined) throw new Error("replaying into a real target needs reconcile: the point's digests are checked before anything is committed");
+  if (!real && (opts.auth !== undefined || opts.onTransactionId !== undefined)) {
+    throw new Error("auth and onTransactionId are only for a real restore target");
+  }
+  if (opts.auth !== undefined) validateReplayAuth(opts.auth);
+  // 连接串里的 host / dbname / user / options 之类不能把回放带到调用方核对过的目标以外
+  assertNoHostOverride(opts.databaseUrl);
+  // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
+  const { database, reconcile } = opts;
+  validateReplayDatabase(database);
+  if (opts.grantsSql !== undefined && (!real || typeof opts.grantsSql !== "string" || !opts.grantsSql)) {
+    throw new Error("grantsSql is only for a real restore target and must be the SQL from recoveryGrantsSql");
+  }
+  const byteaOutput = sourceByteaOutput(opts.targetCatalog.sessionSettings);
+  const catalog = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
+  if (reconcile !== undefined) validateReconcile(reconcile, catalog);
+  for (const { oid, replay } of opts.plan.tables) {
+    const table = catalog.get(oid);
+    if (!table) throw new Error(`OID ${oid} is missing from the target catalog`);
+    if (!replay.length) continue;
+    if (!table.pkColumns?.length || !table.bucketing || table.pkHasGenerated) {
+      throw new Error(`rows replay for ${qualified(table.schema, table.name)} requires a non-generated primary key and bucketing`);
+    }
+    // 大字段按列哈希拆出去的点(.big)还没有回放实现,不能装作读过
+    if (replay.some(({ big }) => big)) throw new Error("points with column-hash (.big) files are not supported by this replay");
+  }
+  return { real, byteaOutput, catalog };
+}
+
 export async function replayChain(opts: {
   plan: RestorePlan;
   targetCatalog: Catalog;
@@ -810,6 +851,11 @@ export async function replayChain(opts: {
    * 抛错就不提交,整笔回滚
    */
   onTransactionId?: (xid: string, identity: TargetIdentity) => Promise<void> | void;
+  /**
+   * 只用于 real:recoveryGrantsSql 生成的授权 SQL(先收走 API 角色在恢复对象上的全部权限,再按 manifest 补回)。
+   * 对账通过后、COMMIT 之前在同一个事务里执行:提交那一刻权限就是源库的样子,不留"数据在、目标默认授权还开着"的空档
+   */
+  grantsSql?: string;
   /** 调用方的截止或取消:触发时结束 psql,服务器回滚整笔事务(工件里的 SQL 可以先把 statement_timeout 关掉) */
   signal?: AbortSignal;
 }): Promise<{
@@ -824,34 +870,8 @@ export async function replayChain(opts: {
   /** 提供 reconcile 且对账通过时为 true */
   reconciled: boolean;
 }> {
-  if (opts.target !== "sandbox" && opts.target !== "real") {
-    throw new Error("incremental replay needs an explicit target: \"sandbox\" (a drill sandbox) or \"real\" (an empty restore target)");
-  }
-  const real = opts.target === "real";
-  // 恢复目标是灾难现场要用的库:没对过账的数据不能提交进去(PRD §3.7 真实目标提交前对账)
-  if (real && opts.reconcile === undefined) throw new Error("replaying into a real target needs reconcile: the point's digests are checked before anything is committed");
-  if (!real && (opts.auth !== undefined || opts.onTransactionId !== undefined)) {
-    throw new Error("auth and onTransactionId are only for a real restore target");
-  }
-  if (opts.auth !== undefined) validateReplayAuth(opts.auth);
-  // 连接串里的 host / dbname / user / options 之类不能把回放带到调用方核对过的目标以外
-  assertNoHostOverride(opts.databaseUrl);
-  // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
+  const { real, byteaOutput, catalog } = checkReplayable(opts);
   const { database, reconcile } = opts;
-  validateReplayDatabase(database);
-  const byteaOutput = sourceByteaOutput(opts.targetCatalog.sessionSettings);
-  const catalog = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
-  if (reconcile !== undefined) validateReconcile(reconcile, catalog);
-  for (const { oid, replay } of opts.plan.tables) {
-    const table = catalog.get(oid);
-    if (!table) throw new Error(`OID ${oid} is missing from the target catalog`);
-    if (!replay.length) continue;
-    if (!table.pkColumns?.length || !table.bucketing || table.pkHasGenerated) {
-      throw new Error(`rows replay for ${qualified(table.schema, table.name)} requires a non-generated primary key and bucketing`);
-    }
-    // 大字段按列哈希拆出去的点(.big)还没有回放实现,不能装作读过
-    if (replay.some(({ big }) => big)) throw new Error("points with column-hash (.big) files are not supported by this replay");
-  }
   opts.signal?.throwIfAborted();
   const dir = await mkdtemp(join(tmpdir(), "backupdrill-replay-"));
   const cleanup = () => rm(dir, { recursive: true, force: true });
@@ -1011,7 +1031,10 @@ export async function replayChain(opts: {
         // (角色或库设了非零值时,正常的长回放会被中途杀掉);调用方的截止由它自己结束会话
         await send("SET statement_timeout = 0;\n" +
           "SELECT pg_catalog.set_config('transaction_timeout', '0', false) WHERE pg_catalog.current_setting('server_version_num')::int >= 170000;\n" +
-          "BEGIN;\nSET LOCAL search_path = pg_catalog;\nSET client_encoding = 'UTF8';\n" +
+          // 真实目标和全量恢复一样显式 READ COMMITTED:目标默认是 REPEATABLE READ 时,等锁的事务会沿用加锁前的快照,
+          // 锁里重查看不到上一笔恢复刚提交的对象
+          (real ? "BEGIN ISOLATION LEVEL READ COMMITTED;\n" : "BEGIN;\n") +
+          "SET LOCAL search_path = pg_catalog;\nSET client_encoding = 'UTF8';\n" +
           // 真实目标:和全量恢复(auth-restore.ts)同一把互斥锁,两次恢复写同一个目标时后一个排队;等锁最多 60 秒
           (real ? `SET LOCAL lock_timeout = '60s';\nSELECT pg_catalog.pg_advisory_xact_lock(${RESTORE_LOCK_KEY}::pg_catalog.int8);\n` : "") +
           // 这张临时表的 OID 是开事务这一刻分配的:之后本事务建的序列 OID 都比它大,此前分配的(包括别的事务建了还没提交的)都比它小
@@ -1382,6 +1405,7 @@ END $bd$;
       }
 
       if (opts.commit) {
+        if (opts.grantsSql) await step("setting the API grants as they were at backup time", () => send(`${opts.grantsSql}\n`));
         xid = await step("reading the replay transaction ID", () => query("select pg_current_xact_id()"));
         const committing = xid;
         if (opts.onTransactionId) {

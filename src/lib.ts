@@ -100,7 +100,7 @@ export { deleteBucketSql } from "./incr/bucket-sql.js";
 export { replayChain } from "./incr/replay.js";
 export type { ReplayAuth, ReplayDatabase, ReplayInputs } from "./incr/replay.js";
 // 恢复一个增量点到空的目标库(CLI restore 和托管恢复共用;结果和 runRestore 只恢复数据库时同一个形状)
-export { restoreIncrementalPoint, finishIncrementalPoint, isIncrementalManifestText } from "./incr/restore-point.js";
+export { restoreIncrementalPoint, isIncrementalManifestText } from "./incr/restore-point.js";
 export type { IncrementalRestoreOptions, IncrementalPointRef } from "./incr/restore-point.js";
 export { s3ChainObjects } from "./incr/chain-objects.js";
 export type { ChainObjects } from "./incr/chain-objects.js";

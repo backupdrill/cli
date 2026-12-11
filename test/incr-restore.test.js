@@ -320,6 +320,8 @@ test("Docker: CLI restore 和库函数把增量点恢复到空库;对账不符�
 
     await t.test("CLI 恢复最新的点(带本点的 Auth 用户),逐表和源库一样;授权、外键、CHECK、触发器都在", async () => {
       const target = await freshTarget();
+      // 目标默认 REPEATABLE READ 也照常:恢复事务自己写明 READ COMMITTED
+      await sql(admin, `alter database target${n} set default_transaction_isolation = 'repeatable read'`);
       const dry = await restoreCli(p3.name, target, ["--dry-run"]);
       assert.equal(dry.code, 0, dry.stderr);
       assert.match(dry.stderr, /dry run passed/);
@@ -358,12 +360,29 @@ test("Docker: CLI restore 和库函数把增量点恢复到空库;对账不符�
       assert.deepEqual(result.databaseChecks.map((check) => [check.name, check.pass]), [["restore point reconciled", true], ["API grants", true]]);
       assert.deepEqual(await fingerprint(target), prints.get(p1.name));
 
-      // --skip-auth:profiles 的外键指向不在目标上的用户,和全量恢复一样不提交,说清原因
+      // --skip-auth:不下载 auth.dump(这里把它从桶里拿掉了也不影响);profiles 的外键指向不在目标上的用户,
+      // 和全量恢复一样不提交,说清原因
       const empty = await freshTarget();
-      await assert.rejects(restoreIncrementalPoint({
-        objects, location: { prefix, project }, point: { name: p2.name }, targetDatabaseUrl: empty, confirmTarget: "127.0.0.1", skipAuth: true,
-      }), /violates foreign key constraint.*rolled back.*such as Supabase Auth users/s);
+      const authBody = fake.objects.get(authDump.key);
+      fake.objects.delete(authDump.key);
+      try {
+        await assert.rejects(restoreIncrementalPoint({
+          objects, location: { prefix, project }, point: { name: p3.name }, targetDatabaseUrl: empty, confirmTarget: "127.0.0.1", skipAuth: true,
+        }), /violates foreign key constraint.*rolled back.*such as Supabase Auth users/s);
+      } finally {
+        fake.objects.set(authDump.key, authBody);
+      }
       assert.equal(await publicTables(empty), 0);
+
+      // 只读这个项目目录里的点:别的项目的键、暂存区里没给 sha256 的点,读之前就拒绝
+      await assert.rejects(restoreIncrementalPoint({
+        objects, location: { prefix, project }, point: { manifestKey: `${prefix}/other/${p2.name}/manifest.json`, manifestSha256: null },
+        targetDatabaseUrl: empty, confirmTarget: "127.0.0.1",
+      }), /isn't a restore point of project demo/);
+      await assert.rejects(restoreIncrementalPoint({
+        objects, location: { prefix, project }, point: { manifestKey: `${root}/.incr/staging/${p2.name}-x/${p2.name}/manifest.json`, manifestSha256: null },
+        targetDatabaseUrl: empty, confirmTarget: "127.0.0.1",
+      }), /staged point: restoring it needs the checksum/);
 
       // 记下的 sha256 对不上就不恢复;没确认目标就不写
       await assert.rejects(restoreIncrementalPoint({
@@ -373,11 +392,11 @@ test("Docker: CLI restore 和库函数把增量点恢复到空库;对账不符�
       await assert.rejects(restoreIncrementalPoint({
         objects, location: { prefix, project }, point: { name: p2.name }, targetDatabaseUrl: empty, confirmTarget: "elsewhere",
       }), /confirm by re-running with --confirm-target 127\.0\.0\.1/);
-      // 链绑定的命名空间不是调用方配置的项目:规划拒绝
+      // 调用方配置的是别的项目:这个项目的点一个都不读
       await assert.rejects(restoreIncrementalPoint({
         objects, location: { prefix, project: "other" }, point: { manifestKey: p2.manifestKey, manifestSha256: p2.manifestSha256 },
         targetDatabaseUrl: empty, confirmTarget: "127.0.0.1",
-      }), /can't be restored/);
+      }), /isn't a restore point of project other/);
       assert.equal(await publicTables(empty), 0);
     });
 
@@ -424,7 +443,8 @@ test("Docker: CLI restore 和库函数把增量点恢复到空库;对账不符�
   }
 });
 
-test("v3 manifest 才算增量点;基线和旧快照照旧走全量路径", () => {
+test("v3 manifest 才算增量点;基线和旧快照照旧走全量路径;--finish 的内部实现不从包入口导出", async () => {
+  assert.equal((await import("../dist/lib.js")).finishIncrementalPoint, undefined);
   assert.equal(isIncrementalManifestText(JSON.stringify({ schemaVersion: 3, kind: "incremental" })), true);
   assert.equal(isIncrementalManifestText(JSON.stringify({ schemaVersion: 2, kind: "incremental" })), false);
   assert.equal(isIncrementalManifestText(JSON.stringify({ schemaVersion: 2 })), false);

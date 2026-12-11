@@ -17,7 +17,7 @@ import { gunzipSync } from "node:zlib";
 import type { AuthSection, Manifest } from "../manifest.js";
 import { assertGrantedObjects } from "../manifest.js";
 import type { GrantedObject } from "../grants.js";
-import { grantsCheck } from "../grants.js";
+import { grantsCheck, recoveryGrantsSql } from "../grants.js";
 import {
   authRestoreNotes,
   authRestorePreflight,
@@ -40,8 +40,9 @@ import type { RestoreAuthResult, RestoreResult } from "../restore.js";
 import { log } from "../log.js";
 import { schemaNamesText } from "../schema-patterns.js";
 import { manifestVersionOf, parseCatalog, parseDigests, parseIncrementalManifest, parsePointStatus, type Catalog, type IncrementalManifest } from "./format.js";
-import { ChainRefusal, planRestore, type ChainSource, type RestorePlan } from "./plan.js";
-import { replayChain } from "./replay.js";
+import { ChainRefusal, locatePoint, planRestore, type ChainSource, type RestorePlan } from "./plan.js";
+import { checkReplayable, replayChain } from "./replay.js";
+import { sameDatabaseTarget } from "../restore.js";
 import { MAX_CATALOG_BYTES, MAX_DIGESTS_BYTES, MAX_TEXT_BYTES, type ChainObjects } from "./chain-objects.js";
 
 /** manifest 原文是不是增量点(v3)。全量快照和基线是 v2(及更早),照旧走 runRestore 的全量路径 */
@@ -123,20 +124,27 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
   const manifestKey = "name" in opts.point ? `${projectRoot}/${opts.point.name}/manifest.json` : opts.point.manifestKey;
   const expectedSha = "name" in opts.point ? null : opts.point.manifestSha256;
 
+  // 读之前先核对:键必须是这个项目目录里一个点的 manifest(和规划器同一个判定),不借调用方的凭据读别处的对象;
+  // 暂存区里的点还没发布,只认提交时记下的 sha256
+  const located = locatePoint(manifestKey, projectRoot);
+  if (!located) throw new Error(`${manifestKey} isn't a restore point of project ${opts.location.project}; refusing to read it`);
+  if (located.staged && expectedSha === null) {
+    throw new Error(`${manifestKey} is a staged point: restoring it needs the checksum recorded when it was committed`);
+  }
+  const pointName = located.name;
   // 目标 manifest 只读一次:之后规划按这份的 sha256 绑定,桶里的文件中途被换掉,规划会对不上
-  const manifestText = opts.manifestText ?? (await opts.objects.readText(manifestKey, MAX_TEXT_BYTES));
+  const manifestText = opts.manifestText ?? (await opts.objects.readText(manifestKey, MAX_TEXT_BYTES, opts.signal));
   const manifestSha = sha256Of(manifestText);
   if (expectedSha !== null && manifestSha !== expectedSha) {
     throw new Error(`${manifestKey} doesn't match the checksum recorded when it was committed; refusing to restore it`);
   }
   const manifest = parseIncrementalManifest(manifestText);
-  const pointName = manifestKey.split("/").at(-2)!;
   const baseName = manifest.chain.base.name;
   const sourceRef = manifest.chain.source.projectRef;
 
   // 同源阻断:恢复绝不写回备份的源库(和全量恢复同一条规则)
   const targetRef = projectRefOf(targetUrl);
-  if ((targetRef !== null && targetRef === sourceRef) || (opts.sourceDatabaseUrl && sameTarget(opts.sourceDatabaseUrl, targetUrl))) {
+  if ((targetRef !== null && targetRef === sourceRef) || (opts.sourceDatabaseUrl && sameDatabaseTarget(opts.sourceDatabaseUrl, targetUrl))) {
     throw new Error(
       `target project "${targetRef ?? describeTarget(targetUrl)}" is the backup SOURCE — restoring onto the source is blocked. ` +
         "Point the restore at a fresh Supabase project."
@@ -181,20 +189,22 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
         throw new Error(`${ref.key} couldn't be unpacked: ${(error as Error).message}`);
       }
     };
+    // 按键和 sha256 一起缓存:同一个键被两处引用却记着不同的 sha256,第二处照样下载核对(核对时报出来)
     const catalogs = new Map<string, Promise<Catalog>>();
     const catalogOf = (ref: { key: string; sha256: string }) => {
-      let catalog = catalogs.get(ref.key);
+      const cacheKey = `${ref.sha256}\0${ref.key}`;
+      let catalog = catalogs.get(cacheKey);
       if (!catalog) {
         catalog = gunzipped(ref, MAX_CATALOG_BYTES).then(parseCatalog);
-        catalogs.set(ref.key, catalog);
+        catalogs.set(cacheKey, catalog);
       }
       return catalog;
     };
     const source: ChainSource = {
-      readManifestText: (key) => (key === manifestKey ? Promise.resolve(manifestText) : opts.objects.readText(key, MAX_TEXT_BYTES)),
+      readManifestText: (key) => (key === manifestKey ? Promise.resolve(manifestText) : opts.objects.readText(key, MAX_TEXT_BYTES, opts.signal)),
       async readStatus(key) {
         try {
-          return parsePointStatus(await opts.objects.readText(key, MAX_TEXT_BYTES));
+          return parsePointStatus(await opts.objects.readText(key, MAX_TEXT_BYTES, opts.signal));
         } catch (error) {
           if ((error as { name?: string }).name === "NotFound") return null;
           throw error;
@@ -259,13 +269,25 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
     if (psqlIssue) block(`restoring an incremental point needs psql: ${psqlIssue}`);
     if (blockers.length) throw blockerError(blockers, !!opts.dryRun);
 
-    // 全部依赖下载并核对 sha256:dry-run 也做,预检要回答"这条链能不能用"
-    log.step(`Downloading ${plan.dependencies.length} file(s) of the chain and checking their checksums…`);
-    for (const ref of plan.dependencies) await localPath(ref);
-    const digests = parseDigests(await gunzipped(manifest.chain.meta.digests, MAX_DIGESTS_BYTES));
-    log.ok(`chain files: all ${plan.dependencies.length} match their checksums`);
-
+    // 回放在连库之前就会拒绝的情形(带 .big 的点、目录和计划对不上……):dry run 也要报出来
     const authSection = authSectionOf(manifest);
+    const restoreAuth = !!authSection && !opts.skipAuth;
+    // 摘要很小,先下:静态检查要拿它核对每张表(基线这类大文件在检查通过之后才下)
+    const digests = parseDigests(await gunzipped(manifest.chain.meta.digests, MAX_DIGESTS_BYTES));
+    try {
+      checkReplayable({
+        target: "real", plan, targetCatalog: catalog, reconcile: digests, databaseUrl: targetUrl,
+        database: { schemas: manifest.database.schemas, extensions: manifest.database.extensions },
+      });
+    } catch (error) {
+      throw blockerError([`this restore point can't be replayed: ${(error as Error).message}`], !!opts.dryRun);
+    }
+    // 全部依赖下载并核对 sha256:dry-run 也做,预检要回答"这条链能不能用"。--skip-auth 时不下载 auth.dump,
+    // 它坏了、丢了也不挡数据库的恢复
+    const needed = plan.dependencies.filter((ref) => restoreAuth || ref.key !== authSection?.dump?.key);
+    log.step(`Downloading ${needed.length} file(s) of the chain and checking their checksums…`);
+    for (const ref of needed) await localPath(ref);
+    log.ok(`chain files: all ${needed.length} match their checksums`);
     let archive: AuthArchive | undefined;
     let authResult: RestoreAuthResult | undefined;
     if (authSection && opts.skipAuth) {
@@ -316,6 +338,8 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
         target: "real",
         database: { schemas: manifest.database.schemas, extensions: manifest.database.extensions },
         reconcile: digests,
+        // 授权在同一个事务里按 manifest 设好再提交;提交后 afterCommit 再按同一份核对一遍
+        grantsSql: recoveryGrantsSql({ schemas: manifest.database.schemas, grants }),
         ...(archive && authSection ? { auth: { archive, rows: authSection.rows! } } : {}),
         // 写 COMMIT 之前先记下来;记不下就不提交(抛错 → 回滚)
         onTransactionId: async (xid, identity) => {
@@ -442,11 +466,7 @@ export async function finishIncrementalPoint(opts: {
     databaseVerified: checks.every((check) => check.pass),
     storageFilesWritten: 0,
   };
-  const auth = authSectionOf(manifest);
-  if (auth?.rows) {
-    const { notes, manual } = authRestoreNotes(auth, manifest.database.schemas);
-    result.auth = { restored: true, users: auth.rows.users, identities: auth.rows.identities, notes, manual };
-  }
+  // Auth 用户在恢复事务里就写完了;这里只补授权,不重复报告(恢复时可能用了 --skip-auth,manifest 看不出来)
   return result;
 }
 
@@ -460,20 +480,6 @@ function grantsOf(manifest: IncrementalManifest): GrantedObject[] {
   const grants = manifest.database.grants as GrantedObject[];
   assertGrantedObjects(grants);
   return grants;
-}
-
-function sameTarget(a: string, b: string): boolean {
-  const refA = projectRefOf(a);
-  const refB = projectRefOf(b);
-  if (refA !== null && refB !== null) return refA === refB;
-  try {
-    const ua = new URL(a);
-    const ub = new URL(b);
-    return ua.hostname.toLowerCase() === ub.hostname.toLowerCase() && (ua.port || "5432") === (ub.port || "5432") &&
-      decodeURIComponent(ua.username) === decodeURIComponent(ub.username) && ua.pathname === ub.pathname;
-  } catch {
-    return false;
-  }
 }
 
 /** 和全量恢复同一道确认:用户亲手打一遍目标的项目 ref(非 Supabase 目标是主机名) */

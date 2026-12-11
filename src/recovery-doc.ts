@@ -7,7 +7,8 @@
 //  - 诚实边界:未覆盖项(Auth/秘密值/Edge Functions/平台配置)必须写明,
 //    不把部分恢复表述成完整项目恢复(PRD §2.2 禁用表述)。
 import type { Manifest } from "./manifest.js";
-import type { IncrementalManifest } from "./incr/format.js";
+import type { Catalog, IncrementalManifest } from "./incr/format.js";
+import { reconcileSql } from "./incr/replay.js";
 import { recoveryGrantsSql } from "./grants.js";
 import { manualOnlyReason, recoveryStoragePoliciesSql } from "./storage-policies.js";
 import { plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
@@ -924,7 +925,12 @@ export const MIN_INCREMENTAL_RESTORE_CLI = "2.17.0";
  * (基线目录里有它自己的 RECOVERY.md)。手工回放按 §3.7 的顺序写出步骤和每一步用到的文件。
  * 和 renderRecoveryDoc 一样零秘密:只收对象键、桶名、端点这类坐标
  */
-export function renderIncrementalRecoveryDoc(manifest: IncrementalManifest, ctx: RecoveryDocContext): string {
+export function renderIncrementalRecoveryDoc(
+  manifest: IncrementalManifest,
+  ctx: RecoveryDocContext,
+  /** 这个点的目录(写端刚写的 catalog.json.gz 解析结果):给了就列出每张表的核对查询 */
+  catalog?: Pick<Catalog, "tables">
+): string {
   const chain = manifest.chain;
   const baseDir = chain.base.manifestKey.replace(/\/manifest\.json$/, "");
   const pointDir = `${ctx.prefix}/${ctx.projectName}/${ctx.snapshot}`;
@@ -948,6 +954,16 @@ export function renderIncrementalRecoveryDoc(manifest: IncrementalManifest, ctx:
     "  --database \\",
     "  --confirm-target <target-ref>",
   ].join("\n");
+  // 有目录时给出每张表的核对查询(和 CLI 提交前在事务里跑的是同一句);没有目录只给写法
+  const keyed = catalog?.tables.filter((table) => table.pkColumns?.length && table.bucketing) ?? [];
+  const checkQueries = keyed.length
+    ? "\n\n" + keyed.map((table) => {
+        const query = reconcileSql(table);
+        const fence = "`".repeat(Math.max(3, ...[...query.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+        return `   Table OID ${table.oid}, ${markdownCode(`${table.schema}.${table.name}`)}:\n\n${fence}sql\n${query};\n${fence}`;
+      }).join("\n\n")
+    : "\n   The query per table: `select <bucket of t>, count(*), sum(hashtextextended(row(<pk columns>)::text, 1)::numeric), " +
+      "sum(hashtextextended(row(<pk columns>)::text, 3)::numeric) from only <table> t group by 1`.";
   const fullTables = manifest.tables.filter((t) => t.mode === "full").length;
   const rowsTables = manifest.tables.length - fullTables;
 
@@ -1010,37 +1026,46 @@ restorable; use an earlier point or the baseline.
 
 ## Replaying by hand
 
-You need \`psql\`, \`pg_restore\` and \`gunzip\` for the source's PostgreSQL major
-version, and the files listed in each point's \`manifest.json\` (every entry has its
-\`key\` and \`sha256\`; check each with \`shasum -a 256\` before using it). The CLI does
-exactly these steps; doing them by hand is slow and easy to get wrong, so prefer it.
+The CLI does exactly the steps below; doing them by hand is slow and easy to get
+wrong, so prefer it. You need \`psql\`, \`pg_restore\` and \`gunzip\` for the source's
+PostgreSQL major version. Every file is listed in a point's \`manifest.json\` with its
+\`key\` and \`sha256\`: download it and check it with \`shasum -a 256\` before using it.
 
-Run everything in **one** \`psql\` session that starts with \`BEGIN\` and ends with a
-\`COMMIT\` you type yourself once the check in step 7 passes:
+**First, outside the database**, turn the archives into plain SQL files:
+
+\`\`\`bash
+pg_restore -l schema.pgcustom > schema.list            # this point's ${chain.meta.schema.key.replace(/[\r\n]/g, " ")}
+pg_restore --no-owner --no-privileges --section=pre-data -f pre-data.sql schema.pgcustom
+pg_restore --no-owner --no-privileges --section=post-data -f post-data.sql schema.pgcustom
+gunzip -k *.copy.gz                                     # the full / rows / pk files you downloaded
+\`\`\`
+
+**Then, in one \`psql\` session** connected to the empty target, run everything
+between \`BEGIN\` and a \`COMMIT\` you type yourself once step 7 passes. Nothing is
+visible to anyone else until then, and \`ROLLBACK\` (or closing \`psql\`) undoes all of it:
 
 1. **Chain.** From this point, follow \`chain.parent.manifestKey\` in each
-   \`manifest.json\` back to the baseline (\`${chain.base.manifestKey}\`). Each parent's
+   \`manifest.json\` back to the baseline (${markdownCode(chain.base.manifestKey)}). Each parent's
    \`manifest.json\` must hash to the \`chain.parent.manifestSha256\` written in the
-   point after it.
-2. **Tables.** \`gunzip\` this point's schema archive
-   (\`${chain.meta.schema.key}\`) and run its pre-data section
-   (\`pg_restore --section=pre-data -f - <file> | psql ...\`), then only the
-   \`PRIMARY KEY\` constraints from its post-data section. Set the CHECK
-   constraints aside (drop them; you add them back in step 6).
+   point after it. Don't use a point whose \`.incr/status/<point>.json\` says it failed.
+2. **Tables.** \`BEGIN;\` then \`\\i pre-data.sql\`. Drop the CHECK constraints it
+   created on the restored tables (you add them back in step 6), and add only the
+   \`PRIMARY KEY\` constraints from \`post-data.sql\`.
 3. **Starting copy of each table.** For each table in this point's \`tables\`, walk
    back to the newest point where it has a \`full\` file, or to the baseline. A
-   \`full\` file is a gzip'd \`COPY ... FROM stdin\` body with the columns in
-   \`full.columns\`. From the baseline, take the table's \`TABLE DATA\` entry from
-   \`${baseDir}/dump.pgcustom\` (\`pg_restore -a -L <list with that one entry> -f -\`).
+   \`full\` file is a \`COPY\` body: \`\\copy <table> (<full.columns>) from '<file>'\`.
+   From the baseline, write the table's data out first
+   (\`pg_restore -a -t <table> -f <table>.sql ${baseDir}/dump.pgcustom\`, outside the
+   session) and \`\\i\` it.
 4. **Changes, oldest first.** For every later point that lists the table as
-   \`rows\`:
+   \`rows\` (the bucket of a row is computed the same way as in step 7):
 
 \`\`\`sql
 create temp table _bd_rows as select <rows.columns> from only <table> with no data;
-\\copy _bd_rows (<rows.columns>) from '<the gunzipped rows file>'
+\\copy _bd_rows (<rows.columns>) from '<rows file>'
 delete from only <table> t using _bd_rows d where (t.<pk>) = (d.<pk>);
 create temp table _bd_keep (b bigint, <pk columns>);
-\\copy _bd_keep from '<the gunzipped pk file>'
+\\copy _bd_keep from '<pk file>'
 delete from only <table> t
  where <bucket of t> = any ('{<pk.buckets>}'::bigint[])
    and not exists (select 1 from _bd_keep k where (k.<pk>) = (t.<pk>));
@@ -1048,19 +1073,26 @@ insert into <table> (<rows.columns>) overriding system value select <rows.column
 drop table _bd_rows; drop table _bd_keep;
 \`\`\`
 
-5. **The rest of the structure.** The remaining post-data of the schema archive:
-   indexes, unique constraints, triggers, policies, foreign keys.
-6. **CHECK constraints**, then the sequence values from \`${manifest.sequences.key}\`
-   (each line sets one sequence), then the grants for \`anon\`, \`authenticated\` and
-   \`service_role\` as recorded in \`database.grants\` of this \`manifest.json\`.${
+5. **The rest of the structure.** The rest of \`post-data.sql\`: indexes, unique
+   constraints, triggers, policies, foreign keys.
+6. **CHECK constraints** you dropped in step 2, then the sequence values from
+   ${markdownCode(manifest.sequences.key)} (each line sets one sequence), then the grants for
+   \`anon\`, \`authenticated\` and \`service_role\` recorded in \`database.grants\` of this
+   \`manifest.json\`.${
      authIncluded
        ? `
-   Copy \`auth.users\` and \`auth.identities\` from \`${auth!.dump!.key}\`
-   (\`pg_restore -a\`), users first.`
+   Copy \`auth.users\` and then \`auth.identities\` from ${markdownCode(auth!.dump!.key)}
+   (\`pg_restore -a -t users -t identities -n auth -f auth.sql auth.dump\` outside the
+   session, then \`\\i auth.sql\`).`
        : ""
    }
-7. **Compare before you commit.** For each table, count its rows and compare with
-   the counts in \`${chain.meta.digests.key}\` (gzip'd JSON). If any table differs,
-   type \`ROLLBACK\`, not \`COMMIT\`.
+7. **Compare before you commit.** \`gunzip\` ${markdownCode(chain.meta.digests.key)}: for each
+   table with a primary key, \`tables.<oid>.buckets\` maps each bucket to its row count
+   \`n\` and two key sums \`pk1\`/\`pk2\`. Run the query below for the table and compare
+   every bucket; a bucket missing on either side is a difference. For a table
+   without a primary key, compare \`count(*)\` with its \`rowCount\` in
+   ${markdownCode(chain.meta.catalog.key)}.${checkQueries}
+
+   If anything differs, type \`ROLLBACK\`, not \`COMMIT\`.
 `;
 }

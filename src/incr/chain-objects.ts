@@ -9,7 +9,7 @@ import { downloadToFile, targetClient } from "../snapshots.js";
  */
 export interface ChainObjects {
   /** 读对象全文(manifest、base.json、状态文件);超过 maxBytes 就报错,不整份读进内存 */
-  readText(key: string, maxBytes: number): Promise<string>;
+  readText(key: string, maxBytes: number, signal?: AbortSignal): Promise<string>;
   /** 下载到本地文件,返回落盘的字节数和 sha256 */
   download(key: string, dest: string, signal?: AbortSignal): Promise<{ bytes: number; sha256: string }>;
 }
@@ -36,10 +36,11 @@ export function s3ChainObjects(config: BackupConfig): ChainObjects {
   const storage = requireBucket(config);
   const s3 = targetClient(config);
   return {
-    async readText(key, maxBytes) {
+    async readText(key, maxBytes, signal) {
       let body: Readable;
       try {
-        const res = await s3.send(new GetObjectCommand({ Bucket: storage.bucket, Key: key }));
+        // 截止或取消时连同响应流一起停下(托管恢复有时限,卡住的请求不能一直占着任务)
+        const res = await s3.send(new GetObjectCommand({ Bucket: storage.bucket, Key: key }), { abortSignal: signal });
         if (typeof res.ContentLength === "number" && res.ContentLength > maxBytes) {
           (res.Body as Readable | undefined)?.destroy();
           throw new Error(`${key} is larger than ${maxBytes} bytes`);
@@ -51,13 +52,20 @@ export function s3ChainObjects(config: BackupConfig): ChainObjects {
       }
       const chunks: Buffer[] = [];
       let bytes = 0;
-      for await (const chunk of body) {
-        bytes += (chunk as Buffer).length;
-        if (bytes > maxBytes) {
-          body.destroy();
-          throw new Error(`${key} is larger than ${maxBytes} bytes`);
+      const stop = () => body.destroy(signal?.reason instanceof Error ? signal.reason : new Error("the read was cancelled"));
+      if (signal?.aborted) stop();
+      else signal?.addEventListener("abort", stop, { once: true });
+      try {
+        for await (const chunk of body) {
+          bytes += (chunk as Buffer).length;
+          if (bytes > maxBytes) {
+            body.destroy();
+            throw new Error(`${key} is larger than ${maxBytes} bytes`);
+          }
+          chunks.push(chunk as Buffer);
         }
-        chunks.push(chunk as Buffer);
+      } finally {
+        signal?.removeEventListener("abort", stop);
       }
       // 坏的 UTF-8 不悄悄换成替换字符:manifest 的 sha256 按原始字节算,解析的必须是同一份
       return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
@@ -72,4 +80,3 @@ export function s3ChainObjects(config: BackupConfig): ChainObjects {
     },
   };
 }
-
