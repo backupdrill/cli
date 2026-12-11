@@ -55,9 +55,9 @@ export const MIN_SERVER_VERSION_NUM = 110000;
 export const MIN_AUTH_SERVER_VERSION_NUM = 120000;
 
 
-async function pgDumpVersion(bin: string): Promise<{ raw: string; major: number }> {
+async function pgDumpVersion(bin: string, signal?: AbortSignal): Promise<{ raw: string; major: number }> {
   try {
-    const { stdout } = await execFileAsync(bin, ["--version"]);
+    const { stdout } = await execFileAsync(bin, ["--version"], signal ? { signal } : {});
     const raw = stdout.trim();
     const major = parsePgDumpMajor(raw);
     if (major === null) throw new Error(`Unrecognized pg_dump version string: ${raw}`);
@@ -75,8 +75,8 @@ async function pgDumpVersion(bin: string): Promise<{ raw: string; major: number 
 }
 
 /** pg_dump 主版本必须 ≥ 服务端,否则转储会失败或不完整(PRD §4.2) */
-async function pgDumpFor(bin: string, serverVersionNum: number): Promise<{ raw: string; major: number }> {
-  const pgd = await pgDumpVersion(bin);
+async function pgDumpFor(bin: string, serverVersionNum: number, signal?: AbortSignal): Promise<{ raw: string; major: number }> {
+  const pgd = await pgDumpVersion(bin, signal);
   const serverMajor = majorOf(serverVersionNum);
   if (pgd.major < serverMajor) {
     throw new Error(
@@ -1470,6 +1470,8 @@ export async function backupAuthAndGrants(opts: AuthAndGrantsOptions): Promise<A
     throw new Error("the Auth and grants backup needs the exported snapshot ID");
   }
   assertNoHostOverride(opts.databaseUrl);
+  // 空键会让上传照常成功、Auth 段记 included,manifest 校验却不认(全量的目标没给键时同样不写)
+  if (opts.authDump && !opts.authDump.key) throw new Error("the Auth archive needs a destination key");
   if (opts.signal?.aborted) throw new Error("stopped by the caller");
   let releasableSent = false;
   const letGo = () => {
@@ -1494,8 +1496,10 @@ export async function backupAuthAndGrants(opts: AuthAndGrantsOptions): Promise<A
       throw new Error("stopped by the caller");
     }
     if (!own) throw new Error("Couldn't set up a snapshot to read the Auth users and grants.");
+    // 和调用方的快照一样:Auth 的 pg_dump 导入了(或不用导出)就放,不陪着上传和最后那次授权读
+    const releaseOwn = () => void own.release().catch(() => {});
     try {
-      return await authAndGrantsUnder(opts, own, "own", () => {});
+      return await authAndGrantsUnder(opts, own, "own", releaseOwn);
     } catch (error) {
       if (error instanceof CallerSnapshotUnusable) throw new Error(`Couldn't read the Auth users and grants: ${error.message}`);
       throw error;
@@ -1532,15 +1536,55 @@ async function authAndGrantsUnder(
     else if (!facts.schemas.every((name) => plainSchemaName(name) === name)) auth = authNotDone(opts.auth, "schema_names_not_plain");
     else if (!opts.authDump) auth = authNotDone(opts.auth, "unsupported_destination");
     else if (facts.serverVersionNum < MIN_AUTH_SERVER_VERSION_NUM) auth = authNotDone(opts.auth, "server_too_old");
-    else auth = await authDumpUnder(opts, opts.authDump, opts.auth, snapshot.id, which, letGo, facts.serverVersionNum);
+    else auth = await authDumpUnder(opts, opts.authDump, opts.auth, snapshot.id, which, letGo, facts);
   }
   // Auth 导出已经导入了快照(或者不用导出):调用方的快照可以放了
   letGo();
   stoppedByCaller();
-  const grantsNow = await retryWhenConnectionsFull(() => readGrants(opts.databaseUrl, facts.schemas));
+  const grantsNow = await retryWhenConnectionsFull(() => readGrantsCancellable(opts.databaseUrl, facts.schemas, opts.signal));
   stoppedByCaller();
-  if (auth) logAuthOutcome(auth, facts.schemas);
+  if (auth) logPointAuthOutcome(auth, facts.schemas);
   return { ...(auth ? { auth } : {}), grants: grantsHeldThroughout(facts.grants, grantsNow), snapshot: which };
+}
+
+/** 两张 Auth 表的存储文件(OID 和 relfilenode);在快照事务里读到的是快照那一刻的,表不在时为空串 */
+async function authTableStorage(client: Client): Promise<string> {
+  const { rows } = await client.query<{ entry: string }>(
+    `select c.oid::text || ':' || c.relfilenode::text as entry
+       from pg_class c join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'auth' and c.relname in ('users', 'identities') and c.relkind in ('r', 'p')
+      order by c.oid`
+  );
+  return rows.map((row) => row.entry).join(",");
+}
+
+async function authTableStorageNow(databaseUrl: string, signal?: AbortSignal): Promise<string> {
+  const client = await connectCancellable(databaseUrl, signal);
+  try {
+    return await authTableStorage(client);
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+/** 实时读授权,调用方叫停时连接随之断开(readGrants 用在全量里,不带叫停) */
+async function readGrantsCancellable(databaseUrl: string, schemas: string[], signal?: AbortSignal): Promise<IdentifiedGrants[]> {
+  const client = await connectCancellable(databaseUrl, signal);
+  try {
+    return await captureIdentifiedGrants(client, schemas);
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+/** 只说 Auth 这一项的结果:增量点的数据由调用方另外导出、提交,这里不说"数据库已备好" */
+function logPointAuthOutcome(auth: AuthSection, schemas: string[]): void {
+  if (auth.status === "included" || auth.reason === "no_auth_schema") {
+    logAuthOutcome(auth, schemas);
+    return;
+  }
+  const why = (AUTH_SKIP_TEXT[auth.reason ?? ""] ?? auth.reason ?? "unknown reason").replace(/\.$/, "");
+  log.warn(auth.status === "skipped" ? `Auth users not backed up: ${why}.` : `Auth users backup failed: ${why}.`);
 }
 
 /** 在快照里读:服务端版本、备份范围解析成的 schema 名字、哪几张 Auth 表在范围里、授权 */
@@ -1561,9 +1605,10 @@ async function readUnderSnapshot(databaseUrl: string, patterns: string[], snapsh
     }
     const schemas = await resolveSchemaPatterns(client, patterns);
     const authTablesDumped = await authTablesIn(client, schemas);
+    const authStorage = await authTableStorage(client);
     // 最后读:它在事务里把 search_path 设成空
     const grants = await captureIdentifiedGrantsInTransaction(client, schemas);
-    return { serverVersionNum, schemas, authTablesDumped, grants };
+    return { serverVersionNum, schemas, authTablesDumped, authStorage, grants };
   } finally {
     await client.query("rollback").catch(() => {});
     await client.end().catch(() => {});
@@ -1578,7 +1623,7 @@ async function authDumpUnder(
   snapshotId: string,
   which: "caller" | "own",
   letGo: () => void,
-  serverVersionNum: number
+  facts: { serverVersionNum: number; authStorage: string }
 ): Promise<AuthSection> {
   const stoppedByCaller = () => {
     if (opts.signal?.aborted) throw new Error("stopped by the caller");
@@ -1608,7 +1653,7 @@ async function authDumpUnder(
   if (inspection.nonStockObject) return nonStockAuthSection(inspection.nonStockObject);
 
   const pgDumpBin = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
-  await pgDumpFor(pgDumpBin, serverVersionNum);
+  await pgDumpFor(pgDumpBin, facts.serverVersionNum, opts.signal);
   // 两张表通常几秒就导完;卡住时最多等这么久(和全量里主 dump 之后还肯等 Auth 的时间一样)
   const run = linkedAbort(opts.signal);
   let timedOut = false;
@@ -1635,8 +1680,18 @@ async function authDumpUnder(
       endOnlyOnSuccess: true,
       rewrite: scrubPendingAuthTokens,
     });
+    // TRUNCATE(和 VACUUM FULL、CLUSTER)换掉表的存储文件,不按快照可见性走:快照之后、pg_dump 锁表之前换过的话,
+    // 导入同一个快照的 pg_dump 读到的是换过之后的内容(例如被清空的表),行数统计也一样。
+    // 快照里看到的存储文件和导完之后实时看到的不同,这份就不能当作快照那一刻的 Auth
+    const storageNow = await retryWhenConnectionsFull(() => authTableStorageNow(opts.databaseUrl, opts.signal));
+    stoppedByCaller();
+    if (storageNow !== facts.authStorage) {
+      if (which === "caller") throw new CallerSnapshotUnusable("the Auth tables were rewritten after the snapshot");
+      return { status: "failed", reason: "Auth archive not written: the Auth tables were rewritten while they were being backed up" };
+    }
     return includedAuthSection(destination.key, written, inspection);
   } catch (error) {
+    if (error instanceof CallerSnapshotUnusable) throw error;
     stoppedByCaller();
     // 一个字节都没吐就失败(多半是导入不了调用方的快照):换自己的快照重做,写同一个键。
     // 这次的归档已经完整交给上传时不重做:在途的写入可能晚于重做的那份落桶(和全量 dumpWithAuth 同一个规矩)

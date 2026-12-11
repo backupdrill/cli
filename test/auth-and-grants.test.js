@@ -187,6 +187,66 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
       }
     });
 
+    await t.test("an Auth table rewritten after the snapshot (TRUNCATE): not taken as the snapshot's Auth, redone with the engine's own snapshot", async () => {
+      const held = await holdSnapshot();
+      try {
+        // TRUNCATE 不按快照可见性走:导入老快照的 pg_dump 会读到清空后的表
+        await sql(url, "truncate auth.identities");
+        const target = authTarget();
+        const result = await backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "default", authDump: target, snapshotId: held.id });
+        assert.equal(result.snapshot, "own");
+        assert.equal(target.uploads, 2);
+        // 自己的快照是清空之后的:行数和归档都是那一刻的
+        assert.deepEqual(result.auth.rows, { users: 4, identities: 0 });
+        assert.equal(result.auth.dump.sha256, createHash("sha256").update(target.body).digest("hex"));
+      } finally {
+        await held.close();
+        await sql(url, `insert into auth.identities (user_id, provider, provider_id) values
+          ('11111111-1111-1111-1111-111111111111', 'email', '11111111-1111-1111-1111-111111111111'),
+          ('22222222-2222-2222-2222-222222222222', 'google', '1000001'),
+          ('22222222-2222-2222-2222-222222222222', 'github', '2000002'),
+          ('33333333-3333-3333-3333-333333333333', 'email', '33333333-3333-3333-3333-333333333333');`);
+      }
+    });
+
+    await t.test("stopped while the pg_dump version probe or the last grant read hangs: returns promptly", async (t) => {
+      // pg_dump --version 卡住
+      usePgDumpWrapper(t, `case "$1" in --version) sleep 60;; esac
+exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
+`);
+      const probe = new AbortController();
+      const started = Date.now();
+      setTimeout(() => probe.abort(), 1000);
+      await assert.rejects(
+        backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "default", authDump: authTarget(), signal: probe.signal }),
+      );
+      assert.ok(Date.now() - started < 10_000, "the version probe is stopped with the run");
+
+      // 最后那次实时授权读卡在系统目录的锁上(快照里那次已读完、调用方听到可以放快照之后才上锁)
+      const held = await holdSnapshot();
+      const locker = new pg.Client({ connectionString: url });
+      await locker.connect();
+      let locked;
+      try {
+        const grantRead = new AbortController();
+        const run = backupAuthAndGrants({
+          databaseUrl: url, schemas: ["public"], auth: "off", snapshotId: held.id, signal: grantRead.signal,
+          onSnapshotReleasable: () => {
+            locked = locker.query("begin").then(() => locker.query("lock table pg_catalog.pg_class in access exclusive mode"));
+          },
+        });
+        setTimeout(() => grantRead.abort(), 2000);
+        const begun = Date.now();
+        await assert.rejects(run, /stopped by the caller/);
+        assert.ok(Date.now() - begun < 10_000, "the grant read is stopped with the run");
+      } finally {
+        await locked?.catch(() => {});
+        await locker.query("rollback").catch(() => {});
+        await locker.end();
+        await held.close();
+      }
+    });
+
     await t.test("Auth off: only grants, no auth.dump and no Auth section", async () => {
       const held = await holdSnapshot();
       try {
@@ -222,8 +282,9 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
       assert.equal(target.uploads, 0);
     });
 
-    await t.test("a malformed snapshot ID and a stopped run are refused", async () => {
+    await t.test("a malformed snapshot ID, an empty destination key and a stopped run are refused", async () => {
       await assert.rejects(backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "default", snapshotId: "" }), /snapshot ID/);
+      await assert.rejects(backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "default", authDump: authTarget("") }), /destination key/);
       await assert.rejects(
         backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "default", authDump: authTarget(), signal: AbortSignal.abort() }),
         /stopped by the caller/,
