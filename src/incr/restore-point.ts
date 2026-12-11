@@ -17,7 +17,7 @@ import { gunzipSync } from "node:zlib";
 import type { AuthSection, Manifest } from "../manifest.js";
 import { assertGrantedObjects } from "../manifest.js";
 import type { GrantedObject } from "../grants.js";
-import { grantsCheck, recoveryGrantsSql } from "../grants.js";
+import { grantsCheck } from "../grants.js";
 import { orphanedForeignKeysCheck } from "../orphaned-foreign-keys.js";
 import {
   authRestoreNotes,
@@ -347,8 +347,7 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
         reconcile: digests,
         // 提交前在同一个事务里先把 API 角色的权限全收走(名字取自目标目录),提交后 afterCommit 按目标目录核对着补回:
         // 中途断掉时目标是"全关着",不是"目标默认授权全开着"
-        // (收权语句写的是 Supabase 的三个 API 角色:目标上没有它们时也就没有它们的默认授权,不收)
-        ...(target.hasApiRoles ? { revokeSql: recoveryGrantsSql({ schemas: manifest.database.schemas, grants: [] }) } : {}),
+        revokeSql: revokeApiAccessSql(manifest.database.schemas),
         ...(archive && authSection ? { auth: { archive, rows: authSection.rows! } } : {}),
         // 写 COMMIT 之前先记下来;记不下就不提交(抛错 → 回滚)
         onTransactionId: async (xid, identity) => {
@@ -482,6 +481,44 @@ export async function finishIncrementalPoint(opts: {
   return result;
 }
 
+/**
+ * 提交前在恢复事务里执行:把 PUBLIC 和目标上**实际存在**的 anon / authenticated / service_role 在恢复出来的
+ * schema、表、序列、函数上的权限全部收走(扩展自带的对象不动)。对象名和函数签名全取自目标目录,
+ * manifest 里只有 schema 名以字面量进来。按 manifest 补回授权在提交后由 afterCommit 按目标目录做
+ */
+function revokeApiAccessSql(schemas: string[]): string {
+  const list = `ARRAY[${schemas.map((schema) => `'${schema.replace(/'/g, "''")}'`).join(", ")}]::pg_catalog.text[]`;
+  const notFromExtension = (catalog: string, alias: string) =>
+    `NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) '${catalog}'::pg_catalog.regclass ` +
+    `AND d.objid OPERATOR(pg_catalog.=) ${alias}.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')`;
+  return `DO $bd_revoke$
+DECLARE roles text; target text;
+BEGIN
+  PERFORM pg_catalog.set_config('search_path', '', true);
+  SELECT pg_catalog.string_agg(pg_catalog.quote_ident(r.rolname::pg_catalog.text), ', ') INTO roles
+    FROM pg_catalog.pg_roles r WHERE r.rolname OPERATOR(pg_catalog.=) ANY (ARRAY['anon', 'authenticated', 'service_role']::pg_catalog.name[]);
+  roles := 'PUBLIC' OPERATOR(pg_catalog.||) coalesce(', ' OPERATOR(pg_catalog.||) roles, '');
+  FOR target IN
+    SELECT pg_catalog.format('SCHEMA %I', n.nspname) FROM pg_catalog.pg_namespace n
+     WHERE n.nspname OPERATOR(pg_catalog.=) ANY (${list})
+    UNION ALL
+    SELECT pg_catalog.format('%s %I.%I', CASE WHEN c.relkind OPERATOR(pg_catalog.=) 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, n.nspname, c.relname)
+      FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+     WHERE n.nspname OPERATOR(pg_catalog.=) ANY (${list}) AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p', 'v', 'm', 'f', 'S']::pg_catalog.char[])
+       AND ${notFromExtension("pg_catalog.pg_class", "c")}
+    UNION ALL
+    SELECT pg_catalog.format('ROUTINE %I.%I(%s)', n.nspname, p.proname,
+             CASE WHEN p.prokind OPERATOR(pg_catalog.=) 'a' THEN pg_catalog.oidvectortypes(p.proargtypes)
+                  ELSE pg_catalog.pg_get_function_identity_arguments(p.oid) END)
+      FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace
+     WHERE n.nspname OPERATOR(pg_catalog.=) ANY (${list}) AND ${notFromExtension("pg_catalog.pg_proc", "p")}
+  LOOP
+    EXECUTE pg_catalog.format('REVOKE ALL ON %s FROM %s', target, roles);
+  END LOOP;
+END
+$bd_revoke$;`;
+}
+
 function baseDumpOf(plan: RestorePlan): FileRef {
   if (!plan.baseDump) throw new Error("the restore plan doesn't name the baseline dump");
   return plan.baseDump;
@@ -511,14 +548,13 @@ async function describeRestoreTarget(
   targetUrl: string,
   schemas: string[],
   extensions: string[]
-): Promise<{ major: number; encoding: string; objects: number; missingExtensions: string[]; hasApiRoles: boolean }> {
+): Promise<{ major: number; encoding: string; objects: number; missingExtensions: string[] }> {
   const client = await connectPg(targetUrl);
   try {
-    const { rows: [row] } = await client.query<{ version: number; encoding: string; objects: string; available: string[]; api_roles: boolean }>(
+    const { rows: [row] } = await client.query<{ version: number; encoding: string; objects: string; available: string[] }>(
       `select current_setting('server_version_num')::int as version, current_setting('server_encoding') as encoding,
               ${userObjectCountSql("$1::text[]")} as objects,
-              array(select name from pg_available_extensions where name = any($2::text[])) as available,
-              (select count(*) = 3 from pg_roles where rolname in ('anon', 'authenticated', 'service_role')) as api_roles`,
+              array(select name from pg_available_extensions where name = any($2::text[])) as available`,
       [schemas, extensions]
     );
     const available = new Set(row.available);
@@ -527,7 +563,6 @@ async function describeRestoreTarget(
       encoding: row.encoding,
       objects: Number(row.objects),
       missingExtensions: extensions.filter((name) => !available.has(name)),
-      hasApiRoles: row.api_roles,
     };
   } finally {
     await client.end();

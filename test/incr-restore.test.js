@@ -32,7 +32,6 @@ const dockerSkip = await (async () => {
   for (const [tool, args, why] of [
     ["docker", ["version"], "requires a reachable Docker daemon"],
     ["docker", ["image", "inspect", "postgres:17-alpine"], "requires a local postgres:17-alpine image"],
-    ["docker", ["image", "inspect", "postgres:16-alpine"], "requires a local postgres:16-alpine image"],
     [pgDump, ["--version"], "requires pg_dump"],
     ["psql", ["--version"], "requires psql"],
   ]) {
@@ -453,7 +452,8 @@ test("Docker: CLI restore 和库函数把增量点恢复到空库;对账不符�
       assert.equal(await authUsers(target), 0);
     });
 
-    await t.test("目标主版本不同:拒绝增量点,提示改恢复基线;基线照旧走全量路径恢复到同一个目标", async () => {
+    const pg16 = await run("docker", ["image", "inspect", "postgres:16-alpine"]).then(() => false, () => "requires a local postgres:16-alpine image");
+    await t.test("目标主版本不同:拒绝增量点,提示改恢复基线;基线照旧走全量路径恢复到同一个目标", { skip: pg16 }, async () => {
       const port16 = await startPostgres(ids, "postgres:16-alpine");
       const target = `postgresql://postgres:pw@127.0.0.1:${port16}/postgres`;
       await sql(target, NEW_PROJECT);
