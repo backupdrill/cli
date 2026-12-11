@@ -176,6 +176,11 @@ test("Auth users and grants without the main dump", { skip: canRun ? false : "re
           backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "off", snapshotId: held.id, sourceReadDone: early }),
           /export failed early/,
         );
+        // 已叫停、参数不对时也一样:导出的失败不会变成没人接的拒绝
+        await assert.rejects(backupAuthAndGrants({
+          databaseUrl: url, schemas: ["public"], auth: "default", snapshotId: held.id, signal: AbortSignal.abort(),
+          sourceReadDone: Promise.reject(new Error("export failed too")),
+        }), /stopped by the caller/);
         let fail;
         const late = new Promise((_, reject) => (fail = reject));
         const run = backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "default", authDump: authTarget(), snapshotId: held.id, sourceReadDone: late });

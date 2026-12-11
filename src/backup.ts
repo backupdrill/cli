@@ -1474,6 +1474,8 @@ function linkedAbort(parent?: AbortSignal): { controller: AbortController; dispo
  * 授权和全量一样只记"每次读都有"的:快照里读一次,Auth 做完后实时再读一次(快照之后收回的权限在快照里还看得见)
  */
 export async function backupAuthAndGrants(input: AuthAndGrantsOptions): Promise<AuthAndGrantsResult> {
+  // 调用方的导出可能在我们等它之前就失败了:最先接住(早于任何校验和报错),等它时再把失败原样报出去
+  const sourceRead = input.sourceReadDone ? input.sourceReadDone.then(() => null, (error: unknown) => ({ error })) : undefined;
   // 和 runBackup 一样:没给 Auth 设置就是关着
   const opts = { ...input, auth: input.auth ?? "off" };
   if (!AUTH_MODES.includes(opts.auth)) throw new Error(`unknown Auth backup setting: ${String(opts.auth)}`);
@@ -1486,8 +1488,6 @@ export async function backupAuthAndGrants(input: AuthAndGrantsOptions): Promise<
   // 空键会让上传照常成功、Auth 段记 included,manifest 校验却不认(全量的目标没给键时同样不写)
   if (opts.authDump && !opts.authDump.key) throw new Error("the Auth archive needs a destination key");
   if (opts.signal?.aborted) throw new Error("stopped by the caller");
-  // 调用方的导出可能在我们等它之前就失败了:先接住,等它时再把失败原样报出去
-  const sourceRead = opts.sourceReadDone ? opts.sourceReadDone.then(() => null, (error: unknown) => ({ error })) : undefined;
   let releasableSent = false;
   const letGo = () => {
     if (releasableSent || callerSnapshotId === undefined) return;
