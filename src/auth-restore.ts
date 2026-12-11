@@ -46,7 +46,7 @@ export const CLEAR_PENDING_AUTH_SQL =
   "recovery_sent_at = null, email_change_sent_at = null, phone_change_sent_at = null, reauthentication_sent_at = null;";
 
 /** 恢复互斥锁的键(pg_advisory_xact_lock):固定值,只给 BackupDrill 的恢复用。两次恢复写同一个目标时后一个排队 */
-const RESTORE_LOCK_KEY = "7352063019441103";
+export const RESTORE_LOCK_KEY = "7352063019441103";
 
 // pg_restore -l 的条目行:"<id>; <oid> <oid> <类型> <schema> <名字> <属主>"
 const tocType = (line: string): string | null => /^\d+; \d+ \d+ (.+)$/.exec(line)?.[1] ?? null;
@@ -337,7 +337,7 @@ export interface AuthRestoreRun {
  * 两张 Auth 表上可以延后检查的约束,现在就检查:不然它们要到 COMMIT 才报错,那时已经不在只报 SQLSTATE 的阶段,
  * 报错的 DETAIL 会带出行值(邮箱之类)。之后这次恢复不再写这两张表,改成立即检查不影响别的
  */
-const AUTH_CONSTRAINTS_NOW_SQL = [
+export const AUTH_CONSTRAINTS_NOW_SQL = [
   "do $bd$ declare c record; begin",
   "  for c in select n.nspname, con.conname from pg_constraint con join pg_namespace n on n.oid = con.connamespace",
   "            where con.conrelid in ('auth.users'::regclass, 'auth.identities'::regclass) and con.condeferrable loop",

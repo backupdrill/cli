@@ -7,12 +7,34 @@ import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { connectCancellable } from "../auth-backup.js";
-import { drainOrExit, firstPsqlError, transactionOutcome, type TargetIdentity } from "../auth-restore.js";
+import {
+  AUTH_CONSTRAINTS_NOW_SQL,
+  AUTH_TABLE_KEYS,
+  CLEAR_PENDING_AUTH_SQL,
+  RESTORE_LOCK_KEY,
+  drainOrExit,
+  firstPsqlError,
+  transactionOutcome,
+  type AuthArchive,
+  type TargetIdentity,
+} from "../auth-restore.js";
 import { MAX_COPY_HEADER, parseCopyHeader, parseCreateSchemas, parseForeignKeys, unquoteIdent } from "../dump-sql.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "../interrupt.js";
 import type { ExtensionInfo } from "../manifest.js";
 import { isDeferrableForeignKey, notValidStatement, tableKey } from "../orphaned-foreign-keys.js";
-import { assertNoHostOverride, credentialSafeDbArgs, firstRestoreError, libpqChildEnv, pgRestoreOutput, quoteIdent, sandboxManagedError, sandboxShimSql, urlSslModeOf, withoutRestrictWrapper } from "../restore-engine.js";
+import {
+  assertNoHostOverride,
+  credentialSafeDbArgs,
+  firstRestoreError,
+  libpqChildEnv,
+  pgRestoreOutput,
+  quoteIdent,
+  sandboxManagedError,
+  sandboxShimSql,
+  urlSslModeOf,
+  userObjectCountSql,
+  withoutRestrictWrapper,
+} from "../restore-engine.js";
 import { guardArchiveTool } from "../pgbin.js";
 import { dumpUrlFor, isSupabaseHost } from "../supabase-ca.js";
 import { deleteBucketSql } from "./bucket-sql.js";
@@ -30,6 +52,17 @@ export interface ReplayDatabase {
   schemas: string[];
   /** 目标点 manifest 的 database.extensions,供沙箱预装扩展 */
   extensions: Array<Pick<ExtensionInfo, "name" | "schema"> & { version?: string }>;
+}
+
+/**
+ * 往真实目标回放时,和数据库在同一个事务里写进去的 Auth 用户(和 auth-restore.ts 的全量恢复同一套规则:
+ * 目标是新项目、两张表是空的;先 users 再 identities,清掉待处理的认证状态,行数核对,最后补建挂在 Auth 表上的触发器)
+ */
+export interface ReplayAuth {
+  /** readAuthArchive 读好的 auth.dump(调用方已核对 sha256,并在目标上做过 authRestorePreflight) */
+  archive: Pick<AuthArchive, "path" | "usersData" | "identitiesData" | "triggers">;
+  /** 目标点 manifest 的 auth.rows:写完以后两张表的行数必须正好是这些 */
+  rows: { users: number; identities: number };
 }
 
 interface TocEntry {
@@ -630,6 +663,17 @@ function validateReplayDatabase(database: ReplayDatabase): void {
   }
 }
 
+function validateReplayAuth(auth: ReplayAuth): void {
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const entry = (line: unknown, type: string) => typeof line === "string" && parseTocLine(line)?.type === type;
+  if (!auth?.archive || typeof auth.archive.path !== "string" || !auth.archive.path ||
+      !entry(auth.archive.usersData, "TABLE DATA") || !entry(auth.archive.identitiesData, "TABLE DATA") ||
+      !Array.isArray(auth.archive.triggers) || !auth.archive.triggers.every((t) => entry(t?.entry, "TRIGGER")) ||
+      !count(auth.rows?.users) || !count(auth.rows?.identities)) {
+    throw new Error("auth must hold an archive read by readAuthArchive and the point's Auth row counts");
+  }
+}
+
 function validateReconcile(reconcile: Digests, catalog: Map<number, CatalogTable>): void {
   if (reconcile?.encoding !== "decimal-string-v1") throw new Error("reconcile.encoding must be decimal-string-v1");
   const record = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -749,13 +793,23 @@ export async function replayChain(opts: {
   psqlBin: string;
   commit: boolean;
   /**
-   * 回放目标,必须明确写出。现在只支持演练沙箱(一次性的库,工件里的 SQL 以恢复角色执行,和今天的全量演练一样):
-   * 往真实目标(托管恢复)回放还要有对工件语句的检查和最小权限角色(统一清单)
+   * 回放目标,必须明确写出:
+   * - sandbox:演练沙箱(一次性的库,工件里的 SQL 以恢复角色执行,和今天的全量演练一样)。预装 Supabase 运行面的桩,
+   *   托管对象按预期缺席跳过,扩展装不上只记下来。
+   * - real:恢复目标(PRD §3.7),必须是空的新项目。不装桩、不跳过任何 post-data 对象,扩展装不上就失败;开事务后在锁里
+   *   重查目标仍是空的;必须给 reconcile,对账通过才提交。可以带 auth,和数据库同一个事务写进去
    */
-  target: "sandbox";
+  target: "sandbox" | "real";
   database: ReplayDatabase;
-  /** 目标点经 parseDigests 解析的摘要,提供时在结束事务前对账 */
+  /** 目标点经 parseDigests 解析的摘要,提供时在结束事务前对账;target 为 real 时必填 */
   reconcile?: Digests;
+  /** 只用于 real:Auth 用户和数据库在同一个事务里恢复 */
+  auth?: ReplayAuth;
+  /**
+   * 只用于 real:拿到事务号之后、写 COMMIT 之前调用(调用方记下"这次恢复对应哪个事务",供事后查结果、接着做)。
+   * 抛错就不提交,整笔回滚
+   */
+  onTransactionId?: (xid: string, identity: TargetIdentity) => Promise<void> | void;
   /** 调用方的截止或取消:触发时结束 psql,服务器回滚整笔事务(工件里的 SQL 可以先把 statement_timeout 关掉) */
   signal?: AbortSignal;
 }): Promise<{
@@ -770,7 +824,16 @@ export async function replayChain(opts: {
   /** 提供 reconcile 且对账通过时为 true */
   reconciled: boolean;
 }> {
-  if (opts.target !== "sandbox") throw new Error("incremental replay only runs into a drill sandbox for now; pass target: \"sandbox\"");
+  if (opts.target !== "sandbox" && opts.target !== "real") {
+    throw new Error("incremental replay needs an explicit target: \"sandbox\" (a drill sandbox) or \"real\" (an empty restore target)");
+  }
+  const real = opts.target === "real";
+  // 恢复目标是灾难现场要用的库:没对过账的数据不能提交进去(PRD §3.7 真实目标提交前对账)
+  if (real && opts.reconcile === undefined) throw new Error("replaying into a real target needs reconcile: the point's digests are checked before anything is committed");
+  if (!real && (opts.auth !== undefined || opts.onTransactionId !== undefined)) {
+    throw new Error("auth and onTransactionId are only for a real restore target");
+  }
+  if (opts.auth !== undefined) validateReplayAuth(opts.auth);
   // 连接串里的 host / dbname / user / options 之类不能把回放带到调用方核对过的目标以外
   assertNoHostOverride(opts.databaseUrl);
   // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
@@ -820,19 +883,26 @@ export async function replayChain(opts: {
     };
     // 开事务时的事务号:每一步结束都核对还在这笔事务里(工件里的 SQL 不能把它提交或回滚掉)
     let openXid: string | undefined;
-    /** endsTransaction:最后的 COMMIT / ROLLBACK 这一步,事务本来就结束了,不核对事务号 */
-    async function step<T>(name: string, run: () => Promise<T>, endsTransaction = false): Promise<T> {
+    /**
+     * endsTransaction:最后的 COMMIT / ROLLBACK 这一步,事务本来就结束了,不核对事务号。
+     * privateRows:这一步写的是 Auth 用户,服务端的报错会带出错行的值(邮箱、metadata),只说是哪一步失败、不转述原文
+     */
+    async function step<T>(name: string, run: () => Promise<T>, flags: { endsTransaction?: boolean; privateRows?: boolean } = {}): Promise<T> {
       try {
         throwIfInterrupted();
         // 上一步执行过归档 SQL,search_path 可能被它改了:这一步里我们自己的语句先回到系统的
         await send(SYSTEM_SEARCH_PATH);
         const result = await run();
         const xidNow = await barrier();
-        if (!endsTransaction && openXid !== undefined && xidNow !== openXid) throw new Error("the archive ended the replay transaction");
+        if (!flags.endsTransaction && openXid !== undefined && xidNow !== openXid) throw new Error("the archive ended the replay transaction");
         return result;
       } catch (error) {
         // 调用方叫停时报它给的原因(截止、取消),不只说 psql 退出了
-        const why = opts.signal?.aborted ? opts.signal.reason : signal.aborted ? await psql.psqlError() : error;
+        const why = opts.signal?.aborted ? opts.signal.reason
+          : signal.aborted
+            ? flags.privateRows ? new Error("the target rejected the rows (the server's message isn't shown: it can contain user data such as email addresses)")
+              : await psql.psqlError()
+            : error;
         throw new Error(`${name}: ${why instanceof Error ? why.message : String(why)}`);
       }
     }
@@ -844,33 +914,18 @@ export async function replayChain(opts: {
     }
 
     type BaselineTable = { oid: number; start: Extract<PlannedTable["start"], { kind: "base" }>; relation: string };
-    /** onTable:开始装某张表时给出它的名字,装完给 undefined(表与表之间、全部装完后的报错不归到某一张表) */
-    async function baselineCopy(tables: BaselineTable[], onTable: (relation: string | undefined) => void): Promise<void> {
-      const path = await opts.inputs.localPath(opts.baseDumpRef, signal);
-      const byOid = new Map<number, TocEntry[]>();
-      // pg_restore -l 按归档里的顺序列条目(dump 编号不代表这个顺序)
-      const listing = await list(path);
-      for (const entry of listing) {
-        if (entry.type !== "TABLE DATA") continue;
-        const candidates = byOid.get(entry.oid) ?? [];
-        candidates.push(entry);
-        byOid.set(entry.oid, candidates);
-      }
-      const remaining = new Map<string, BaselineTable>();
-      const wanted = new Set(tables.map((table) => {
-        const { oid, start } = table;
-        const entries = byOid.get(oid);
-        if (entries?.length !== 1) throw new Error(`expected one TABLE DATA entry for ${qualified(start.baseSchema, start.baseName)} (OID ${oid})`);
-        // TABLE DATA 带表 OID,COPY 头再核对基线的旧表名,目标用当前名字,因此改名也能回放。
-        remaining.set(tableKey({ schema: start.baseSchema, name: start.baseName }), table);
-        return entries[0];
-      }));
-      // 流式上传的基线归档没有数据偏移,逐表起 pg_restore 会反复顺序读同一份归档。清单按 pg_restore -l 列出的原顺序写:
-      // pg_restore 按清单顺序输出,顺序和归档不同时它得跳过后面还要的数据块再回头找,读一遍就做不到
-      const selected = listing.filter((entry) => wanted.has(entry));
+    /**
+     * 把一份归档里选中的 TABLE DATA 条目一次读完(pg_restore -a -L),按 COPY 头分到各自的目标表。
+     * targets:COPY 头里的表(tableKey)→ 写进哪张表;每张表恰好一块,多了少了都报错。
+     * onTable:开始装某张表时给出它的名字,装完给 undefined(表与表之间、全部装完后的报错不归到某一张表)
+     */
+    async function archiveCopy(
+      path: string, selected: TocEntry[], targets: Map<string, string>, onTable: (relation: string | undefined) => void,
+    ): Promise<void> {
+      const remaining = new Map(targets);
       await listFile(selected);
       const env = libpqChildEnv();
-      // 基线归档来自客户的桶:没有安全修复的 pg_restore 不启动(和 pgRestoreOutput 同一道检查)
+      // 归档来自客户的桶:没有安全修复的 pg_restore 不启动(和 pgRestoreOutput 同一道检查)
       await guardArchiveTool("pg_restore", opts.pgRestoreBin, env);
       throwIfInterrupted();
       const gen = spawn(opts.pgRestoreBin, ["-a", "-L", listPath, "-f", "-", "--", path], {
@@ -885,19 +940,21 @@ export async function replayChain(opts: {
         await extractCopyBlocks(gen.stdout, async ({ table, columns }) => {
           const key = tableKey(table);
           const target = remaining.get(key);
-          if (!target) throw new Error(`unexpected baseline COPY table ${qualified(table.schema, table.name)}`);
+          if (!target) throw new Error(`unexpected COPY table ${qualified(table.schema, table.name)} in the archive`);
           remaining.delete(key);
-          onTable(target.relation);
-          await send(copyFrom(target.relation, columns));
+          onTable(target);
+          await send(copyFrom(target, columns));
         }, send, async () => {
           await send(COPY_END);
           // psql 异步执行 COPY,确认这一张装完再换表,出错时才知道是哪一张;顺带核对还在回放事务里(和逐表一步时一样)
           if ((await barrier()) !== openXid) throw new Error("the archive ended the replay transaction");
           onTable(undefined);
-          result.tablesLoaded++;
         });
-        const missing = remaining.values().next().value;
-        if (missing) throw new Error(`the baseline archive had no data for ${qualified(missing.start.baseSchema, missing.start.baseName)}`);
+        const missing = remaining.keys().next().value;
+        if (missing !== undefined) {
+          const [schema, name] = missing.split("\0");
+          throw new Error(`the archive had no data for ${qualified(schema, name)}`);
+        }
       } catch (error) {
         if (!gen.stdout.readableEnded) stop();
         throw error;
@@ -907,6 +964,35 @@ export async function replayChain(opts: {
         if (spawnError) throw new Error(`pg_restore failed to start (${spawnError})`);
         if (code !== 0 && !stopped) throw new Error(`pg_restore exited (${code ?? "signal"}): ${firstRestoreError(stderr)}`);
       }
+    }
+
+    async function baselineCopy(tables: BaselineTable[], onTable: (relation: string | undefined) => void): Promise<void> {
+      const path = await opts.inputs.localPath(opts.baseDumpRef, signal);
+      const byOid = new Map<number, TocEntry[]>();
+      // pg_restore -l 按归档里的顺序列条目(dump 编号不代表这个顺序)
+      const listing = await list(path);
+      for (const entry of listing) {
+        if (entry.type !== "TABLE DATA") continue;
+        const candidates = byOid.get(entry.oid) ?? [];
+        candidates.push(entry);
+        byOid.set(entry.oid, candidates);
+      }
+      const targets = new Map<string, string>();
+      const wanted = new Set(tables.map((table) => {
+        const { oid, start } = table;
+        const entries = byOid.get(oid);
+        if (entries?.length !== 1) throw new Error(`expected one TABLE DATA entry for ${qualified(start.baseSchema, start.baseName)} (OID ${oid})`);
+        // TABLE DATA 带表 OID,COPY 头再核对基线的旧表名,目标用当前名字,因此改名也能回放。
+        targets.set(tableKey({ schema: start.baseSchema, name: start.baseName }), table.relation);
+        return entries[0];
+      }));
+      // 流式上传的基线归档没有数据偏移,逐表起 pg_restore 会反复顺序读同一份归档。清单按 pg_restore -l 列出的原顺序写:
+      // pg_restore 按清单顺序输出,顺序和归档不同时它得跳过后面还要的数据块再回头找,读一遍就做不到
+      const selected = listing.filter((entry) => wanted.has(entry));
+      await archiveCopy(path, selected, targets, (relation) => {
+        onTable(relation);
+        if (relation === undefined) result.tablesLoaded++;
+      });
     }
 
     const result = {
@@ -926,6 +1012,8 @@ export async function replayChain(opts: {
         await send("SET statement_timeout = 0;\n" +
           "SELECT pg_catalog.set_config('transaction_timeout', '0', false) WHERE pg_catalog.current_setting('server_version_num')::int >= 170000;\n" +
           "BEGIN;\nSET LOCAL search_path = pg_catalog;\nSET client_encoding = 'UTF8';\n" +
+          // 真实目标:和全量恢复(auth-restore.ts)同一把互斥锁,两次恢复写同一个目标时后一个排队;等锁最多 60 秒
+          (real ? `SET LOCAL lock_timeout = '60s';\nSELECT pg_catalog.pg_advisory_xact_lock(${RESTORE_LOCK_KEY}::pg_catalog.int8);\n` : "") +
           // 这张临时表的 OID 是开事务这一刻分配的:之后本事务建的序列 OID 都比它大,此前分配的(包括别的事务建了还没提交的)都比它小
           "CREATE TEMP TABLE pg_temp._bd_oid_floor () ON COMMIT DROP;\n");
         const info = JSON.parse(await query(`select json_build_object(
@@ -952,7 +1040,60 @@ export async function replayChain(opts: {
         if (info.encoding !== "UTF8") throw new Error("the target PostgreSQL database must use UTF8");
         return info;
       });
-      await step("preparing the drill sandbox", async () => {
+      if (real) {
+        // 开事务之前的空目标门和这里之间可能隔着下载工件的时间:拿到锁以后按同一判据重查,事务里看到的才算数
+        await step("checking the target is still empty", async () => {
+          const schemas = `ARRAY[${database.schemas.map(literal).join(", ")}]::pg_catalog.text[]`;
+          const objects = await query(userObjectCountSql(schemas));
+          if (objects !== "0") {
+            throw new Error(`the target now has ${objects} object(s) in the restored schemas (another restore may have run): restore only into an empty target`);
+          }
+          if (opts.auth) {
+            await send(`LOCK TABLE auth.users, auth.identities IN SHARE ROW EXCLUSIVE MODE;
+DO $bd$ BEGIN
+  IF EXISTS (SELECT 1 FROM auth.users) THEN
+    RAISE EXCEPTION 'auth.users is no longer empty (someone signed up after the checks): restore only into a new project';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid IN ('auth.users'::pg_catalog.regclass, 'auth.identities'::pg_catalog.regclass) AND NOT tgisinternal)
+     OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy WHERE polrelid IN ('auth.users'::pg_catalog.regclass, 'auth.identities'::pg_catalog.regclass)) THEN
+    RAISE EXCEPTION 'the Auth tables now have triggers or policies of their own: restore only into a new project';
+  END IF;
+END $bd$;
+`);
+          }
+        });
+        // 扩展和今天的全量恢复一样装默认版本;装不上就失败(真实目标上用户能在控制台开,装了一半的副本才要人工收拾)。
+        // 装在恢复事务里:失败时随事务一起回滚,重跑时目标是干净的
+        await step("installing extensions on the target", async () => {
+          for (const { name, schema } of database.extensions) {
+            await send(`DO ${literal(`BEGIN
+              EXECUTE pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', ${literal(schema)});
+              EXECUTE pg_catalog.format('CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I CASCADE', ${literal(name)}, ${literal(schema)});
+            END;`)};\n`);
+          }
+        });
+      }
+      if (opts.auth) {
+        const { archive, rows } = opts.auth;
+        // 先 users,identities 的外键指向它;数据行只经 COPY 转进去,归档里的 SQL 不执行
+        await step("restoring the Auth users", () => archiveCopy(archive.path,
+          [parseTocLine(archive.usersData)!, parseTocLine(archive.identitiesData)!],
+          new Map([[AUTH_TABLE_KEYS[0], qualified("auth", "users")], [AUTH_TABLE_KEYS[1], qualified("auth", "identities")]]),
+          () => {}), { privateRows: true });
+        // 备份时发出去的找回密码、邮箱确认链接在新项目上一律作废;两张表上可以延后的约束现在就检查(报错同样会带行值)
+        await step("checking the Auth users", () => send(`${CLEAR_PENDING_AUTH_SQL}\n${AUTH_CONSTRAINTS_NOW_SQL}\n`), { privateRows: true });
+        await step("counting the Auth users", () => send(`DO $bd$ BEGIN
+  IF (SELECT pg_catalog.count(*) FROM auth.users) OPERATOR(pg_catalog.<>) ${rows.users}::pg_catalog.int8
+     OR (SELECT pg_catalog.count(*) FROM auth.identities) OPERATOR(pg_catalog.<>) ${rows.identities}::pg_catalog.int8 THEN
+    RAISE EXCEPTION 'the Auth row counts on the target differ from this restore point';
+  END IF;
+  IF EXISTS (SELECT 1 FROM auth.identities i WHERE NOT EXISTS (SELECT 1 FROM auth.users u WHERE u.id OPERATOR(pg_catalog.=) i.user_id)) THEN
+    RAISE EXCEPTION 'some Auth identities have no user';
+  END IF;
+END $bd$;
+`));
+      }
+      if (!real) await step("preparing the drill sandbox", async () => {
         if (database.extensions.length) {
           for (const { name, schema, version } of database.extensions) {
             // 扩展各用一个子事务,装不上时外层回放仍可继续。标识符由服务端引用,manifest 里的值只作为字面量传入。
@@ -1129,7 +1270,8 @@ END $bd$;
       const foreignKeys = await step("restoring remaining post-data", async () => {
         const entries = schema.post.filter((entry) => entry.type === "FK CONSTRAINT");
         const defs = parseForeignKeys(await ddl(schema.path, entries));
-        const restored = new Set(opts.targetCatalog.tables.map(tableKey));
+        // 同一个事务里写进去的 Auth 表也算"两端都在":指向它们的外键和全量恢复一样最后加,源库的孤儿行建成 NOT VALID
+        const restored = new Set([...opts.targetCatalog.tables.map(tableKey), ...(opts.auth ? AUTH_TABLE_KEYS : [])]);
         // 只有两端的数据都在链里,23503 才说明源库原有孤儿行。
         const deferred = defs.length === entries.length ? defs.filter((fk, i) => {
           if (!isDeferrableForeignKey(fk, restored)) return false;
@@ -1153,7 +1295,8 @@ END $bd$;
         const skips = JSON.parse(await query(
           "select coalesce(json_agg(json_build_array(entry_id, message) order by entry_id), '[]') from pg_temp._bd_post_skips",
         )) as Array<[number, string]>;
-        const allowed = sandboxManagedError(database.schemas);
+        // 真实目标上没有"按预期缺席":缺什么都说明这次恢复不完整,不提交
+        const allowed = real ? /(?!)/ : sandboxManagedError(database.schemas);
         for (const [id, message] of skips) {
           if (!allowed.test(message)) throw new Error(`post-data: ${message.slice(0, 500)}`);
           result.expectedSkips++;
@@ -1177,6 +1320,12 @@ END $bd$;
   END LOOP;
 END $bd$;
 `));
+      if (opts.auth?.archive.triggers.length) {
+        const { archive } = opts.auth;
+        // 用户挂在 Auth 表上的触发器(readAuthArchive 按和全量恢复同一套规则挑出来的):函数在 pre-data 里已经建好
+        await step("recreating your triggers on the Auth tables", async () =>
+          send(guarded(await ddl(archive.path, archive.triggers.map(({ entry }) => parseTocLine(entry)!)))));
+      }
       await step("restoring comments on constraints and other post-data objects", async () => {
         for (const entry of [...postComments, ...constraintComments]) {
           const script = await ddl(schema.path, [entry]);
@@ -1234,10 +1383,15 @@ END $bd$;
 
       if (opts.commit) {
         xid = await step("reading the replay transaction ID", () => query("select pg_current_xact_id()"));
+        const committing = xid;
+        if (opts.onTransactionId) {
+          // 记不下就不提交:之后要靠它查结果、接着做
+          await step("recording the replay transaction", async () => { await opts.onTransactionId!(committing, identity!); });
+        }
         commitSent = true;
-        await step("committing the replay transaction", () => send("COMMIT;\n"), true);
+        await step("committing the replay transaction", () => send("COMMIT;\n"), { endsTransaction: true });
       } else {
-        await step("rolling back the replay transaction", () => send("ROLLBACK;\n"), true);
+        await step("rolling back the replay transaction", () => send("ROLLBACK;\n"), { endsTransaction: true });
       }
       psql.child.stdin.end();
       if ((await psql.closed).code !== 0) throw await psql.psqlError();

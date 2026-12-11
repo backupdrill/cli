@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
 import type { Readable } from "node:stream";
 import { parseManifest, type Manifest } from "./manifest.js";
+import { isIncrementalManifestText } from "./incr/restore-point.js";
 import type { SnapshotReader, SnapshotStore, StorageObjectSource } from "./snapshot-store.js";
 
 /**
@@ -178,6 +179,13 @@ export async function prepareDownloadedSnapshot(
       }),
       "utf8"
     );
+    // 增量点要从链的基线读起,下载目录里没有整条链:说清楚,不报成"CLI 太旧"
+    if (isIncrementalManifestText(manifestText)) {
+      throw new Error(
+        `${snapshot} is an incremental restore point, which can't be restored from a download folder yet. ` +
+          "Restore it from the bucket, or download and restore its baseline (a full snapshot) instead."
+      );
+    }
     const manifest = parseManifest(manifestText);
     const expected: { key: string; bytes: number; sha256: string }[] = [
       { key: snapshotKey(snapshot, basename(manifest.dump.key)), bytes: manifest.dump.bytes, sha256: manifest.dump.sha256 },

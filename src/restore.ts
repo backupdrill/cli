@@ -58,6 +58,7 @@ import { primaryAuthRestoreError,
 import { parsePgDumpMajor } from "./backup.js";
 import { log } from "./log.js";
 import { schemaNamesText } from "./schema-patterns.js";
+import { finishIncrementalPoint, isIncrementalManifestText, restoreIncrementalPoint } from "./incr/restore-point.js";
 
 /** 归档可读性要求:pg_restore 必须 ≥ max(写入工具版本, 源服务端版本)——格式跟随写入工具。 */
 export function requiredRestoreToolMajor(manifest: Manifest): number {
@@ -837,6 +838,8 @@ export async function runRestore(
   const reader = await store.openSnapshot(opts.snapshot);
   const snapshot = reader.name;
   const rawManifest = await reader.readManifest();
+  // 增量点(manifest v3):从链的基线起回放到这个点(incr/restore-point.ts)。全量快照和基线照旧往下走,行为不变
+  if (isIncrementalManifestText(rawManifest)) return restoreIncrementalSnapshot(config, reader, rawManifest, opts);
   const manifest = parseManifest(rawManifest);
 
   // Storage 目标构造即校验(https + 恰为 <ref>.supabase.co):service key 只发往
@@ -1344,6 +1347,49 @@ export async function runRestore(
   }
 }
 
+/**
+ * runRestore 打开的是一个增量点:只恢复数据库(增量点不带 Storage 文件)。目标的准入和全量快照同一套:
+ * 同源阻断、确认目标、空目标、工具版本;实际的检查和恢复在 restoreIncrementalPoint 里
+ */
+async function restoreIncrementalSnapshot(
+  config: BackupConfig,
+  reader: SnapshotReader,
+  rawManifest: string,
+  opts: Parameters<typeof runRestore>[1]
+): Promise<RestoreResult> {
+  if (opts.targetSupabaseUrl) {
+    throw new Error(
+      "this is an incremental restore point: it holds the database only, so there are no Storage files to upload. " +
+        "Drop --target-supabase-url (and pass --database)."
+    );
+  }
+  if (!opts.targetDatabaseUrl) {
+    throw new Error("nothing to do: this is an incremental restore point, which holds the database only; pass --database to restore it.");
+  }
+  const chain = reader.chainObjects?.();
+  if (!chain) throw new Error("this snapshot location can't hold incremental restore points, so this one can't be read from here.");
+  // 配置里的源(连接串、Storage 端点)能导出的项目 ref:目标是其中之一就拒绝。链自己记的源 ref 由 restoreIncrementalPoint 再比一次
+  const targetRef = projectRefOf(opts.targetDatabaseUrl);
+  if (targetRef !== null && sourceProjectRefs(config).has(targetRef)) {
+    throw new Error(
+      `target project "${targetRef}" is the backup SOURCE — restoring onto the source is blocked. Point the restore at a fresh Supabase project.`
+    );
+  }
+  log.step(`${opts.dryRun ? "Dry run for" : "Restoring"} incremental restore point ${reader.name}${opts.dryRun ? " — nothing will be written" : ""}`);
+  return restoreIncrementalPoint({
+    objects: chain.objects,
+    location: chain.location,
+    point: { name: reader.name },
+    manifestText: rawManifest,
+    targetDatabaseUrl: opts.targetDatabaseUrl,
+    confirmTarget: opts.confirmTarget,
+    dryRun: opts.dryRun,
+    skipAuth: opts.skipAuth,
+    sourceDatabaseUrl: config.databaseUrl !== NO_SOURCE_DATABASE ? config.databaseUrl : undefined,
+    restoreRecords: opts.restoreRecords,
+  });
+}
+
 export interface RestoreStatus {
   /** 给人看的目标说明 */
   target: string;
@@ -1453,6 +1499,25 @@ export async function finishRestore(
   const store = opts.store ?? s3SnapshotStore(config);
   const reader = await store.openSnapshot(record.snapshot);
   const rawManifest = await reader.readManifest();
+  if (isIncrementalManifestText(rawManifest)) {
+    // 增量点:外键在恢复事务里就加好了,提交之后只剩补授权
+    log.step("Finishing the steps after the commit: grants…");
+    const save = async (phase: RestorePhase) => {
+      record = { ...record!, phase, updatedAt: new Date().toISOString() };
+      await opts.restoreRecords.save(recordKey, record).catch((error) => {
+        log.warn(`couldn't update the restore record (${(error as Error).message})`);
+      });
+    };
+    const finished = await finishIncrementalPoint({
+      targetDatabaseUrl: targetUrl,
+      manifestText: rawManifest,
+      record,
+      onGrantsApplied: () => save("grants"),
+    });
+    await save("done");
+    log.ok("The restore is finished.");
+    return finished;
+  }
   const manifest = parseManifest(rawManifest);
   // 快照名只是时间戳:核对这就是当初恢复的那一份(同一个项目、同一个 dump、一字不差的 manifest),
   // 不然授权和外键会照别的快照、或被改过的 manifest 改

@@ -43,6 +43,11 @@ export interface PlannedTable {
 export interface RestorePlan {
   target: string;
   base: string;
+  /**
+   * 基线 dump(基线 manifest 里记的,经基线 manifest 的 sha256 核过)。只有从基线起步的表才把它放进依赖集;
+   * 回放只在有这样的表时才读它
+   */
+  baseDump: FileRef;
   chain: string[];
   tables: PlannedTable[];
   dependencies: FileRef[];
@@ -359,5 +364,5 @@ export async function planRestore(
     if (failed !== undefined) throw new ChainRefusal("unavailable_dependency", `${status.point}: ${failed}`);
   }
 
-  return { target: targetName, base: baseName, chain, tables, dependencies: [...dependencies.values()] };
+  return { target: targetName, base: baseName, baseDump: { key: base.dump.key, sha256: base.dump.sha256, bytes: base.dump.bytes }, chain, tables, dependencies: [...dependencies.values()] };
 }

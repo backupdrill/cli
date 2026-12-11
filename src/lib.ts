@@ -11,7 +11,7 @@ export type { RestoreRecord, RestoreRecordStore, RestorePhase } from "./restore-
 // RECOVERY.md:自有桶、托管 worker 的 Google Drive 目标、托管存储的下载三种目标共用 renderRunbook 这一份,
 // 只有"文件在哪、怎么拿到"不同。授权 SQL 和 Auth 用户那几段也单独导出(老调用方)
 export { recoveryGrantsSql } from "./grants.js";
-export { authRecoveryText, renderRunbook, renderRecoveryDoc } from "./recovery-doc.js";
+export { authRecoveryText, renderRunbook, renderRecoveryDoc, renderIncrementalRecoveryDoc, MIN_INCREMENTAL_RESTORE_CLI } from "./recovery-doc.js";
 export type { AuthRecoveryText, RecoveryDocPlace, RecoveryDocSource, RecoveryDocDownloadSource, RunbookContext, DownloadRunbookContext, RecoveryDocContext } from "./recovery-doc.js";
 // 身份判定三件套对外导出:托管 worker 用它们与 app 侧 shared 的副本做同规则回归(交叉审查)
 export { projectRefOf, assertNoHostOverride, libpqChildEnv } from "./restore-engine.js";
@@ -98,7 +98,12 @@ export { parseManifest } from "./manifest.js";
 export type { ChainSource, PlannedTable, RestorePlan } from "./incr/plan.js";
 export { deleteBucketSql } from "./incr/bucket-sql.js";
 export { replayChain } from "./incr/replay.js";
-export type { ReplayDatabase, ReplayInputs } from "./incr/replay.js";
+export type { ReplayAuth, ReplayDatabase, ReplayInputs } from "./incr/replay.js";
+// 恢复一个增量点到空的目标库(CLI restore 和托管恢复共用;结果和 runRestore 只恢复数据库时同一个形状)
+export { restoreIncrementalPoint, finishIncrementalPoint, isIncrementalManifestText } from "./incr/restore-point.js";
+export type { IncrementalRestoreOptions, IncrementalPointRef } from "./incr/restore-point.js";
+export { s3ChainObjects } from "./incr/chain-objects.js";
+export type { ChainObjects } from "./incr/chain-objects.js";
 // 增量备份给引擎的钩子(主 dump 导入调用方持有的快照、字节流副本)
 export type { IncrementalHooks } from "./backup.js";
 export { pgDumpConnection } from "./backup.js";
