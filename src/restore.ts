@@ -1379,7 +1379,8 @@ async function restoreIncrementalSnapshot(
   return restoreIncrementalPoint({
     objects: chain.objects,
     location: chain.location,
-    point: { name: reader.name },
+    // 用读 manifest 的那个键,不按点名重拼:--snapshot 指到暂存区时,规划器要知道它是暂存的(没有提交时的 sha256 就拒绝)
+    point: { manifestKey: chain.manifestKey, manifestSha256: null },
     manifestText: rawManifest,
     targetDatabaseUrl: opts.targetDatabaseUrl,
     confirmTarget: opts.confirmTarget,

@@ -1048,7 +1048,20 @@ visible to anyone else until then, and \`ROLLBACK\` (or closing \`psql\`) undoes
    \`manifest.json\` back to the baseline (${markdownCode(chain.base.manifestKey)}). Each parent's
    \`manifest.json\` must hash to the \`chain.parent.manifestSha256\` written in the
    point after it. Don't use a point whose \`.incr/status/<point>.json\` says it failed.
-2. **Tables.** \`BEGIN;\` then \`\\i pre-data.sql\`. Drop the CHECK constraints it
+2. **Tables.** \`BEGIN;\`${
+     authIncluded
+       ? ` First the Auth users, before anything that points at them: write them out
+   with \`pg_restore -a -n auth -t users -t identities -f auth.sql auth.dump\` (outside the
+   session; ${markdownCode(auth!.dump!.key)}), then \`\\i auth.sql\` and the SQL below, which voids
+   password-reset and email-change links sent before the backup:
+
+\`\`\`sql
+${CLEAR_PENDING_AUTH_SQL.trim()}
+\`\`\`
+
+  `
+       : ""
+   } Then \`\\i pre-data.sql\`. Drop the CHECK constraints it
    created on the restored tables (you add them back in step 6), and add only the
    \`PRIMARY KEY\` constraints from \`post-data.sql\`.
 3. **Starting copy of each table.** For each table in this point's \`tables\`, walk
@@ -1081,9 +1094,7 @@ drop table _bd_rows; drop table _bd_keep;
    \`manifest.json\`.${
      authIncluded
        ? `
-   Copy \`auth.users\` and then \`auth.identities\` from ${markdownCode(auth!.dump!.key)}
-   (\`pg_restore -a -t users -t identities -n auth -f auth.sql auth.dump\` outside the
-   session, then \`\\i auth.sql\`).`
+   Your own triggers on \`auth.users\` aren't recreated by these steps: add them back now.`
        : ""
    }
 7. **Compare before you commit.** \`gunzip\` ${markdownCode(chain.meta.digests.key)}: for each

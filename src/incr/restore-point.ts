@@ -10,7 +10,7 @@
  * 回放在 \restrict 下执行(见 replay.ts)。
  */
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -18,6 +18,7 @@ import type { AuthSection, Manifest } from "../manifest.js";
 import { assertGrantedObjects } from "../manifest.js";
 import type { GrantedObject } from "../grants.js";
 import { grantsCheck, recoveryGrantsSql } from "../grants.js";
+import { orphanedForeignKeysCheck } from "../orphaned-foreign-keys.js";
 import {
   authRestoreNotes,
   authRestorePreflight,
@@ -39,7 +40,7 @@ import type { DrillCheck } from "../drill.js";
 import type { RestoreAuthResult, RestoreResult } from "../restore.js";
 import { log } from "../log.js";
 import { schemaNamesText } from "../schema-patterns.js";
-import { manifestVersionOf, parseCatalog, parseDigests, parseIncrementalManifest, parsePointStatus, type Catalog, type IncrementalManifest } from "./format.js";
+import { manifestVersionOf, parseCatalog, parseDigests, parseIncrementalManifest, parsePointStatus, type Catalog, type FileRef, type IncrementalManifest } from "./format.js";
 import { ChainRefusal, locatePoint, planRestore, type ChainSource, type RestorePlan } from "./plan.js";
 import { checkReplayable, replayChain } from "./replay.js";
 import { sameDatabaseTarget } from "../restore.js";
@@ -182,7 +183,10 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
       return file.path;
     };
     const gunzipped = async (ref: { key: string; sha256: string }, maxBytes: number) => {
-      const data = await readFile(await localPath(ref));
+      const path = await localPath(ref);
+      // 压缩文件本身也有上限:读进内存之前先看大小
+      if ((await stat(path)).size > maxBytes) throw new Error(`${ref.key} is larger than ${maxBytes} bytes`);
+      const data = await readFile(path);
       try {
         return gunzipSync(data, { maxOutputLength: maxBytes }).toString("utf8");
       } catch (error) {
@@ -232,6 +236,7 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
       blockers.push(message);
       log.error(message);
     };
+    opts.signal?.throwIfAborted();
     const target = await describeRestoreTarget(targetUrl, manifest.database.schemas, manifest.database.extensions.map((e) => e.name));
     if (target.major !== sourceMajor) {
       // 主版本不同不能逐桶对账(PRD §3.7 目标环境):不往下查,直接给出路
@@ -296,7 +301,9 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
     } else if (authSection) {
       const authPath = await localPath(authSection.dump!);
       archive = await readAuthArchive(authPath, { auth: authSection, database: { schemas: manifest.database.schemas } } as unknown as Manifest, workdir);
+      opts.signal?.throwIfAborted();
       const authBlockers = await authRestorePreflight(targetUrl, archive);
+      opts.signal?.throwIfAborted();
       if (authBlockers.length) throw blockerError(authBlockers.map((b) => `auth: ${b}`), !!opts.dryRun);
       log.ok("auth: the target can take the Auth users; they'd be restored with the database in one transaction");
     }
@@ -323,14 +330,15 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
       `Restoring baseline ${baseName} and replaying ${plan.chain.length - 1} incremental point(s) into the target in one transaction` +
         (archive ? ", with the Auth users…" : "…")
     );
+    let replayed: Awaited<ReturnType<typeof replayChain>>;
     try {
-      await replayChain({
+      replayed = await replayChain({
         plan,
         targetCatalog: catalog,
         inputs: { localPath },
         schemaRef: manifest.chain.meta.schema,
         sequencesRef: manifest.sequences,
-        baseDumpRef: plan.baseDump,
+        baseDumpRef: baseDumpOf(plan),
         databaseUrl: targetUrl,
         pgRestoreBin: resolvePgRestoreBin(),
         psqlBin: resolvePsqlBin(),
@@ -338,8 +346,9 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
         target: "real",
         database: { schemas: manifest.database.schemas, extensions: manifest.database.extensions },
         reconcile: digests,
-        // 授权在同一个事务里按 manifest 设好再提交;提交后 afterCommit 再按同一份核对一遍
-        grantsSql: recoveryGrantsSql({ schemas: manifest.database.schemas, grants }),
+        // 提交前在同一个事务里先把 API 角色的权限全收走(名字取自目标目录),提交后 afterCommit 按目标目录核对着补回:
+        // 中途断掉时目标是"全关着",不是"目标默认授权全开着"
+        revokeSql: recoveryGrantsSql({ schemas: manifest.database.schemas, grants: [] }),
         ...(archive && authSection ? { auth: { archive, rows: authSection.rows! } } : {}),
         // 写 COMMIT 之前先记下来;记不下就不提交(抛错 → 回滚)
         onTransactionId: async (xid, identity) => {
@@ -405,6 +414,8 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
       },
     ];
     if (after.grants) checks.push(grantsCheck(after.grants, "restore"));
+    // 数据一行不少,外键也在(只是不回头查源库原有的孤儿行):算通过,写进报告让人看见(和全量恢复一样)
+    if (replayed.orphanedForeignKeys.length) checks.push(orphanedForeignKeysCheck(replayed.orphanedForeignKeys));
     for (const check of checks) (check.pass ? log.ok : log.warn)(`${check.name}: ${check.detail}`);
     await advance("done");
     const result: RestoreResult = {
@@ -413,6 +424,7 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
       databaseChecks: checks,
       databaseVerified: checks.every((check) => check.pass),
       storageFilesWritten: 0,
+      ...(replayed.orphanedForeignKeys.length ? { orphanedForeignKeys: replayed.orphanedForeignKeys } : {}),
     };
     if (authResult) result.auth = authResult;
     if (archive && authSection) {
@@ -468,6 +480,11 @@ export async function finishIncrementalPoint(opts: {
   };
   // Auth 用户在恢复事务里就写完了;这里只补授权,不重复报告(恢复时可能用了 --skip-auth,manifest 看不出来)
   return result;
+}
+
+function baseDumpOf(plan: RestorePlan): FileRef {
+  if (!plan.baseDump) throw new Error("the restore plan doesn't name the baseline dump");
+  return plan.baseDump;
 }
 
 function storageListed(manifest: IncrementalManifest): boolean {

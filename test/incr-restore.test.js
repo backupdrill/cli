@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -22,6 +22,7 @@ import {
 } from "../dist/lib.js";
 import { replayChain } from "../dist/incr/replay.js";
 import { quoteIdent } from "../dist/restore-engine.js";
+import { restoreRecordKey } from "../dist/restore-record.js";
 import { AUTH_DDL, SETUP, sql, startPostgres } from "./auth-fixtures.js";
 import { startFakeS3 } from "./fake-s3.js";
 
@@ -276,6 +277,10 @@ test("Docker: CLI restore 和库函数把增量点恢复到空库;对账不符�
       insert into auth.users (id, email) values ('55555555-5555-5555-5555-555555555555', 'new@example.test');
       insert into auth.identities (user_id, provider, provider_id) values ('55555555-5555-5555-5555-555555555555', 'email', 'x5');
       insert into public.events (id, account, payload) values (4, '00000000-0000-4000-8000-000000000001', 'late');
+      -- 源库里绕过外键写进去的一行孤儿(外键本身是有效的):恢复后这条外键建成 NOT VALID,数据一行不少
+      set session_replication_role = replica;
+      insert into public.events (id, account, payload) values (5, '00000000-0000-4000-8000-000000000099', 'orphan');
+      reset session_replication_role;
       select nextval('public.ticket_seq');`);
     const authPath = join(work, "p3-auth.dump");
     await run(pgDump, ["-w", "-d", admin, "--format=custom", "--no-owner", "--no-privileges",
@@ -341,10 +346,27 @@ test("Docker: CLI restore 和库函数把增量点恢复到空库;对账不符�
         (select count(*)::int from pg_constraint where conrelid = 'public.profiles'::regclass and contype = 'f') as profile_fks,
         (select count(*)::int from pg_trigger where tgrelid = 'auth.users'::regclass and not tgisinternal) as auth_triggers`);
       assert.deepEqual(state, { granted: true, check_valid: true, profile_fks: 1, auth_triggers: 1 });
+      // 源库原有孤儿行的外键建成 NOT VALID,写进结果
+      assert.deepEqual(result.orphanedForeignKeys.map((fk) => [fk.constraint, fk.table, fk.referencedTable]),
+        [["events_account_fkey", "public.events", "public.accounts"]]);
+      assert.ok(result.databaseChecks.some((check) => check.name === "foreign keys" && check.pass && /1 added as NOT VALID/.test(check.detail)));
       // 恢复记录:--status 说已提交、做完了
       const status = await runCli(["restore", "--status"], env(target));
       assert.equal(status.code, 0, status.stderr);
       assert.match(status.stdout + status.stderr, /committed/);
+
+      // 提交了、授权那一步没做完(记录停在 committed):restore --finish 按目标目录补回授权
+      await sql(target, "revoke all on public.accounts from authenticated");
+      const recordPath = join(work, "state", `${restoreRecordKey(target)}.json`);
+      const record = JSON.parse(await readFile(recordPath, "utf8"));
+      assert.equal(record.phase, "done");
+      assert.equal(record.manifestSha256, p3.manifestSha256);
+      await writeFile(recordPath, JSON.stringify({ ...record, phase: "committed" }));
+      const finished = await runCli(["restore", "--finish", "--confirm-target", "127.0.0.1"], env(target));
+      assert.equal(finished.code, 0, finished.stderr);
+      assert.equal(JSON.parse(finished.stdout).databaseVerified, true);
+      assert.equal((await sql(target, "select has_table_privilege('authenticated', 'public.accounts', 'select') as ok")).rows[0].ok, true);
+      assert.equal(JSON.parse(await readFile(recordPath, "utf8")).phase, "done");
     });
 
     await t.test("库函数恢复中间的点,和那一刻的源库一样;不带 Auth 用户时指向它们的外键让整笔回滚", async () => {
@@ -410,6 +432,16 @@ test("Docker: CLI restore 和库函数把增量点恢复到空库;对账不符�
       // 同一个目标修好原因(这里换成好的点)原地重跑就成功
       const retry = await restoreCli(p2.name, target);
       assert.equal(retry.code, 0, retry.stderr);
+    });
+
+    await t.test("--snapshot 指到暂存区的点:CLI 没有提交时的 sha256,不恢复", async () => {
+      const staged = `.incr/staging/${p3.name}-x/${p3.name}`;
+      writer.put(`${root}/${staged}/manifest.json`, fake.objects.get(p3.manifestKey));
+      const target = await freshTarget();
+      const res = await restoreCli(staged, target);
+      assert.equal(res.code, 1);
+      assert.match(res.stderr, /is a staged point: restoring it needs the checksum recorded when it was committed/);
+      assert.equal(await publicTables(target), 0);
     });
 
     await t.test("目标非空:空目标门拦下,什么都不写", async () => {

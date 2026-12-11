@@ -47,7 +47,7 @@ export interface RestorePlan {
    * 基线 dump(基线 manifest 里记的,经基线 manifest 的 sha256 核过)。只有从基线起步的表才把它放进依赖集;
    * 回放只在有这样的表时才读它
    */
-  baseDump: FileRef;
+  baseDump?: FileRef;
   chain: string[];
   tables: PlannedTable[];
   dependencies: FileRef[];

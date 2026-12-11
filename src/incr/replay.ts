@@ -21,7 +21,7 @@ import {
 import { MAX_COPY_HEADER, parseCopyHeader, parseCreateSchemas, parseForeignKeys, unquoteIdent } from "../dump-sql.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "../interrupt.js";
 import type { ExtensionInfo } from "../manifest.js";
-import { isDeferrableForeignKey, notValidStatement, tableKey } from "../orphaned-foreign-keys.js";
+import { isDeferrableForeignKey, notValidStatement, tableKey, type OrphanedForeignKey } from "../orphaned-foreign-keys.js";
 import {
   assertNoHostOverride,
   credentialSafeDbArgs,
@@ -786,7 +786,7 @@ function materializedViewsSql(existing: number[]): string {
  * 预检通过就意味着回放不会因为这些原因一上来就拒绝
  */
 export function checkReplayable(opts: Pick<Parameters<typeof replayChain>[0],
-  "target" | "reconcile" | "auth" | "onTransactionId" | "grantsSql" | "databaseUrl" | "database" | "targetCatalog" | "plan">,
+  "target" | "reconcile" | "auth" | "onTransactionId" | "revokeSql" | "databaseUrl" | "database" | "targetCatalog" | "plan">,
 ): { real: boolean; byteaOutput: ReturnType<typeof sourceByteaOutput>; catalog: Map<number, CatalogTable> } {
   if (opts.target !== "sandbox" && opts.target !== "real") {
     throw new Error("incremental replay needs an explicit target: \"sandbox\" (a drill sandbox) or \"real\" (an empty restore target)");
@@ -803,8 +803,8 @@ export function checkReplayable(opts: Pick<Parameters<typeof replayChain>[0],
   // 只看计划和目录就能判定的拒绝条件,在连库、下载之前查完,不白装几小时基线
   const { database, reconcile } = opts;
   validateReplayDatabase(database);
-  if (opts.grantsSql !== undefined && (!real || typeof opts.grantsSql !== "string" || !opts.grantsSql)) {
-    throw new Error("grantsSql is only for a real restore target and must be the SQL from recoveryGrantsSql");
+  if (opts.revokeSql !== undefined && (!real || typeof opts.revokeSql !== "string" || !opts.revokeSql)) {
+    throw new Error("revokeSql is only for a real restore target");
   }
   const byteaOutput = sourceByteaOutput(opts.targetCatalog.sessionSettings);
   const catalog = new Map(opts.targetCatalog.tables.map((table) => [table.oid, table]));
@@ -852,10 +852,11 @@ export async function replayChain(opts: {
    */
   onTransactionId?: (xid: string, identity: TargetIdentity) => Promise<void> | void;
   /**
-   * 只用于 real:recoveryGrantsSql 生成的授权 SQL(先收走 API 角色在恢复对象上的全部权限,再按 manifest 补回)。
-   * 对账通过后、COMMIT 之前在同一个事务里执行:提交那一刻权限就是源库的样子,不留"数据在、目标默认授权还开着"的空档
+   * 只用于 real:收走 PUBLIC 和 API 角色在恢复出来的对象上全部权限的 SQL(recoveryGrantsSql 给空授权表生成,
+   * 对象名全取自目标目录)。对账通过后、COMMIT 之前在同一个事务里执行:提交那一刻目标的默认授权不会把源库关着的
+   * 东西开着;按 manifest 补回授权在提交后由调用方做(按目标目录核对,manifest 里的名字不进 SQL 文本)
    */
-  grantsSql?: string;
+  revokeSql?: string;
   /** 调用方的截止或取消:触发时结束 psql,服务器回滚整笔事务(工件里的 SQL 可以先把 statement_timeout 关掉) */
   signal?: AbortSignal;
 }): Promise<{
@@ -869,6 +870,8 @@ export async function replayChain(opts: {
   extensionsAtOtherVersions: string[];
   /** 提供 reconcile 且对账通过时为 true */
   reconciled: boolean;
+  /** 两端都在恢复里、因源库原有孤儿行降成 NOT VALID 的外键 */
+  orphanedForeignKeys: OrphanedForeignKey[];
 }> {
   const { real, byteaOutput, catalog } = checkReplayable(opts);
   const { database, reconcile } = opts;
@@ -1018,6 +1021,7 @@ export async function replayChain(opts: {
     const result = {
       tablesLoaded: 0, rowsReplayed: 0, expectedSkips: 0, unavailableExtensions: [] as string[], extensionsAtOtherVersions: [] as string[],
       reconciled: false,
+      orphanedForeignKeys: [] as OrphanedForeignKey[],
     };
     let xid: string | undefined;
     let identity: TargetIdentity | undefined;
@@ -1328,9 +1332,21 @@ END $bd$;
         return deferred;
       });
       for (const fk of foreignKeys) {
-        await step(`restoring foreign key ${quoteIdent(fk.constraint)} on ${qualified(fk.table.schema, fk.table.name)}`, () =>
+        const table = qualified(fk.table.schema, fk.table.name);
+        const valid = await step(`restoring foreign key ${quoteIdent(fk.constraint)} on ${table}`, async () => {
           // 异常块是子事务,加外键失败后仍能在同一个回放事务里降为 NOT VALID。
-          send(`DO ${literal(`BEGIN EXECUTE ${literal(fk.statement)}; EXCEPTION WHEN foreign_key_violation THEN EXECUTE ${literal(notValidStatement(fk.statement))}; END;`)};\n`));
+          await send(`DO ${literal(`BEGIN EXECUTE ${literal(fk.statement)}; EXCEPTION WHEN foreign_key_violation THEN EXECUTE ${literal(notValidStatement(fk.statement))}; END;`)};\n`);
+          return query(`select c.convalidated from pg_catalog.pg_constraint c where c.conrelid OPERATOR(pg_catalog.=) ${literal(table)}::pg_catalog.regclass
+            and c.conname OPERATOR(pg_catalog.=) ${literal(fk.constraint)}::pg_catalog.name and c.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog.char`);
+        });
+        // 降成 NOT VALID 的:和全量恢复一样写进结果,让人看见源库原有的孤儿行(数据一行不少)
+        if (valid === "false") {
+          result.orphanedForeignKeys.push({
+            constraint: fk.constraint, table: `${fk.table.schema}.${fk.table.name}`,
+            referencedTable: `${fk.references.schema}.${fk.references.name}`,
+            columns: fk.columns, referencedColumns: fk.referencedColumns, matchFull: fk.matchFull, orphanRows: null,
+          });
+        }
       }
       await step("restoring CHECK constraints", () => send(`DO $bd$ DECLARE c record; bad boolean; BEGIN
   FOR c IN SELECT * FROM pg_temp._bd_checks ORDER BY conrelid, conname LOOP
@@ -1405,7 +1421,7 @@ END $bd$;
       }
 
       if (opts.commit) {
-        if (opts.grantsSql) await step("setting the API grants as they were at backup time", () => send(`${opts.grantsSql}\n`));
+        if (opts.revokeSql) await step("taking API access off the restored objects until the grants are set", () => send(`${opts.revokeSql}\n`));
         xid = await step("reading the replay transaction ID", () => query("select pg_current_xact_id()"));
         const committing = xid;
         if (opts.onTransactionId) {

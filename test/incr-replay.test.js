@@ -454,7 +454,10 @@ test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体�
     await setupSource(src);
     const { reconcile, sequenceNames, save, dumpSchema, ...inputs } = await fixture(dir, src);
     const opts = { ...inputs, databaseUrl, pgRestoreBin: pgRestore, psqlBin: psql, commit: true, target: "sandbox" };
-    const replayResult = { tablesLoaded: 9, rowsReplayed: 12, expectedSkips: 2, unavailableExtensions: [], extensionsAtOtherVersions: [], reconciled: false };
+    const replayResult = { tablesLoaded: 9, rowsReplayed: 12, expectedSkips: 2, unavailableExtensions: [], extensionsAtOtherVersions: [], reconciled: false,
+      // plain 里那行 orphan 指向回放中删掉的 item:外键降成 NOT VALID,写进结果
+      orphanedForeignKeys: [{ constraint: "plain_item_id_fkey", table: "public.plain", referencedTable: "public.renamed items",
+        columns: ["item_id"], referencedColumns: ["id"], matchFull: false, orphanRows: null }] };
     const assertEmpty = async () => assert.equal((await sql(target, `SELECT relname FROM pg_class
       WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','m','S','v')`)).trim(), "");
 
