@@ -1021,8 +1021,12 @@ there's a newer baseline in \`${ctx.prefix}/${ctx.projectName}/\` (a folder with
 ## Check the point before you rely on it
 
 \`${ctx.prefix}/${ctx.projectName}/.incr/status/${ctx.snapshot}.json\` says whether this point
-passed its check. A point whose status says \`failed\`, or a point after one, isn't
-restorable; use an earlier point or the baseline.
+is still sound. No file, or \`"state": "ok"\`, means it is. \`"verify_failed"\` with
+\`"reason": "data_mismatch"\` means the data didn't check out: neither that point nor any
+point after it in the chain can be restored. Any other \`"verify_failed"\` or
+\`"unavailable"\` lists the files in \`failedObjects\`: only points that need one of those
+files are affected. The CLI reads these files and refuses an affected point; use an
+earlier point or the baseline.
 
 ## Replaying by hand
 
@@ -1047,7 +1051,7 @@ visible to anyone else until then, and \`ROLLBACK\` (or closing \`psql\`) undoes
 1. **Chain.** From this point, follow \`chain.parent.manifestKey\` in each
    \`manifest.json\` back to the baseline (${markdownCode(chain.base.manifestKey)}). Each parent's
    \`manifest.json\` must hash to the \`chain.parent.manifestSha256\` written in the
-   point after it. Don't use a point whose \`.incr/status/<point>.json\` says it failed.
+   point after it. Check every point's status file as described above.
 2. **Tables.** \`BEGIN;\`${
      authIncluded
        ? ` First the Auth users, before anything that points at them: write them out
@@ -1064,13 +1068,19 @@ ${CLEAR_PENDING_AUTH_SQL.trim()}
    } Then \`\\i pre-data.sql\`. Drop the CHECK constraints it
    created on the restored tables (you add them back in step 6), and add only the
    \`PRIMARY KEY\` constraints from \`post-data.sql\`.
-3. **Starting copy of each table.** For each table in this point's \`tables\`, walk
-   back to the newest point where it has a \`full\` file, or to the baseline. A
-   \`full\` file is a \`COPY\` body: \`\\copy <table> (<full.columns>) from '<file>'\`.
-   From the baseline, write the table's data out first
-   (\`pg_restore -a -t <table> -f <table>.sql ${baseDir}/dump.pgcustom\`, outside the
-   session) and \`\\i\` it.
-4. **Changes, oldest first.** For every later point that lists the table as
+3. **Starting copy of each table.** The tables to restore are the ones in this
+   point's catalog (${markdownCode(chain.meta.catalog.key)}, gzip'd JSON), not only the ones
+   in its \`tables\` list: a table that didn't change has no entry here. Match tables
+   across points by \`oid\`, since a table may have been renamed. For each one, walk
+   back from this point to the newest point whose \`tables\` has a \`full\` file for
+   that \`oid\`, or to the baseline. A \`full\` file is a \`COPY\` body:
+   \`\\copy <table> (<full.columns>) from '<file>'\`. From the baseline, look the
+   \`oid\` up in the baseline's catalog (${markdownCode(chain.base.catalog.key)}) to get the
+   table's name then, write its data out
+   (\`pg_restore -a -n <schema then> -t <name then> -f <table>.sql ${baseDir}/dump.pgcustom\`,
+   outside the session), change the table name in its \`COPY\` line to today's name,
+   and \`\\i\` it.
+4. **Changes, oldest first.** For every point after that start that lists the table's \`oid\` as
    \`rows\` (the bucket of a row is computed the same way as in step 7):
 
 \`\`\`sql

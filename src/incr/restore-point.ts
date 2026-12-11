@@ -33,7 +33,7 @@ import {
   projectRefOf,
   userObjectCountSql,
 } from "../restore-engine.js";
-import { localPgRestoreMajor, pgRestoreProblem, resolvePgRestoreBin, resolvePsqlBin, restoreToolTargetBlocker } from "../pgbin.js";
+import { localPgRestoreMajor, pgRestoreProblem, resolvePgRestoreBin, resolvePsqlBin } from "../pgbin.js";
 import { connectPg } from "../supabase-ca.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "../restore-record.js";
 import type { DrillCheck } from "../drill.js";
@@ -43,7 +43,7 @@ import { schemaNamesText } from "../schema-patterns.js";
 import { manifestVersionOf, parseCatalog, parseDigests, parseIncrementalManifest, parsePointStatus, type Catalog, type FileRef, type IncrementalManifest } from "./format.js";
 import { ChainRefusal, locatePoint, planRestore, type ChainSource, type RestorePlan } from "./plan.js";
 import { checkReplayable, replayChain } from "./replay.js";
-import { sameDatabaseTarget } from "../restore.js";
+import { assertConfirmedTarget, sameDatabaseTarget } from "../restore.js";
 import { MAX_CATALOG_BYTES, MAX_DIGESTS_BYTES, MAX_TEXT_BYTES, type ChainObjects } from "./chain-objects.js";
 
 /** manifest 原文是不是增量点(v3)。全量快照和基线是 v2(及更早),照旧走 runRestore 的全量路径 */
@@ -264,10 +264,9 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
       block("local pg_restore missing or version unparseable — set BACKUPDRILL_PG_RESTORE");
     } else if (toolMajor < sourceMajor) {
       block(`local pg_restore v${toolMajor} can't read archives from PostgreSQL ${sourceMajor} — install postgresql client ${sourceMajor}+`);
-    } else {
-      const tooNew = restoreToolTargetBlocker(toolMajor, target.major, sourceMajor);
-      if (tooNew) block(tooNew);
     }
+    // 全量恢复的"客户端比目标新"闸(restoreToolTargetBlocker)这里不用:回放只用 pg_restore 把归档转成 SQL,
+    // 旧目标不认识的 SET transaction_timeout 由回放自己去掉,其余语句都经 psql 在目标上执行
     const unpatched = toolMajor === null ? null : await pgRestoreProblem(libpqChildEnv());
     if (unpatched) block(unpatched);
     const psqlIssue = await psqlProblem();
@@ -314,7 +313,7 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
     }
 
     // ── 正式执行 ─────────────────────────────────────────────────────────────────
-    assertConfirmed(opts.confirmTarget, targetUrl);
+    assertConfirmedTarget(opts.confirmTarget, targetUrl);
     const records = opts.restoreRecords;
     const recordKey = restoreRecordKey(targetUrl);
     let record: RestoreRecord | null = null;
@@ -348,7 +347,8 @@ export async function restoreIncrementalPoint(opts: IncrementalRestoreOptions): 
         reconcile: digests,
         // 提交前在同一个事务里先把 API 角色的权限全收走(名字取自目标目录),提交后 afterCommit 按目标目录核对着补回:
         // 中途断掉时目标是"全关着",不是"目标默认授权全开着"
-        revokeSql: recoveryGrantsSql({ schemas: manifest.database.schemas, grants: [] }),
+        // (收权语句写的是 Supabase 的三个 API 角色:目标上没有它们时也就没有它们的默认授权,不收)
+        ...(target.hasApiRoles ? { revokeSql: recoveryGrantsSql({ schemas: manifest.database.schemas, grants: [] }) } : {}),
         ...(archive && authSection ? { auth: { archive, rows: authSection.rows! } } : {}),
         // 写 COMMIT 之前先记下来;记不下就不提交(抛错 → 回滚)
         onTransactionId: async (xid, identity) => {
@@ -499,25 +499,6 @@ function grantsOf(manifest: IncrementalManifest): GrantedObject[] {
   return grants;
 }
 
-/** 和全量恢复同一道确认:用户亲手打一遍目标的项目 ref(非 Supabase 目标是主机名) */
-function assertConfirmed(confirmTarget: string | undefined, targetUrl: string): void {
-  let expected = projectRefOf(targetUrl);
-  if (!expected) {
-    try {
-      expected = new URL(targetUrl).hostname || null;
-    } catch {
-      expected = null;
-    }
-  }
-  if (!expected) throw new Error("cannot derive the target's identity from the given URL — refusing to write without a confirmable target.");
-  if (confirmTarget !== expected) {
-    throw new Error(
-      `restore writes to target "${expected}" — confirm by re-running with --confirm-target ${expected} ` +
-        "(use --dry-run first to preview all checks without writing)."
-    );
-  }
-}
-
 function blockerError(blockers: string[], dryRun: boolean): Error {
   return new Error(
     dryRun
@@ -530,13 +511,14 @@ async function describeRestoreTarget(
   targetUrl: string,
   schemas: string[],
   extensions: string[]
-): Promise<{ major: number; encoding: string; objects: number; missingExtensions: string[] }> {
+): Promise<{ major: number; encoding: string; objects: number; missingExtensions: string[]; hasApiRoles: boolean }> {
   const client = await connectPg(targetUrl);
   try {
-    const { rows: [row] } = await client.query<{ version: number; encoding: string; objects: string; available: string[] }>(
+    const { rows: [row] } = await client.query<{ version: number; encoding: string; objects: string; available: string[]; api_roles: boolean }>(
       `select current_setting('server_version_num')::int as version, current_setting('server_encoding') as encoding,
               ${userObjectCountSql("$1::text[]")} as objects,
-              array(select name from pg_available_extensions where name = any($2::text[])) as available`,
+              array(select name from pg_available_extensions where name = any($2::text[])) as available,
+              (select count(*) = 3 from pg_roles where rolname in ('anon', 'authenticated', 'service_role')) as api_roles`,
       [schemas, extensions]
     );
     const available = new Set(row.available);
@@ -545,6 +527,7 @@ async function describeRestoreTarget(
       encoding: row.encoding,
       objects: Number(row.objects),
       missingExtensions: extensions.filter((name) => !available.has(name)),
+      hasApiRoles: row.api_roles,
     };
   } finally {
     await client.end();
