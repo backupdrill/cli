@@ -597,6 +597,237 @@ export async function installExtensions(
 }
 
 /**
+ * 沙箱专用:Supabase 自带、沙箱镜像装不上的扩展,建同名空表顶替它们自己的表(2.17.0)。
+ *
+ * 触因(2026-12-11,真实用户):用户 schema 里的视图 JOIN 了 pg_net 的 net._http_response。
+ * Supabase 上 pg_net 现成,真实恢复没问题;沙箱是普通 Postgres 镜像,装不上 pg_net,视图在 pre-data
+ * 就建不出来,整个 schema 被判成恢复不了、排除在备份之外。pg_cron 的 cron.job 同理。
+ *
+ * 表和列写死,取自 supabase/postgres 17.6.1.084 上新装的 pg_net 0.20.0 / pg_cron 1.6.4 的 pg_dump(连非空、主键、默认值、
+ * net.http_method 类型一起,交叉审查 2026-12-11),
+ * 不照用户源库的样子建:恢复目标是新建的 Supabase 项目,只有新装的扩展会有的表和列才能算数。
+ * 源库上多出来的列、ALTER EXTENSION ADD 进去的表,视图引用了照样建不出来,演练如实失败(交叉审查 2026-12-11)。
+ * 只建表结构,不建函数:恢复时 plpgsql 函数体不检查,视图和列默认值才会在建的时候解析到表。
+ * 这两个扩展的 schema(net、cron)是扩展自己的,托管服务的备份范围永远不含它们;CLI 用户硬要
+ * 把它们纳入范围时不顶替,由转储自己负责。
+ */
+/**
+ * grants:Supabase 上 postgres(恢复用的角色)对这几张表除了读以外还有的权限,决定用户的外键、触发器能不能建。
+ * 取自 supabase/postgres 17.6.1.084:net 两张表对 PUBLIC 全开;cron.job_run_details 对 postgres 开 REFERENCES、UPDATE;
+ * cron.job 只能读(UPDATE 决定物化视图里锁行的查询能不能跑)。cron 两张表的 TRIGGER 按 Supabase 2026-07-30 的迁移(revoke_trigger_on_cron_tables_from_postgres)算没有。
+ */
+type StandInPrivilege = "REFERENCES" | "TRIGGER" | "UPDATE";
+const EXTENSION_STAND_INS = new Map<string, { schema: string; sql: string; grants: Record<string, StandInPrivilege[]> }>([
+  [
+    "pg_net",
+    {
+      schema: "net",
+      grants: {
+        "net._http_response": ["REFERENCES", "TRIGGER", "UPDATE"],
+        "net.http_request_queue": ["REFERENCES", "TRIGGER", "UPDATE"],
+      },
+      // pg_dump 出来的原样(列、非空、默认值、类型 net.http_method、对 PUBLIC 的授权);只去掉 pg_net 自己函数驱动的部分。
+      // 序列不写 unlogged:PostgreSQL 14 不认,整段会失败(交叉审查 2026-12-11);空序列记不记日志不影响演练
+      sql: `create schema if not exists net;
+        create domain net.http_method as text
+          constraint http_method_check check ((value ~~* 'get'::text) or (value ~~* 'post'::text) or (value ~~* 'delete'::text));
+        create type net.request_status as enum ('PENDING', 'SUCCESS', 'ERROR');
+        create type net.http_response as (status_code integer, headers jsonb, body text);
+        create type net.http_response_result as (status net.request_status, message text, response net.http_response);
+        create unlogged table net._http_response (
+          id bigint, status_code integer, content_type text, headers jsonb, content text, timed_out boolean, error_msg text,
+          created timestamp with time zone default pg_catalog.now() not null);
+        create index _http_response_created_idx on net._http_response using btree (created);
+        create unlogged table net.http_request_queue (
+          id bigint not null, method net.http_method not null, url text not null, headers jsonb, body bytea,
+          timeout_milliseconds integer not null);
+        create sequence net.http_request_queue_id_seq owned by net.http_request_queue.id;
+        alter table only net.http_request_queue
+          alter column id set default pg_catalog.nextval('net.http_request_queue_id_seq'::regclass);
+        grant usage on schema net to public;
+        grant all on net._http_response, net.http_request_queue to public;
+        grant all on sequence net.http_request_queue_id_seq to public;`,
+    },
+  ],
+  [
+    "pg_cron",
+    {
+      schema: "cron",
+      grants: { "cron.job": [], "cron.job_run_details": ["REFERENCES", "UPDATE"] },
+      // 同上;cron.job 上 pg_cron 自己的缓存触发器不建(它的函数不在)。cron schema 在 Supabase 上只给 postgres 用,
+      // 沙箱新建的 schema 默认也不对 PUBLIC 开放,不用再收权限
+      sql: `create schema if not exists cron;
+        create sequence cron.jobid_seq;
+        create table cron.job (
+          jobid bigint default pg_catalog.nextval('cron.jobid_seq'::regclass) not null, schedule text not null,
+          command text not null, nodename text default 'localhost'::text not null,
+          nodeport integer default pg_catalog.inet_server_port() not null,
+          database text default pg_catalog.current_database() not null, username text default current_user not null,
+          active boolean default true not null, jobname text,
+          constraint job_pkey primary key (jobid), constraint jobname_username_uniq unique (jobname, username));
+        create sequence cron.runid_seq;
+        create table cron.job_run_details (
+          jobid bigint, runid bigint default pg_catalog.nextval('cron.runid_seq'::regclass) not null, job_pid integer,
+          database text, username text, command text, status text, return_message text,
+          start_time timestamp with time zone, end_time timestamp with time zone,
+          constraint job_run_details_pkey primary key (runid));`,
+    },
+  ],
+]);
+
+/** 装不上的扩展里,有顶替的那几个(按名字排序);转储范围含它们 schema 的不顶替 */
+export function extensionStandIns(unavailable: string[], dumpedSchemas: string[]): string[] {
+  return unavailable
+    .filter((name) => {
+      const standIn = EXTENSION_STAND_INS.get(name);
+      return standIn !== undefined && !dumpedSchemas.includes(standIn.schema);
+    })
+    .sort();
+}
+
+/**
+ * 恢复后查:有没有用户对象在顶替表上建了 Supabase 不让建的东西。Supabase 上 pg_net、pg_cron 的表属于 supabase_admin,
+ * 用 postgres 恢复时:
+ * - 挂在用户自己表上的对象(视图、访问规则、索引、约束、触发器、分区键)只是读到它们,照常能建;
+ *   函数、列默认值、类型(域的默认值等)同理;
+ * - 用户表的外键指向它们要 REFERENCES,建在它们上面的触发器、FROM 它们的约束触发器要 TRIGGER,按 grants 判;
+ * - 其余(继承它们的子表,直接建在它们上面的索引、规则、访问规则、约束、扩展统计等)都要属主,一律建不了。
+ * 沙箱以超级用户恢复,这些都建得出来,演练不能替这种备份盖"通过"章。逐个补漏补不完
+ * (交叉审查 2026-12-11 先后找出继承、外键),所以按"挂在哪张表上"一条规则判;认不出的对象往严里判。
+ * baseline:建完顶替表那一刻已经依赖它们的对象("<classid>:<objid>",顶替表自己的索引、约束、序列),不算用户的。
+ * allowed:"<表 oid>:<权限>",来自 grants。
+ */
+export async function standInDependents(
+  connString: string,
+  standIn: { relationOids: string[]; baseline: string[]; allowed: string[] }
+): Promise<string[]> {
+  if (!standIn.relationOids.length) return [];
+  const client = await connectPg(connString);
+  try {
+    const res = await client.query<{ what: string }>(
+      `with stand_in as (select pg_catalog.unnest($1::pg_catalog.oid[]) as oid),
+            dependents as (
+              select distinct d.classid, d.objid, d.objsubid, d.refobjid
+                from pg_catalog.pg_depend d
+               where d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                 and d.refobjid in (select oid from stand_in)
+                 and d.deptype in ('n', 'a')
+                 and pg_catalog.format('%s:%s', d.classid, d.objid) <> all($2::text[])),
+            -- 每个对象挂在哪张表上;null = 不挂在表上的(函数、列默认值另算)或认不出的
+            hosted as (
+              select dep.*,
+                     case dep.classid
+                       when 'pg_catalog.pg_rewrite'::pg_catalog.regclass then
+                         (select r.ev_class from pg_catalog.pg_rewrite r where r.oid = dep.objid)
+                       when 'pg_catalog.pg_policy'::pg_catalog.regclass then
+                         (select p.polrelid from pg_catalog.pg_policy p where p.oid = dep.objid)
+                       when 'pg_catalog.pg_trigger'::pg_catalog.regclass then
+                         (select t.tgrelid from pg_catalog.pg_trigger t where t.oid = dep.objid)
+                       when 'pg_catalog.pg_constraint'::pg_catalog.regclass then
+                         (select c.conrelid from pg_catalog.pg_constraint c where c.oid = dep.objid)
+                       when 'pg_catalog.pg_statistic_ext'::pg_catalog.regclass then
+                         (select x.stxrelid from pg_catalog.pg_statistic_ext x where x.oid = dep.objid)
+                       when 'pg_catalog.pg_class'::pg_catalog.regclass then
+                         -- 索引按它建在哪张表上;继承顶替表的子表按父表算(要属主);
+                         -- 其余表(分区键等表达式里点名了顶替表)算挂在自己身上
+                         coalesce(
+                           (select i.indrelid from pg_catalog.pg_index i where i.indexrelid = dep.objid),
+                           (select h.inhparent from pg_catalog.pg_inherits h
+                             where h.inhrelid = dep.objid and h.inhparent in (select oid from stand_in) limit 1),
+                           dep.objid)
+                     end as host,
+                     -- 约束触发器的 FROM 表:也要 TRIGGER 权限
+                     (select t.tgconstrrelid from pg_catalog.pg_trigger t
+                       where dep.classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass
+                         and t.oid = dep.objid and t.tgconstrrelid <> 0) as trigger_from,
+                     (select c.confrelid from pg_catalog.pg_constraint c
+                       where dep.classid = 'pg_catalog.pg_constraint'::pg_catalog.regclass
+                         and c.oid = dep.objid and c.contype = 'f') as fk_target
+                from dependents dep)
+       select distinct pg_catalog.pg_describe_object(classid, objid, objsubid) as what
+         from hosted
+        where classid not in ('pg_catalog.pg_proc'::pg_catalog.regclass, 'pg_catalog.pg_attrdef'::pg_catalog.regclass,
+                              'pg_catalog.pg_type'::pg_catalog.regclass)
+          and not (
+            -- 约束触发器 FROM 顶替表、而没有 TRIGGER 权限的,不论挂在哪都建不了
+            (trigger_from is null or trigger_from not in (select oid from stand_in)
+              or pg_catalog.format('%s:TRIGGER', trigger_from) = any($3::text[]))
+            and (
+              -- 挂在用户表上:外键指向顶替表的要 REFERENCES,其余只是读
+              (host is not null and host not in (select oid from stand_in)
+                and (fk_target is null or fk_target not in (select oid from stand_in)
+                     or pg_catalog.format('%s:REFERENCES', fk_target) = any($3::text[]))
+                -- 物化视图恢复时会真的跑一遍查询,查询里锁行(FOR UPDATE 等)要 UPDATE 权限;
+                -- 不细查查询内容,读到没有 UPDATE 的顶替表(cron.job)就往严里判(交叉审查 2026-12-12)
+                and not (classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass
+                         and (select c.relkind from pg_catalog.pg_class c where c.oid = host) = 'm'
+                         and (select c.relkind from pg_catalog.pg_class c where c.oid = refobjid) in ('r', 'p')
+                         and pg_catalog.format('%s:UPDATE', refobjid) <> all($3::text[])))
+              -- 建在顶替表上的触发器要 TRIGGER
+              or (host in (select oid from stand_in) and classid = 'pg_catalog.pg_trigger'::pg_catalog.regclass
+                  and pg_catalog.format('%s:TRIGGER', host) = any($3::text[]))))
+        order by 1`,
+      [standIn.relationOids, standIn.baseline, standIn.allowed]
+    );
+    return res.rows.map((row) => row.what);
+  } finally {
+    await client.end();
+  }
+}
+
+/** 建顶替的空表;返回建成了哪几个扩展的、哪几个没建成(写进演练报告) */
+export async function installExtensionStandIns(
+  connString: string,
+  unavailable: string[],
+  dumpedSchemas: string[]
+): Promise<{ created: string[]; failed: string[]; relationOids: string[]; baseline: string[]; allowed: string[] }> {
+  const names = extensionStandIns(unavailable, dumpedSchemas);
+  if (!names.length) return { created: [], failed: [], relationOids: [], baseline: [], allowed: [] };
+  const client = await connectPg(connString);
+  const created: string[] = [];
+  const failed: string[] = [];
+  try {
+    for (const name of names) {
+      try {
+        await client.query(EXTENSION_STAND_INS.get(name)!.sql);
+        created.push(name);
+      } catch {
+        failed.push(name);
+      }
+    }
+    // 建完这一刻这几个 schema 里的全部关系(表、序列、索引),和已经依赖它们的对象:恢复后据此分辨哪些是用户建进去的
+    const schemas = created.map((name) => EXTENSION_STAND_INS.get(name)!.schema);
+    const oids = schemas.length
+      ? await client.query<{ oid: string }>(
+          `select c.oid::text as oid from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+            where n.nspname = any($1::text[])`,
+          [schemas]
+        )
+      : { rows: [] };
+    const allowed: string[] = [];
+    for (const name of created) {
+      for (const [table, privileges] of Object.entries(EXTENSION_STAND_INS.get(name)!.grants)) {
+        const { rows } = await client.query<{ oid: string }>("select pg_catalog.to_regclass($1)::pg_catalog.oid::text as oid", [table]);
+        for (const privilege of privileges) allowed.push(`${rows[0].oid}:${privilege}`);
+      }
+    }
+    const relationOids = oids.rows.map((row) => row.oid);
+    const baseline = relationOids.length
+      ? (
+          await client.query<{ key: string }>(
+            `select distinct pg_catalog.format('%s:%s', d.classid, d.objid) as key from pg_catalog.pg_depend d
+              where d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass and d.refobjid = any($1::pg_catalog.oid[])`,
+            [relationOids]
+          )
+        ).rows.map((row) => row.key)
+      : [];
+    return { created, failed, relationOids, baseline, allowed };
+  } finally {
+    await client.end();
+  }
+}
+
+/**
  * 沙箱专用:预置 Supabase 的最小运行面,让**引用**它的用户对象能建出来被验证,而不是
  * 被当作"托管对象跳过"。只装桩,不装数据 —— 演练验证的是用户自己的 schema。
  *

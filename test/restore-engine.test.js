@@ -566,3 +566,112 @@ test("libpqChildEnv:只剔除改写目标/身份的 PG* 变量;TLS 策略、超�
   assert.equal(full.PGSSLMODE, "verify-full");
   assert.equal(full.PGSSLROOTCERT, "/ca.pem");
 });
+
+// 2026-12-11:用户视图 JOIN 了 pg_net 的 net._http_response,沙箱装不上 pg_net,整个 schema 被判恢复不了
+test("extensionStandIns: only pg_net and pg_cron, and not when their schema is in the dump", async () => {
+  const { extensionStandIns } = await import("../dist/restore-engine.js");
+  assert.deepEqual(extensionStandIns(["supabase_vault", "pg_net", "pg_graphql", "pg_cron", "constructor", "toString"], ["public"]), ["pg_cron", "pg_net"]);
+  assert.deepEqual(extensionStandIns(["pg_net", "pg_cron"], ["public", "net"]), ["pg_cron"]);
+  assert.deepEqual(extensionStandIns([], ["public"]), []);
+});
+
+const dockerAvailable = await (async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  try {
+    await promisify(execFile)("docker", ["version"]);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+for (const image of ["postgres:17-alpine", "postgres:14-alpine"]) test(`installExtensionStandIns (${image}): objects on pg_net and pg_cron tables restore exactly as on a fresh install`, { skip: dockerAvailable ? false : "requires Docker", timeout: 180_000 }, async () => {
+  const { installExtensionStandIns, standInDependents } = await import("../dist/restore-engine.js");
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const pg = (await import("pg")).default;
+  const x = promisify(execFile);
+  const { stdout } = await x("docker", [
+    "run", "-d", "--rm", "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=pw", "-p", "127.0.0.1:0:5432", image,
+  ]);
+  const id = stdout.trim();
+  try {
+    const port = (await x("docker", ["port", id, "5432/tcp"])).stdout.trim().split("\n")[0].split(":").pop();
+    const url = `postgresql://postgres:pw@127.0.0.1:${port}/postgres`;
+    const query = async (text) => {
+      const client = new pg.Client({ connectionString: url });
+      await client.connect();
+      try {
+        return await client.query(text);
+      } finally {
+        await client.end();
+      }
+    };
+    for (let i = 0; ; i++) {
+      try {
+        await query("select 1");
+        break;
+      } catch (error) {
+        if (i >= 60) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    }
+    const standIns = await installExtensionStandIns(url, ["pg_net", "pg_cron", "supabase_vault"], ["public"]);
+    assert.deepEqual({ created: standIns.created, failed: standIns.failed }, { created: ["pg_cron", "pg_net"], failed: [] });
+    await query(`create schema app_views;
+                 create view app_views.v_http_status as
+                   select r.id, r.status_code, r.timed_out, left(r.content, 300) as response from net._http_response r;
+                 create view app_views.v_queue as select id, method, url from net.http_request_queue;
+                 create view app_views.v_jobs as select j.jobname, d.status from cron.job j join cron.job_run_details d using (jobid);`);
+    // 和新装的扩展一样:按主键分组、转成 net.http_method、非空约束都在
+    await query(`create view app_views.v_last_run as
+                   select j.jobid, j.jobname, max(d.end_time) as last_end from cron.job j left join cron.job_run_details d using (jobid) group by j.jobid;
+                 create view app_views.v_methods as select url, 'GET'::net.http_method as m from net.http_request_queue;
+                 create view app_views.v_responses as select (r.status_code, r.headers, r.content)::net.http_response as response from net._http_response r;
+                 create function app_views.next_job_id() returns bigint language sql begin atomic select max(jobid) from cron.job; end;
+                 create table app_views.jobs_copy (id bigint default nextval('cron.jobid_seq'));
+                 create table app_views.mail (id bigint, request_id bigint);
+                 alter table app_views.mail enable row level security;
+                 create policy mail_sent on app_views.mail using (exists (select 1 from net._http_response r where r.id = request_id));
+                 create table app_views.run_notes (runid bigint references cron.job_run_details (runid));
+                 create table app_views.queue_notes (id bigint);
+                 create function app_views.noop() returns trigger language plpgsql as $$ begin return null; end $$;
+                 create trigger queue_seen after insert on net.http_request_queue for each statement execute function app_views.noop();
+                 create index mail_partial on app_views.mail (id) where 'net._http_response'::regclass is not null;
+                 alter table app_views.mail add constraint mail_check check ('cron.job'::regclass is not null);
+                 create domain app_views.rel as regclass default 'net._http_response'::regclass;
+                 create table app_views.parts (k regclass) partition by list ((k = 'cron.job'::regclass));
+                 create constraint trigger mail_from_queue after insert on app_views.mail from net.http_request_queue
+                   for each row execute function app_views.noop();
+                 create materialized view app_views.mv_responses as select id, status_code from net._http_response;`);
+    // authenticated 能读 net 的表(Supabase 上对 PUBLIC 开放)
+    await query("create role authenticated; set role authenticated; select count(*) from net._http_response; reset role;");
+    // Supabase 上 postgres 能建的不算(用户表上的部分索引、检查约束只是提到它们,也不算):读这些表的视图、函数、列默认值、用户表上查它们的访问规则、
+    // 指向 cron.job_run_details 的外键(有 REFERENCES)、net 表上的触发器(有 TRIGGER)
+    assert.deepEqual(await standInDependents(url, standIns), []);
+    await query(`create table app_views.history () inherits (net._http_response);
+                 create table app_views.job_notes (jobid bigint references cron.job (jobid));
+                 create index on net._http_response (status_code);
+                 create trigger job_seen after insert on cron.job for each statement execute function app_views.noop();
+                 create constraint trigger mail_from_runs after insert on app_views.mail from cron.job_run_details
+                   for each row execute function app_views.noop();
+                 create materialized view app_views.mv_jobs as select jobid, jobname from cron.job;`);
+    await assert.rejects(query("insert into app_views.history (id, created) values (1, null)"), /null value in column "created"/);
+    // 继承、外键、建在顶替表上的索引都要被找出来:真实 Supabase 上恢复它们会被拒
+    const built = await standInDependents(url, standIns);
+    assert.equal(built.length, 6, built.join(" | "));
+    assert.ok(built.some((what) => /materialized view app_views\.mv_jobs/.test(what)), built.join(" | "));
+    assert.ok(built.some((what) => /trigger mail_from_runs/.test(what)), built.join(" | "));
+    assert.ok(built.some((what) => /trigger job_seen/.test(what)), built.join(" | "));
+    assert.ok(built.some((what) => /table app_views\.history/.test(what)), built.join(" | "));
+    assert.ok(built.some((what) => /constraint job_notes_jobid_fkey/.test(what)), built.join(" | "));
+    assert.ok(built.some((what) => /index net\._http_response_status_code_idx/.test(what)), built.join(" | "));
+    // 新装的 pg_net 没有的列:演练照样建不出来
+    await assert.rejects(query("create view app_views.v_bad as select r.source_only from net._http_response r"), /source_only/);
+    const { rows } = await query("select to_regclass('vault.secrets') is null as no_vault");
+    assert.deepEqual(rows[0], { no_vault: true });
+  } finally {
+    await x("docker", ["rm", "-f", id]).catch(() => {});
+  }
+});
