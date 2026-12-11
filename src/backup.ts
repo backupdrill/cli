@@ -1447,7 +1447,10 @@ export interface AuthAndGrantsResult {
 const AUTH_MODES: readonly AuthMode[] = ["off", "default", "on"];
 
 /** 调用方的快照导入不了或在里面读不通:换引擎自己的快照再做一遍 */
-class CallerSnapshotUnusable extends Error {}
+class CallerSnapshotUnusable extends Error {
+  /** 在调用方快照里已经读到的授权(只是 Auth 那一步用不了它时有):换快照重做时仍参与交集 */
+  grants?: IdentifiedGrants[];
+}
 
 /** 跟着 parent 一起叫停的 AbortController;用完调 dispose 摘掉监听 */
 function linkedAbort(parent?: AbortSignal): { controller: AbortController; dispose(): void } {
@@ -1483,18 +1486,22 @@ export async function backupAuthAndGrants(input: AuthAndGrantsOptions): Promise<
   // 空键会让上传照常成功、Auth 段记 included,manifest 校验却不认(全量的目标没给键时同样不写)
   if (opts.authDump && !opts.authDump.key) throw new Error("the Auth archive needs a destination key");
   if (opts.signal?.aborted) throw new Error("stopped by the caller");
+  // 调用方的导出可能在我们等它之前就失败了:先接住,等它时再把失败原样报出去
+  const sourceRead = opts.sourceReadDone ? opts.sourceReadDone.then(() => null, (error: unknown) => ({ error })) : undefined;
   let releasableSent = false;
   const letGo = () => {
     if (releasableSent || callerSnapshotId === undefined) return;
     releasableSent = true;
     callHook(() => opts.onSnapshotReleasable?.());
   };
+  let callerGrants: IdentifiedGrants[] | undefined;
   try {
     if (callerSnapshotId !== undefined) {
       try {
-        return await authAndGrantsUnder(opts, { id: callerSnapshotId, release: async () => {} }, "caller", letGo);
+        return await authAndGrantsUnder(opts, { id: callerSnapshotId, release: async () => {} }, "caller", letGo, sourceRead);
       } catch (error) {
         if (!(error instanceof CallerSnapshotUnusable)) throw error;
+        callerGrants = error.grants;
         log.warn(`Couldn't use the incremental snapshot for the Auth users and grants (${error.message}); using a snapshot of its own.`);
       }
       // 先放调用方的快照,再开自己的:不让两条导出快照的连接同时占着名额
@@ -1514,7 +1521,8 @@ export async function backupAuthAndGrants(input: AuthAndGrantsOptions): Promise<
     // 和调用方的快照一样:Auth 的 pg_dump 导入了(或不用导出)就放,不陪着上传和最后那次授权读
     const releaseOwn = () => void own.release().catch(() => {});
     try {
-      return await authAndGrantsUnder(opts, own, "own", releaseOwn);
+      // 调用方快照里读到过授权的(只是 Auth 用不了它),那次读仍参与交集:不把快照之后才开的权限记进这个点
+      return await authAndGrantsUnder(opts, own, "own", releaseOwn, sourceRead, callerGrants);
     } catch (error) {
       if (error instanceof CallerSnapshotUnusable) throw new Error(`Couldn't read the Auth users and grants: ${error.message}`);
       throw error;
@@ -1531,7 +1539,9 @@ async function authAndGrantsUnder(
   opts: AuthAndGrantsOptions & { auth: AuthMode },
   snapshot: SharedSnapshot,
   which: "caller" | "own",
-  letGo: () => void
+  letGo: () => void,
+  sourceRead?: Promise<{ error: unknown } | null>,
+  earlierGrants?: IdentifiedGrants[]
 ): Promise<AuthAndGrantsResult> {
   const stoppedByCaller = () => {
     if (opts.signal?.aborted) throw new Error("stopped by the caller");
@@ -1551,16 +1561,35 @@ async function authAndGrantsUnder(
     else if (!facts.schemas.every((name) => plainSchemaName(name) === name)) auth = authNotDone(opts.auth, "schema_names_not_plain");
     else if (!opts.authDump) auth = authNotDone(opts.auth, "unsupported_destination");
     else if (facts.serverVersionNum < MIN_AUTH_SERVER_VERSION_NUM) auth = authNotDone(opts.auth, "server_too_old");
-    else auth = await authDumpUnder(opts, opts.authDump, opts.auth, snapshot.id, which, letGo, facts);
+    else {
+      try {
+        auth = await authDumpUnder(opts, opts.authDump, opts.auth, snapshot.id, which, letGo, facts);
+      } catch (error) {
+        if (error instanceof CallerSnapshotUnusable) error.grants = facts.grants;
+        throw error;
+      }
+    }
   }
   // Auth 导出已经导入了快照(或者不用导出):调用方的快照可以放了
   letGo();
   stoppedByCaller();
-  if (opts.sourceReadDone) await untilStopped(opts.sourceReadDone, opts.signal);
-  const grantsNow = await retryWhenConnectionsFull(() => readGrantsCancellable(opts.databaseUrl, facts.schemas, opts.signal));
+  if (sourceRead) {
+    let outcome: { error: unknown } | null = null;
+    await untilStopped(sourceRead.then((value) => { outcome = value; }), opts.signal);
+    const failed = outcome as { error: unknown } | null;
+    if (failed) throw failed.error instanceof Error ? failed.error : new Error(String(failed.error));
+  }
+  let grantsNow: IdentifiedGrants[];
+  try {
+    grantsNow = await retryWhenConnectionsFull(() => readGrantsCancellable(opts.databaseUrl, facts.schemas, opts.signal));
+  } catch (error) {
+    // 被叫停时断开连接会报 "Connection terminated":按叫停报,不当成数据库出错
+    stoppedByCaller();
+    throw error;
+  }
   stoppedByCaller();
   if (auth) logPointAuthOutcome(auth, facts.schemas);
-  return { ...(auth ? { auth } : {}), grants: grantsHeldThroughout(facts.grants, grantsNow), snapshot: which };
+  return { ...(auth ? { auth } : {}), grants: earlierGrants ? grantsHeldThroughout(earlierGrants, facts.grants, grantsNow) : grantsHeldThroughout(facts.grants, grantsNow), snapshot: which };
 }
 
 /** 两张 Auth 表的存储文件(OID 和 relfilenode);在快照事务里读到的是快照那一刻的,表不在时为空串 */
@@ -1577,6 +1606,8 @@ async function authTableStorage(client: Client): Promise<string> {
 async function authTableStorageNow(databaseUrl: string, signal?: AbortSignal): Promise<string> {
   const client = await connectCancellable(databaseUrl, signal);
   try {
+    await client.query("set lock_timeout = '5s'");
+    await client.query("set statement_timeout = '60s'");
     return await authTableStorage(client);
   } finally {
     await client.end().catch(() => {});
@@ -1599,13 +1630,18 @@ async function untilStopped(p: Promise<unknown>, signal?: AbortSignal): Promise<
 }
 
 async function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
-  await untilStopped(new Promise((resolve) => setTimeout(resolve, ms).unref?.()), signal).catch(() => {});
+  let timer: NodeJS.Timeout | undefined;
+  await untilStopped(new Promise((resolve) => (timer = setTimeout(resolve, ms))), signal).catch(() => {});
+  clearTimeout(timer);
 }
 
 /** 实时读授权,调用方叫停时连接随之断开(readGrants 用在全量里,不带叫停) */
 async function readGrantsCancellable(databaseUrl: string, schemas: string[], signal?: AbortSignal): Promise<IdentifiedGrants[]> {
   const client = await connectCancellable(databaseUrl, signal);
   try {
+    // 系统目录上有别人的锁时不陪着等(和快照里那次读同样的时限)
+    await client.query("set lock_timeout = '5s'");
+    await client.query("set statement_timeout = '60s'");
     return await captureIdentifiedGrants(client, schemas);
   } finally {
     await client.end().catch(() => {});
@@ -1618,8 +1654,12 @@ function logPointAuthOutcome(auth: AuthSection, schemas: string[]): void {
     log.step("Auth users: no separate Auth archive (the backup scope includes auth, so they are in the point's data).");
     return;
   }
-  if (auth.status === "included" || auth.reason === "no_auth_schema") {
+  if (auth.status === "included") {
     logAuthOutcome(auth, schemas);
+    return;
+  }
+  if (auth.status === "skipped" && auth.reason === "no_auth_schema") {
+    log.step("Auth users: skipped (this database has no Supabase Auth tables).");
     return;
   }
   const why = (AUTH_SKIP_TEXT[auth.reason ?? ""] ?? auth.reason ?? "unknown reason").replace(/\.$/, "");

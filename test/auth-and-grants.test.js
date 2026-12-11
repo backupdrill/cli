@@ -167,6 +167,25 @@ test("Auth users and grants without the main dump", { skip: canRun ? false : "re
       }
     });
 
+    await t.test("the caller's export fails (early or late): the same failure comes back, nothing is left unhandled", async () => {
+      const held = await holdSnapshot();
+      try {
+        // 交进来时已经失败了(比 Auth 和授权读完早得多)
+        const early = Promise.reject(new Error("export failed early"));
+        await assert.rejects(
+          backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "off", snapshotId: held.id, sourceReadDone: early }),
+          /export failed early/,
+        );
+        let fail;
+        const late = new Promise((_, reject) => (fail = reject));
+        const run = backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "default", authDump: authTarget(), snapshotId: held.id, sourceReadDone: late });
+        setTimeout(() => fail(new Error("export failed late")), 300);
+        await assert.rejects(run, /export failed late/);
+      } finally {
+        await held.close();
+      }
+    });
+
     await t.test("a snapshot that cannot be imported: the caller hears 'releasable' once, Auth comes from the engine's own snapshot", async () => {
       const target = authTarget();
       const events = [];
@@ -189,6 +208,8 @@ test("Auth users and grants without the main dump", { skip: canRun ? false : "re
         usePgDumpWrapper(t, `case "$*" in *--snapshot=${held.id}*) echo "pg_dump: error: invalid snapshot identifier" >&2; exit 1;; esac
 exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
 `);
+        // 快照之后才开的权限:换快照重做 Auth 时,调用方快照里读到的授权仍参与交集,这条不记
+        await sql(url, "grant update on public.items to anon");
         const target = authTarget();
         const events = [];
         const result = await backupAuthAndGrants({
@@ -200,8 +221,11 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         assert.equal(target.uploads, 2, "the failed attempt and the redo write the same key");
         assert.equal(result.auth.status, "included", JSON.stringify(result.auth));
         assert.equal(result.auth.dump.bytes, target.body.length);
+        const items = result.grants.find((g) => g.kind === "table" && g.schema === "public" && g.name === "items");
+        assert.deepEqual(items.privileges, { anon: ["SELECT"] });
       } finally {
         await held.close();
+        await sql(url, "revoke update on public.items from anon");
       }
     });
 
