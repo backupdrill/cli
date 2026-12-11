@@ -149,6 +149,24 @@ test("Auth users and grants without the main dump", { skip: canRun ? false : "re
       }
     });
 
+    await t.test("a grant revoked while the caller's export is still reading is not recorded (the last live read waits for it)", async () => {
+      const held = await holdSnapshot();
+      try {
+        let exportDone;
+        const sourceReadDone = new Promise((resolve) => (exportDone = resolve));
+        const run = backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "off", snapshotId: held.id, sourceReadDone });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        await sql(url, "revoke select on public.items from anon");
+        exportDone();
+        const result = await run;
+        const items = result.grants.find((g) => g.kind === "table" && g.schema === "public" && g.name === "items");
+        assert.ok(!items?.privileges.anon, JSON.stringify(items));
+      } finally {
+        await held.close();
+        await sql(url, "grant select on public.items to anon");
+      }
+    });
+
     await t.test("a snapshot that cannot be imported: the caller hears 'releasable' once, Auth comes from the engine's own snapshot", async () => {
       const target = authTarget();
       const events = [];
@@ -226,6 +244,7 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
       const held = await holdSnapshot();
       const locker = new pg.Client({ connectionString: url });
       await locker.connect();
+      const { rows: [{ pid: lockerPid }] } = await locker.query("select pg_backend_pid() as pid");
       let locked;
       try {
         const grantRead = new AbortController();
@@ -235,7 +254,22 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
             locked = locker.query("begin").then(() => locker.query("lock table pg_catalog.pg_class in access exclusive mode"));
           },
         });
-        setTimeout(() => grantRead.abort(), 2000);
+        // 确认最后那次授权读真的卡在锁上了才叫停(不是叫停了别的步骤)
+        const watcher = new pg.Client({ connectionString: url });
+        await watcher.connect();
+        try {
+          for (let i = 0; ; i++) {
+            const { rows } = await watcher.query(
+              "select 1 from pg_locks where not granted and relation = 'pg_catalog.pg_class'::regclass and pid <> $1", [lockerPid],
+            );
+            if (rows.length > 0) break;
+            assert.ok(i < 100, "the grant read never blocked on the lock");
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+        } finally {
+          await watcher.end();
+        }
+        grantRead.abort();
         const begun = Date.now();
         await assert.rejects(run, /stopped by the caller/);
         assert.ok(Date.now() - begun < 10_000, "the grant read is stopped with the run");
@@ -247,7 +281,7 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
       }
     });
 
-    await t.test("Auth off: only grants, no auth.dump and no Auth section", async () => {
+    await t.test("Auth off (or not given): only grants, no auth.dump and no Auth section", async () => {
       const held = await holdSnapshot();
       try {
         const target = authTarget();
@@ -259,6 +293,10 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
         assert.equal(result.auth, undefined);
         assert.equal(target.uploads, 0);
         assert.deepEqual(events, ["releasable"]);
+        // 没给 Auth 设置:和 runBackup 一样按关着
+        const unset = await backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], authDump: target });
+        assert.equal(unset.auth, undefined);
+        assert.equal(target.uploads, 0);
         assert.ok(result.grants.some((g) => g.schema === "public" && g.name === "items"));
       } finally {
         await held.close();
@@ -285,6 +323,7 @@ exec "$BACKUPDRILL_TEST_REAL_PG_DUMP" "$@"
     await t.test("a malformed snapshot ID, an empty destination key and a stopped run are refused", async () => {
       await assert.rejects(backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "default", snapshotId: "" }), /snapshot ID/);
       await assert.rejects(backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "default", authDump: authTarget("") }), /destination key/);
+      await assert.rejects(backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "yes", authDump: authTarget() }), /unknown Auth backup setting/);
       await assert.rejects(
         backupAuthAndGrants({ databaseUrl: url, schemas: ["public"], auth: "default", authDump: authTarget(), signal: AbortSignal.abort() }),
         /stopped by the caller/,
