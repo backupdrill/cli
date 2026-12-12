@@ -27,7 +27,7 @@ import { connectPg } from "./supabase-ca.js";
 import { orphanedForeignKeysCheck, tableKey, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck, type GrantRestore, type GrantedObject } from "./grants.js";
 import { drillStoragePolicies } from "./storage-policies.js";
-import { createRecordedRoles, createdRolesNote } from "./policy-roles.js";
+import { createRolesInSandbox, sandboxRolesNote } from "./policy-roles.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
 import { log } from "./log.js";
 import { authDrillSection, type AuthDrillReport, type AuthDumpForDrill, type OfflineSandbox } from "./auth-drill.js";
@@ -683,10 +683,10 @@ const PLATFORM_SCHEMA = /^(?:auth|storage|realtime|_realtime|vault|extensions|gr
  * 恢复报错里点到、却不在这份备份里的用户 schema(2026-12-12:public 的视图引用了没进备份范围的 schema,
  * 报错 `schema "x" does not exist` 被当成"沙箱装不上扩展")。平台 schema、扩展所在的 schema 不算
  */
-export function undumpedSchemasIn(message: string, dumpedSchemas: string[], extensionSchemas: string[]): string[] {
+export function undumpedSchemasIn(failures: string[], dumpedSchemas: string[], extensionSchemas: string[]): string[] {
   const named = new Set<string>();
-  // 每段失败只认服务端主诊断(段里第一个 ERROR: 之后那句),语句正文和 DETAIL 里同样的字样不算
-  for (const block of message.split(" | ")) {
+  // 每条失败只认服务端主诊断(这条里第一个 ERROR: 之后那句),语句正文和 DETAIL 里同样的字样不算
+  for (const block of failures) {
     const at = block.indexOf("ERROR:");
     if (at < 0) continue;
     const primary = block.slice(at + "ERROR:".length).trimStart();
@@ -704,7 +704,7 @@ export function sandboxRejectsAttver(preDataFailures: string[]): boolean {
 
 /** pre-data 硬失败;sandboxTooOld = 至少一段失败的主错误是沙箱不认 pg_attver */
 class PreDataRestoreError extends Error {
-  constructor(message: string, readonly sandboxTooOld: boolean) {
+  constructor(message: string, readonly sandboxTooOld: boolean, readonly failures: string[] = []) {
     super(message);
   }
 }
@@ -745,7 +745,8 @@ async function pgRestore(
   if (result.preData.failures.length) {
     throw new PreDataRestoreError(
       `pg_restore failed: ${result.preData.failures.join(" | ")}`,
-      sandboxRejectsAttver(result.preData.failures)
+      sandboxRejectsAttver(result.preData.failures),
+      result.preData.failures
     );
   }
   return {
@@ -1165,9 +1166,9 @@ export async function drillDump(
       });
     }
 
-    // 访问规则点名的自建角色和成员关系:照 manifest 的记录先建好,和真实恢复同一做法(见 policy-roles.ts)
-    const createdRoles = await createRecordedRoles(pg.connString, manifest.database.roles);
-    if (createdRoles.roles.length) checks.push({ name: "database roles", pass: true, detail: createdRolesNote(createdRoles) });
+    // 访问规则点名的自建角色:照 manifest 的记录在沙箱里先建好,规则才建得出来(见 policy-roles.ts)
+    const sandboxRoles = await createRolesInSandbox(pg.connString, manifest.database.roles);
+    if (sandboxRoles.length) checks.push({ name: "database roles", pass: true, detail: sandboxRolesNote(sandboxRoles) });
 
     await opts.supervision?.observe({ phase: "restore" });
     throwIfInterrupted();
@@ -1197,7 +1198,11 @@ export async function drillDump(
         );
       }
       // 引用了这份备份之外的用户 schema:恢复进哪里都会这样失败,和沙箱的扩展无关
-      const outside = undumpedSchemasIn(message, manifest.database.schemas, extensions.map((e) => e.schema));
+      const outside = undumpedSchemasIn(
+        error instanceof PreDataRestoreError ? error.failures : [],
+        manifest.database.schemas,
+        extensions.map((e) => e.schema)
+      );
       if (outside.length) {
         throw new Error(
           `restore failed: objects in this backup use schema(s) ${outside.join(", ")}, which aren't in the backup. ` +

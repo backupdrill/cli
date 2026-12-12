@@ -98,9 +98,9 @@ export interface Manifest {
     // 可选:2.9.0 之前的快照没有(2.9.0 起读不到就让备份失败)。缺席 = 恢复端按 Supabase 以前的默认授权补 public
     // (见 grants.ts);在场就照它重建 PUBLIC 和 API 角色的授权。空数组也是"读到了"
     grants?: GrantedObject[];
-    // 可选:2.18.1 起。访问规则点名的自建角色和它们的成员关系(见 policy-roles.ts);缺席 = 没记(旧快照,或
-    // 备份期间变过),恢复端不建这些角色,点名它们的规则照旧建不出来
-    roles?: RolesSection;
+    // 可选:2.18.1 起。访问规则点名的自建角色的名字(见 policy-roles.ts);缺席 = 没有这样的角色或旧快照。
+    // 演练照它在沙箱里建角色;真实恢复照它先查目标,缺了就停下说明
+    roles?: string[];
   };
   dump: {
     key: string; // 桶内对象键
@@ -134,13 +134,6 @@ export interface Manifest {
    * 缺席 = 没记(旧快照、源库没有 storage schema、或备份范围本来就含 storage,策略已在 dump 里)
    */
   storagePolicies?: StoragePoliciesSection;
-}
-
-/** 访问规则点名的自建角色(恢复时建成 NOLOGIN),和牵涉它们的成员关系 */
-export interface RolesSection {
-  roles: Array<{ name: string; inherit: boolean }>;
-  /** role 授予 member。inherit / set 是 PG16 起每条授予自己的选项,更老的源库没有 */
-  memberships: Array<{ role: string; member: string; admin: boolean; inherit?: boolean; set?: boolean }>;
 }
 
 /** storage schema 里一张表上的一条访问规则(pg_policy),恢复时照它 CREATE POLICY */
@@ -495,18 +488,9 @@ function assertManifestShape(m: Manifest): void {
   }
 }
 
-/** database.roles 的结构校验:名字会进 CREATE ROLE / GRANT(quoteIdent 兜住注入,这里兜类型) */
-function assertRoles(r: RolesSection): void {
-  if (typeof r !== "object" || r === null || !Array.isArray(r.roles) || !Array.isArray(r.memberships)) malformed("database.roles");
-  for (const role of r.roles) {
-    if (!isName(role?.name) || typeof role.inherit !== "boolean") malformed("database.roles.roles[]");
-  }
-  const optionalFlag = (v: unknown) => v === undefined || typeof v === "boolean";
-  for (const m of r.memberships) {
-    if (!isName(m?.role) || !isName(m.member) || typeof m.admin !== "boolean" || !optionalFlag(m.inherit) || !optionalFlag(m.set)) {
-      malformed("database.roles.memberships[]");
-    }
-  }
+/** database.roles 的结构校验:名字会进 CREATE ROLE(quoteIdent 兜住注入,这里兜类型) */
+function assertRoles(r: string[]): void {
+  if (!Array.isArray(r) || !r.every(isName)) malformed("database.roles");
 }
 
 /**
