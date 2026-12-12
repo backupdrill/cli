@@ -265,6 +265,12 @@ function optionalString(value: unknown, what: string): void {
   if (value !== undefined && typeof value !== "string") malformed(what);
 }
 
+/** 增量点(v3)的 database.grants 和这里同一种写法:按同一条规则逐项校验 */
+export function assertGrantedObjects(grants: unknown): asserts grants is GrantedObject[] {
+  if (!Array.isArray(grants)) malformed("database.grants");
+  for (const g of grants) assertGrantedObject(g as GrantedObject);
+}
+
 // 名字会拼进 GRANT(标识符一律加引号);函数的参数表只用来和目标目录比对,SQL 里用的是目标目录自己的
 function assertGrantedObject(g: GrantedObject): void {
   const what = "database.grants[]";

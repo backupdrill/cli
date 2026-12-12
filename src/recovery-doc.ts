@@ -7,6 +7,8 @@
 //  - 诚实边界:未覆盖项(Auth/秘密值/Edge Functions/平台配置)必须写明,
 //    不把部分恢复表述成完整项目恢复(PRD §2.2 禁用表述)。
 import type { Manifest } from "./manifest.js";
+import type { Catalog, IncrementalManifest } from "./incr/format.js";
+import { reconcileSql } from "./incr/replay.js";
 import { recoveryGrantsSql } from "./grants.js";
 import { manualOnlyReason, recoveryStoragePoliciesSql } from "./storage-policies.js";
 import { plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
@@ -909,5 +911,209 @@ ${authText.contentsLine}- **Machine-readable inventory**: ${fileRef("manifest.js
 
 ${notCovered}
 ${restoreDatabase}${storageSection}${authInDump ? "" : cliSection}More: https://backupdrill.com/docs/restore
+`;
+}
+
+/**
+ * 能恢复增量点的最低 CLI 版本(这一版起 restore 会认 v3 manifest)。更早的 CLI 读到增量点的 manifest 会说"CLI 太旧"
+ */
+export const MIN_INCREMENTAL_RESTORE_CLI = "2.18.0";
+
+/**
+ * 增量点目录里的 RECOVERY.md(PRD 增补「大库增量备份」§3.7 末「手工恢复」)。
+ * 增量点自己没有完整的 dump:新版 CLI 一条命令从基线回放到这个点;旧版 CLI 和裸 pg_restore 只能恢复基线
+ * (基线目录里有它自己的 RECOVERY.md)。手工回放按 §3.7 的顺序写出步骤和每一步用到的文件。
+ * 和 renderRecoveryDoc 一样零秘密:只收对象键、桶名、端点这类坐标
+ */
+export function renderIncrementalRecoveryDoc(
+  manifest: IncrementalManifest,
+  ctx: RecoveryDocContext,
+  /** 这个点的目录(写端刚写的 catalog.json.gz 解析结果):给了就列出每张表的核对查询 */
+  catalog?: Pick<Catalog, "tables">
+): string {
+  const chain = manifest.chain;
+  const baseDir = chain.base.manifestKey.replace(/\/manifest\.json$/, "");
+  const pointDir = `${ctx.prefix}/${ctx.projectName}/${ctx.snapshot}`;
+  const auth = manifest.auth as { status?: string; dump?: { key: string; sha256: string } } | null;
+  const authIncluded = auth?.status === "included" && !!auth.dump;
+  const storage = manifest.storage as { files?: unknown[] } | null;
+  const hasStorageFiles = !!storage && Array.isArray(storage.files) && storage.files.length > 0;
+  const schemas = manifest.database.schemas.map(markdownSchemaName).join(", ");
+  const sourceArgs = [
+    `  --snapshot ${shellQuote(ctx.snapshot)} \\`,
+    `  --bucket ${shellQuote(ctx.bucket)} \\`,
+    ...(ctx.endpoint ? [`  --endpoint ${shellQuote(ctx.endpoint)} \\`] : []),
+    ...(ctx.region ? [`  --region ${shellQuote(ctx.region)} \\`] : []),
+    `  --prefix ${shellQuote(ctx.prefix)} \\`,
+    `  --project-name ${shellQuote(ctx.projectName)} \\`,
+  ];
+  const command = [
+    "read -rs BACKUPDRILL_TARGET_DATABASE_URL && export BACKUPDRILL_TARGET_DATABASE_URL   # hidden prompt",
+    `backupdrill restore \\`,
+    ...sourceArgs,
+    "  --database \\",
+    "  --confirm-target <target-ref>",
+  ].join("\n");
+  // 有目录时给出每张表的核对查询(和 CLI 提交前在事务里跑的是同一句);没有目录只给写法
+  const keyed = catalog?.tables.filter((table) => table.pkColumns?.length && table.bucketing) ?? [];
+  const checkQueries = keyed.length
+    ? "\n\n" + keyed.map((table) => {
+        const query = reconcileSql(table);
+        const fence = "`".repeat(Math.max(3, ...[...query.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+        return `   Table OID ${table.oid}, ${markdownCode(`${table.schema}.${table.name}`)}:\n\n${fence}sql\n${query};\n${fence}`;
+      }).join("\n\n")
+    : "\n   The query per table: `select <bucket of t>, count(*), sum(hashtextextended(row(<pk columns>)::text, 1)::numeric), " +
+      "sum(hashtextextended(row(<pk columns>)::text, 3)::numeric) from only <table> t group by 1`.";
+  const fullTables = manifest.tables.filter((t) => t.mode === "full").length;
+  const rowsTables = manifest.tables.length - fullTables;
+
+  return `# Recovering incremental restore point ${ctx.snapshot}
+
+This folder is an **incremental restore point** of project \`${ctx.projectName}\`.
+It doesn't hold a full copy of the database: it holds the changes since the
+previous point (${markdownCode(chain.parent.name)}), and together with the points
+before it, back to the baseline ${markdownCode(chain.base.name)}, it rebuilds the
+database as it was at ${markdownCode(ctx.snapshot)}. It is ${chain.depth} step(s) after the baseline.
+
+What's here: ${manifest.tables.length} table(s) in schema(s) ${schemas}
+(${rowsTables} with changed rows only, ${fullTables} copied in full), the sequence
+values${authIncluded ? ", and the Supabase Auth users (`auth.dump`)" : ""}.${
+    hasStorageFiles ? "" : " Storage files aren't part of an incremental point: restore them from the baseline."
+  }
+
+## Easiest path: the BackupDrill CLI ${MIN_INCREMENTAL_RESTORE_CLI} or later
+
+One command downloads the baseline and every point up to this one, checks each
+file's SHA-256, replays them into the target **in one transaction**, compares
+every table's row count and key checksums with this point, and commits only if
+they all match. Anything else rolls back and leaves the target as it was.
+
+\`\`\`bash
+npm install -g backupdrill
+${command}
+\`\`\`
+
+Run it with \`--dry-run\` instead of \`--confirm-target\` first: it checks the chain,
+downloads and verifies the files, and checks the target without writing anything.
+If it's interrupted while committing, \`backupdrill restore --status\` on the same
+machine says whether it committed; if it did, \`backupdrill restore --finish
+--confirm-target <target-ref>\` with the same settings sets the grants.
+
+The target must be:
+
+- a **new, empty** Supabase project (the restore refuses a target that already has
+  tables in ${schemas}${authIncluded ? " or any Auth users" : ""});
+- on the **same PostgreSQL major version** as the source, with UTF8 encoding. If
+  it isn't, restore the baseline instead (below): a full snapshot also restores
+  into a newer version.
+
+${authIncluded ? "The Auth users are restored in the same transaction as the database; pass `--skip-auth` to leave them out.\n\n" : ""}## Older CLI or plain pg_restore: restore the baseline
+
+A CLI older than ${MIN_INCREMENTAL_RESTORE_CLI}, or \`pg_restore\` on its own, can't
+read an incremental point. They **can** restore its baseline, a regular full
+snapshot: follow \`${baseDir}/RECOVERY.md\` (or pass \`--snapshot ${shellQuote(chain.base.name)}\`).
+
+Restoring the baseline gives you the database as it was at
+${markdownCode(chain.base.name)}: **changes made after that are not in it.** If
+there's a newer baseline in \`${ctx.prefix}/${ctx.projectName}/\` (a folder with a
+\`dump.pgcustom\`), it's closer to now.
+
+## Check the point before you rely on it
+
+\`${ctx.prefix}/${ctx.projectName}/.incr/status/${ctx.snapshot}.json\` says whether this point
+is still sound. No file, or \`"state": "ok"\`, means it is. \`"verify_failed"\` with
+\`"reason": "data_mismatch"\` means the data didn't check out: neither that point nor any
+point after it in the chain can be restored. Any other \`"verify_failed"\` or
+\`"unavailable"\` lists the files in \`failedObjects\`: only points that need one of those
+files are affected. The CLI reads these files and refuses an affected point; use an
+earlier point or the baseline.
+
+## Replaying by hand
+
+The CLI does exactly the steps below; doing them by hand is slow and easy to get
+wrong, so prefer it. You need \`psql\`, \`pg_restore\` and \`gunzip\` for the source's
+PostgreSQL major version. Every file is listed in a point's \`manifest.json\` with its
+\`key\` and \`sha256\`: download it and check it with \`shasum -a 256\` before using it.
+
+**First, outside the database**, turn the archives into plain SQL files:
+
+\`\`\`bash
+pg_restore -l schema.pgcustom > schema.list            # this point's ${chain.meta.schema.key.replace(/[\r\n]/g, " ")}
+pg_restore --no-owner --no-privileges --section=pre-data -f pre-data.sql schema.pgcustom
+pg_restore --no-owner --no-privileges --section=post-data -f post-data.sql schema.pgcustom
+gunzip -k *.copy.gz                                     # the full / rows / pk files you downloaded
+\`\`\`
+
+**Then, in one \`psql\` session** connected to the empty target, run everything
+between \`BEGIN\` and a \`COMMIT\` you type yourself once step 7 passes. Nothing is
+visible to anyone else until then, and \`ROLLBACK\` (or closing \`psql\`) undoes all of it:
+
+1. **Chain.** From this point, follow \`chain.parent.manifestKey\` in each
+   \`manifest.json\` back to the baseline (${markdownCode(chain.base.manifestKey)}). Each parent's
+   \`manifest.json\` must hash to the \`chain.parent.manifestSha256\` written in the
+   point after it. Check every point's status file as described above.
+2. **Tables.** \`BEGIN;\`${
+     authIncluded
+       ? ` First the Auth users, before anything that points at them: write them out
+   with \`pg_restore -a -n auth -t users -t identities -f auth.sql auth.dump\` (outside the
+   session; ${markdownCode(auth!.dump!.key)}), then \`\\i auth.sql\` and the SQL below, which voids
+   password-reset and email-change links sent before the backup:
+
+\`\`\`sql
+${CLEAR_PENDING_AUTH_SQL.trim()}
+\`\`\`
+
+  `
+       : ""
+   } Then \`\\i pre-data.sql\`. Drop the CHECK constraints it
+   created on the restored tables (you add them back in step 6), and add only the
+   \`PRIMARY KEY\` constraints from \`post-data.sql\`.
+3. **Starting copy of each table.** The tables to restore are the ones in this
+   point's catalog (${markdownCode(chain.meta.catalog.key)}, gzip'd JSON), not only the ones
+   in its \`tables\` list: a table that didn't change has no entry here. Match tables
+   across points by \`oid\`, since a table may have been renamed. For each one, walk
+   back from this point to the newest point whose \`tables\` has a \`full\` file for
+   that \`oid\`, or to the baseline. A \`full\` file is a \`COPY\` body:
+   \`\\copy <table> (<full.columns>) from '<file>'\`. From the baseline, look the
+   \`oid\` up in the baseline's catalog (${markdownCode(chain.base.catalog.key)}) to get the
+   table's name then, write its data out
+   (\`pg_restore -a -n <schema then> -t <name then> -f <table>.sql ${baseDir}/dump.pgcustom\`,
+   outside the session), change the table name in its \`COPY\` line to today's name,
+   and \`\\i\` it.
+4. **Changes, oldest first.** For every point after that start that lists the table's \`oid\` as
+   \`rows\` (the bucket of a row is computed the same way as in step 7):
+
+\`\`\`sql
+create temp table _bd_rows as select <rows.columns> from only <table> with no data;
+\\copy _bd_rows (<rows.columns>) from '<rows file>'
+delete from only <table> t using _bd_rows d where (t.<pk>) = (d.<pk>);
+create temp table _bd_keep (b bigint, <pk columns>);
+\\copy _bd_keep from '<pk file>'
+delete from only <table> t
+ where <bucket of t> = any ('{<pk.buckets>}'::bigint[])
+   and not exists (select 1 from _bd_keep k where (k.<pk>) = (t.<pk>));
+insert into <table> (<rows.columns>) overriding system value select <rows.columns> from _bd_rows;
+drop table _bd_rows; drop table _bd_keep;
+\`\`\`
+
+5. **The rest of the structure.** The rest of \`post-data.sql\`: indexes, unique
+   constraints, triggers, policies, foreign keys.
+6. **CHECK constraints** you dropped in step 2, then the sequence values from
+   ${markdownCode(manifest.sequences.key)} (each line sets one sequence), then the grants for
+   \`anon\`, \`authenticated\` and \`service_role\` recorded in \`database.grants\` of this
+   \`manifest.json\`.${
+     authIncluded
+       ? `
+   Your own triggers on \`auth.users\` aren't recreated by these steps: add them back now.`
+       : ""
+   }
+7. **Compare before you commit.** \`gunzip\` ${markdownCode(chain.meta.digests.key)}: for each
+   table with a primary key, \`tables.<oid>.buckets\` maps each bucket to its row count
+   \`n\` and two key sums \`pk1\`/\`pk2\`. Run the query below for the table and compare
+   every bucket; a bucket missing on either side is a difference. For a table
+   without a primary key, compare \`count(*)\` with its \`rowCount\` in
+   ${markdownCode(chain.meta.catalog.key)}.${checkQueries}
+
+   If anything differs, type \`ROLLBACK\`, not \`COMMIT\`.
 `;
 }

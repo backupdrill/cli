@@ -454,7 +454,10 @@ test("Docker: 从基线和增量工件恢复目标点,失败或 dry run 整体�
     await setupSource(src);
     const { reconcile, sequenceNames, save, dumpSchema, ...inputs } = await fixture(dir, src);
     const opts = { ...inputs, databaseUrl, pgRestoreBin: pgRestore, psqlBin: psql, commit: true, target: "sandbox" };
-    const replayResult = { tablesLoaded: 9, rowsReplayed: 12, expectedSkips: 2, unavailableExtensions: [], extensionsAtOtherVersions: [], reconciled: false };
+    const replayResult = { tablesLoaded: 9, rowsReplayed: 12, expectedSkips: 2, unavailableExtensions: [], extensionsAtOtherVersions: [], reconciled: false,
+      // plain 里那行 orphan 指向回放中删掉的 item:外键降成 NOT VALID,写进结果
+      orphanedForeignKeys: [{ constraint: "plain_item_id_fkey", table: "public.plain", referencedTable: "public.renamed items",
+        columns: ["item_id"], referencedColumns: ["id"], matchFull: false, orphanRows: null }] };
     const assertEmpty = async () => assert.equal((await sql(target, `SELECT relname FROM pg_class
       WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','m','S','v')`)).trim(), "");
 
@@ -1188,7 +1191,7 @@ process.stdin.on("end", () => process.exit(0));
   }
 });
 
-test("回放只往演练沙箱里做,连接串里改目标的参数一律拒绝", async () => {
+test("回放目标必须明确写出(沙箱或真实目标),真实目标必须带对账;连接串里改目标的参数一律拒绝", async () => {
   const ref = { key: "x", sha256: "a".repeat(64) };
   const base = {
     plan: { tables: [] }, targetCatalog: { sessionSettings: JSON.stringify({ byteaOutput: "hex" }), tables: [] },
@@ -1196,10 +1199,12 @@ test("回放只往演练沙箱里做,连接串里改目标的参数一律拒绝"
     schemaRef: ref, sequencesRef: ref, baseDumpRef: ref, databaseUrl: "postgresql://u:p@127.0.0.1:1/db",
     pgRestoreBin: "/nonexistent/pg_restore", psqlBin: "/nonexistent/psql", commit: false, target: "sandbox", database: publicDatabase,
   };
-  // 必须明确写出沙箱:省略、null、别的值都在任何读写之前拒绝
-  for (const target of [undefined, null, "real"]) {
-    await assert.rejects(replayChain({ ...base, target }), /only runs into a drill sandbox/, String(target));
+  // 必须明确写出目标:省略、null、别的值都在任何读写之前拒绝
+  for (const target of [undefined, null, "Real", "target"]) {
+    await assert.rejects(replayChain({ ...base, target }), /needs an explicit target/, String(target));
   }
+  // 真实目标没有对账摘要不回放:没对过账的数据不能提交进恢复目标
+  await assert.rejects(replayChain({ ...base, target: "real" }), /needs reconcile/);
   for (const query of ["host=elsewhere", "hostaddr=10.0.0.1", "dbname=other", "user=other", "service=other", "servicefile=/tmp/x"]) {
     await assert.rejects(replayChain({ ...base, databaseUrl: `postgresql://u:p@127.0.0.1:1/db?${query}` }), /override/, query);
   }
