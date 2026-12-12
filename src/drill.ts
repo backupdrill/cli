@@ -27,7 +27,8 @@ import { connectPg } from "./supabase-ca.js";
 import { orphanedForeignKeysCheck, tableKey, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck, type GrantRestore, type GrantedObject } from "./grants.js";
 import { drillStoragePolicies } from "./storage-policies.js";
-import { localPgRestoreMajor, pgRestoreProblem, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
+import { createMissingRoles, createdRolesNote, rolesForRestore } from "./policy-roles.js";
+import { localPgRestoreMajor, pgRestoreProblem, resolvePgRestoreBin, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
 import { log } from "./log.js";
 import { authDrillSection, type AuthDrillReport, type AuthDumpForDrill, type OfflineSandbox } from "./auth-drill.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "./interrupt.js";
@@ -675,6 +676,22 @@ const MISSING_EXTENSION_ERROR =
 const PG_ATTVER_REJECTED =
   /^pg_restore: error: could not execute query: ERROR:\s+unrecognized parameter "pg_attver"\s+Command was:/;
 
+// 平台和扩展的 schema:缺了是沙箱环境或托管对象的事,不算"用户的 schema 没进备份"
+const PLATFORM_SCHEMA = /^(?:auth|storage|realtime|_realtime|vault|extensions|graphql[a-z_]*|net|cron|pgmq|pgsodium[a-z_]*|supabase_[a-z_]*|pgbouncer)$/;
+
+/**
+ * 恢复报错里点到、却不在这份备份里的用户 schema(2026-12-12:public 的视图引用了没进备份范围的 schema,
+ * 报错 `schema "x" does not exist` 被当成"沙箱装不上扩展")。平台 schema、扩展所在的 schema 不算
+ */
+export function undumpedSchemasIn(message: string, dumpedSchemas: string[], extensionSchemas: string[]): string[] {
+  const named = new Set<string>();
+  for (const match of message.matchAll(/(?:schema "([^"]+)" does not exist|relation "([^".]+)\.[^"]+" does not exist)/g)) {
+    named.add(match[1] ?? match[2]);
+  }
+  const skip = new Set([...dumpedSchemas, ...extensionSchemas]);
+  return [...named].filter((schema) => !skip.has(schema) && !PLATFORM_SCHEMA.test(schema)).sort();
+}
+
 /** pre-data 失败里有没有"沙箱不认 pg_attver"这一条(导出给测试) */
 export function sandboxRejectsAttver(preDataFailures: string[]): boolean {
   return preDataFailures.some((failure) => PG_ATTVER_REJECTED.test(failure));
@@ -1143,6 +1160,11 @@ export async function drillDump(
       });
     }
 
+    // 访问规则点名的自建角色:恢复前建成空角色,和真实恢复同一做法(见 policy-roles.ts)
+    const neededRoles = await rolesForRestore(resolvePgRestoreBin(), dumpPath, manifest);
+    const createdRoles = await createMissingRoles(pg.connString, neededRoles.roles);
+    if (createdRoles.length) checks.push({ name: "database roles", pass: true, detail: createdRolesNote(createdRoles) });
+
     await opts.supervision?.observe({ phase: "restore" });
     throwIfInterrupted();
     const started = Date.now();
@@ -1168,6 +1190,15 @@ export async function drillDump(
             `November 2026 PostgreSQL security fix. Run "docker pull ${image}" and rerun the drill. Older pg_dump ` +
             `versions can write this line when the source already has the fix. Use the latest minor version of ` +
             `pg_dump for new backups. All errors: ${message}`
+        );
+      }
+      // 引用了这份备份之外的用户 schema:恢复进哪里都会这样失败,和沙箱的扩展无关
+      const outside = undumpedSchemasIn(message, manifest.database.schemas, extensions.map((e) => e.schema));
+      if (outside.length) {
+        throw new Error(
+          `restore failed: objects in this backup use schema(s) ${outside.join(", ")}, which aren't in the backup, ` +
+            `so restoring it fails the same way anywhere. Back up ${outside.length > 1 ? "those schemas" : "that schema"} too. ` +
+            `Original error: ${message}`
         );
       }
       if (unavailable.length && MISSING_EXTENSION_ERROR.test(message)) {

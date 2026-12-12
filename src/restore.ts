@@ -40,7 +40,8 @@ import {
   storagePoliciesMissingNote,
   type StoragePolicyRestore,
 } from "./storage-policies.js";
-import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
+import { localPgRestoreMajor, pgRestoreProblem, resolvePgRestoreBin, restoreToolTargetBlocker } from "./pgbin.js";
+import { createMissingRoles, createdRolesNote, dropCreatedRoles, rolesForRestore } from "./policy-roles.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
   AUTH_TABLE_KEYS,
@@ -1118,104 +1119,121 @@ export async function runRestore(
       const grantsToRestore = { schemas: manifest.database.schemas, recorded: manifest.database.grants };
       let engine: Awaited<ReturnType<typeof restoreDatabaseArtifact>>;
       let markRecordDone: (() => Promise<void>) | undefined;
-      if (authArchive) {
-        log.step("Restoring the Auth users and the database into target in one transaction…");
-        const records = opts.restoreRecords;
-        const recordKey = restoreRecordKey(targetUrl);
-        let record: RestoreRecord | null = null;
-        // 提交之后再记进度:记不下只提醒,不能让已经提交的恢复因此报失败
-        const advance = async (phase: RestorePhase) => {
-          if (!records || !record) return;
-          record = { ...record, phase, updatedAt: new Date().toISOString() };
-          await records.save(recordKey, record).catch((error) => {
-            log.warn(`couldn't update the restore record (${(error as Error).message}); restore --status may be out of date`);
-          });
-        };
-        const run = await restoreWithAuth({
-          dumpPath,
-          archive: authArchive,
-          connString: targetUrl,
-          auth: manifest.auth!,
-          schemas: manifest.database.schemas,
-          grants: grantsToRestore,
-          listDir: workdir,
-          extensions,
-          // 写 COMMIT 之前先记下来;记不下就不提交(抛错 → 回滚)
-          onTransactionId: async (xid, identity) => {
-            if (!records) return;
-            const now = new Date().toISOString();
-            record = {
-              version: 1,
-              snapshot,
-              projectName: manifest.projectName,
-              dumpSha256: manifest.dump.sha256,
-              manifestSha256: createHash("sha256").update(rawManifest).digest("hex"),
-              target: describeTarget(targetUrl),
-              identity,
-              xid,
-              ...(uploadsFiles ? { restoresStorage: true } : {}),
-              phase: "transaction",
-              startedAt: now,
-              updatedAt: now,
-            };
-            await records.save(recordKey, record);
-          },
-          onOutcome: (transaction) =>
-            transaction === "committed" ? advance("committed") : transaction === "rolled_back" ? advance("rolled_back") : undefined,
-          onGrantsApplied: () => advance("grants"),
-        });
-        // 记"做完了"要等访问规则也建过之后(见下):中途断了,restore --finish 还能接着把规则建上
-        if (run.transaction === "committed" && run.afterCommit!.pass.failures.length === 0) markRecordDone = () => advance("done");
-        if (run.transaction !== "committed") {
-          // 结果由事务本身说了算(没写 COMMIT,或 pg_xact_status 的回答),不再数 schema 里的对象去推断
-          throw new Error(authRestoreFailureMessage(run) + restoreFailureAdvice(run.failure ? [primaryAuthRestoreError(run.failure)] : []));
-        }
-        const committed = run.transaction === "committed";
-        const pass = committed ? run.afterCommit!.pass : { expectedSkips: 0, failures: [run.failure!] };
-        engine = {
-          preData: pass,
-          postData: { expectedSkips: 0, failures: [] },
-          ok: committed && pass.failures.length === 0,
-          orphanedForeignKeys: run.afterCommit?.orphaned,
-          grants: run.afterCommit?.grants,
-          // 和老路径一样,committed 只在提交之后的步骤出错时带上
-          ...(pass.failures.length ? { committed: true } : {}),
-        };
-        if (committed) {
-          const { notes, manual } = authRestoreNotes(manifest.auth!, manifest.database.schemas);
-          result.auth = {
-            restored: true,
-            users: manifest.auth!.rows!.users,
-            identities: manifest.auth!.rows!.identities,
-            triggers: run.triggers,
-            notes,
-            manual,
+      // 访问规则点名、目标上还没有的自建角色:先建成空角色,恢复没提交就撤掉(见 policy-roles.ts)
+      const neededRoles = await rolesForRestore(resolvePgRestoreBin(), dumpPath, manifest);
+      const createdRoles = await createMissingRoles(targetUrl, neededRoles.roles);
+      if (createdRoles.length) log.ok(createdRolesNote(createdRoles));
+      let databaseCommitted = false;
+      try {
+        if (authArchive) {
+          log.step("Restoring the Auth users and the database into target in one transaction…");
+          const records = opts.restoreRecords;
+          const recordKey = restoreRecordKey(targetUrl);
+          let record: RestoreRecord | null = null;
+          // 提交之后再记进度:记不下只提醒,不能让已经提交的恢复因此报失败
+          const advance = async (phase: RestorePhase) => {
+            if (!records || !record) return;
+            record = { ...record, phase, updatedAt: new Date().toISOString() };
+            await records.save(recordKey, record).catch((error) => {
+              log.warn(`couldn't update the restore record (${(error as Error).message}); restore --status may be out of date`);
+            });
           };
+          const run = await restoreWithAuth({
+            dumpPath,
+            archive: authArchive,
+            connString: targetUrl,
+            auth: manifest.auth!,
+            schemas: manifest.database.schemas,
+            grants: grantsToRestore,
+            listDir: workdir,
+            extensions,
+            // 写 COMMIT 之前先记下来;记不下就不提交(抛错 → 回滚)
+            onTransactionId: async (xid, identity) => {
+              if (!records) return;
+              const now = new Date().toISOString();
+              record = {
+                version: 1,
+                snapshot,
+                projectName: manifest.projectName,
+                dumpSha256: manifest.dump.sha256,
+                manifestSha256: createHash("sha256").update(rawManifest).digest("hex"),
+                target: describeTarget(targetUrl),
+                identity,
+                xid,
+                ...(uploadsFiles ? { restoresStorage: true } : {}),
+                phase: "transaction",
+                startedAt: now,
+                updatedAt: now,
+              };
+              await records.save(recordKey, record);
+            },
+            onOutcome: (transaction) =>
+              transaction === "committed" ? advance("committed") : transaction === "rolled_back" ? advance("rolled_back") : undefined,
+            onGrantsApplied: () => advance("grants"),
+          });
+          // 记"做完了"要等访问规则也建过之后(见下):中途断了,restore --finish 还能接着把规则建上
+          if (run.transaction === "committed" && run.afterCommit!.pass.failures.length === 0) markRecordDone = () => advance("done");
+          // 提交结果查不清(unknown)也当作可能已提交:不撤,和数据一样等人核对
+          databaseCommitted = run.transaction !== "rolled_back";
+          if (run.transaction !== "committed") {
+            // 结果由事务本身说了算(没写 COMMIT,或 pg_xact_status 的回答),不再数 schema 里的对象去推断
+            throw new Error(authRestoreFailureMessage(run) + restoreFailureAdvice(run.failure ? [primaryAuthRestoreError(run.failure)] : []));
+          }
+          const committed = run.transaction === "committed";
+          const pass = committed ? run.afterCommit!.pass : { expectedSkips: 0, failures: [run.failure!] };
+          engine = {
+            preData: pass,
+            postData: { expectedSkips: 0, failures: [] },
+            ok: committed && pass.failures.length === 0,
+            orphanedForeignKeys: run.afterCommit?.orphaned,
+            grants: run.afterCommit?.grants,
+            // 和老路径一样,committed 只在提交之后的步骤出错时带上
+            ...(pass.failures.length ? { committed: true } : {}),
+          };
+          if (committed) {
+            const { notes, manual } = authRestoreNotes(manifest.auth!, manifest.database.schemas);
+            result.auth = {
+              restored: true,
+              users: manifest.auth!.rows!.users,
+              identities: manifest.auth!.rows!.identities,
+              triggers: run.triggers,
+              notes,
+              manual,
+            };
+          }
+        } else {
+          log.step("Restoring database into target…");
+          engine = await restoreDatabaseArtifact({
+            dumpPath,
+            connString: targetUrl,
+            target: "supabase",
+            grants: grantsToRestore,
+          });
+          databaseCommitted = engine.ok || engine.committed === true;
         }
-      } else {
-        log.step("Restoring database into target…");
-        engine = await restoreDatabaseArtifact({
-          dumpPath,
-          connString: targetUrl,
-          target: "supabase",
-          grants: grantsToRestore,
-        });
-      }
-      if (!engine.ok) {
-        const failures = [...engine.preData.failures, ...engine.postData.failures];
-        throw new Error(
-          `database restore failed: ${failures.join(" | ")}.` +
-            (engine.committed
-              ? " The tables and data were already committed to the target, but the step after that failed" +
-                (engine.grants
-                  ? ": some or all of the foreign keys between the tables may be missing."
-                  : ": the grants for anon, authenticated and service_role weren't set, and the foreign keys " +
-                    "between the tables that are added after them may be missing too.") +
-                " Check the target before doing anything else; restore won't write into it again while those " +
-                "objects are there."
-              : await targetStateAfterFailure(targetUrl, manifest.database.schemas)) +
-            restoreFailureAdvice(failures)
-        );
+        if (!engine.ok) {
+          const failures = [...engine.preData.failures, ...engine.postData.failures];
+          throw new Error(
+            `database restore failed: ${failures.join(" | ")}.` +
+              (engine.committed
+                ? " The tables and data were already committed to the target, but the step after that failed" +
+                  (engine.grants
+                    ? ": some or all of the foreign keys between the tables may be missing."
+                    : ": the grants for anon, authenticated and service_role weren't set, and the foreign keys " +
+                      "between the tables that are added after them may be missing too.") +
+                  " Check the target before doing anything else; restore won't write into it again while those " +
+                  "objects are there."
+                : await targetStateAfterFailure(targetUrl, manifest.database.schemas)) +
+              restoreFailureAdvice(failures)
+          );
+        }
+      } catch (error) {
+        // 恢复没提交:目标上不该留下这次建的角色。万一判断错了也撤不坏:还有规则用着的角色,DROP ROLE 会被拒
+        if (!databaseCommitted) {
+          const left = await dropCreatedRoles(targetUrl, createdRoles);
+          if (left) log.warn(left);
+        }
+        throw error;
       }
       result.restoredToDatabase = true;
       const orphaned = engine.orphanedForeignKeys ?? [];
@@ -1224,6 +1242,7 @@ export async function runRestore(
       log.step("Verifying restored tables…");
       const verified = await verifyRestored(targetUrl, manifest, dumpPath);
       result.databaseChecks = verified.checks;
+      if (createdRoles.length) result.databaseChecks.push({ name: "database roles", pass: true, detail: createdRolesNote(createdRoles) });
       if (engine.grants) result.databaseChecks.push(grantsCheck(engine.grants, "restore"));
       result.databaseVerified = verified.checks.every((c) => c.pass);
       if (orphaned.length) {
