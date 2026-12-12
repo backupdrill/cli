@@ -27,7 +27,7 @@ import { connectPg } from "./supabase-ca.js";
 import { orphanedForeignKeysCheck, tableKey, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck, type GrantRestore, type GrantedObject } from "./grants.js";
 import { drillStoragePolicies } from "./storage-policies.js";
-import { createRolesInSandbox, sandboxRolesNote } from "./policy-roles.js";
+import { createRolesInSandbox, rolesRequired, sandboxRolesNote } from "./policy-roles.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
 import { log } from "./log.js";
 import { authDrillSection, type AuthDrillReport, type AuthDumpForDrill, type OfflineSandbox } from "./auth-drill.js";
@@ -677,7 +677,8 @@ const PG_ATTVER_REJECTED =
   /^pg_restore: error: could not execute query: ERROR:\s+unrecognized parameter "pg_attver"\s+Command was:/;
 
 // 平台和扩展的 schema:缺了是沙箱环境或托管对象的事,不算"用户的 schema 没进备份"
-const PLATFORM_SCHEMA = /^(?:auth|storage|realtime|_realtime|vault|extensions|graphql[a-z_]*|net|cron|pgmq|pgsodium[a-z_]*|supabase_[a-z_]*|pgbouncer)$/;
+const PLATFORM_SCHEMA =
+  /^(?:auth|storage|realtime|_realtime|_analytics|_supavisor|vault|extensions|graphql[a-z_]*|net|cron|pgmq|pgsodium[a-z_]*|pgtle|supabase_[a-z_]*|pgbouncer)$/;
 
 /**
  * 恢复报错里点到、却不在这份备份里的用户 schema(2026-12-12:public 的视图引用了没进备份范围的 schema,
@@ -1167,7 +1168,7 @@ export async function drillDump(
     }
 
     // 访问规则点名的自建角色:照 manifest 的记录在沙箱里先建好,规则才建得出来(见 policy-roles.ts)
-    const sandboxRoles = await createRolesInSandbox(pg.connString, manifest.database.roles);
+    const sandboxRoles = await createRolesInSandbox(pg.connString, rolesRequired(manifest, manifest.storagePolicies?.status === "included"));
     if (sandboxRoles.length) checks.push({ name: "database roles", pass: true, detail: sandboxRolesNote(sandboxRoles) });
 
     await opts.supervision?.observe({ phase: "restore" });

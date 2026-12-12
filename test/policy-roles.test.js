@@ -10,9 +10,10 @@ import { finished } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
-import { captureRoleNames, createRolesInSandbox, missingRolesMessage, rolesSeenThroughout } from "../dist/policy-roles.js";
+import { captureRoleNames, createRolesInSandbox, missingRolesMessage, rolesRequired, rolesSeenThroughout } from "../dist/policy-roles.js";
 import { installSandboxShim, restoreDatabaseArtifact } from "../dist/restore-engine.js";
 import { parseManifest } from "../dist/manifest.js";
+import { renderRecoveryDoc } from "../dist/recovery-doc.js";
 import { runRestore } from "../dist/restore.js";
 import { runBackup } from "../dist/backup.js";
 import { undumpedSchemasIn } from "../dist/drill.js";
@@ -26,7 +27,30 @@ test("rolesSeenThroughout: every role any read saw, sorted; nothing recorded whe
 });
 
 test("missingRolesMessage: lists the SQL to run, with names quoted", () => {
-  assert.match(missingRolesMessage(["app_staff", 'Team "A"']), /create role "app_staff" nologin; create role "Team ""A""" nologin;/);
+  const message = missingRolesMessage(["app_staff", 'Team "A"']);
+  assert.match(message, /create role "app_staff" nologin; create role "Team ""A""" nologin;/);
+  assert.match(message, /same members and membership options/);
+  assert.doesNotMatch(message, /grant /, "a plain GRANT would drop the source's membership options");
+});
+
+test("rolesRequired: Storage rule roles only when those rules are recreated", () => {
+  const manifest = {
+    database: { roles: ["app_staff"] },
+    storagePolicies: {
+      status: "included", tables: [],
+      policies: [{ table: "objects", name: "p", permissive: true, command: "SELECT", roles: ["files_reader", "public", "authenticated"], using: "true", withCheck: null }],
+    },
+  };
+  assert.deepEqual(rolesRequired(manifest, false), ["app_staff"]);
+  assert.deepEqual(rolesRequired(manifest, true), ["app_staff", "files_reader"]);
+  assert.deepEqual(rolesRequired({ database: {}, storagePolicies: { status: "skipped", reason: "x" } }, true), []);
+});
+
+test("missingRolesMessage: a name with control characters is shown escaped and left out of the SQL", () => {
+  const message = missingRolesMessage(["ok_role", "bad\nrole"]);
+  assert.match(message, /"bad\\nrole"/);
+  assert.doesNotMatch(message, /\n/);
+  assert.match(message, /create role "ok_role" nologin;\)/);
 });
 
 test("manifest: database.roles must be a list of names", () => {
@@ -150,6 +174,10 @@ test(
         },
       });
       assert.deepEqual(backedUp.database.roles, ["Team \"A\"", "app_staff"]);
+      // RECOVERY.md 在两种恢复步骤之前列出要先建的角色(含 Auth 的手册也看得到)
+      const doc = renderRecoveryDoc(backedUp, { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
+      assert.match(doc, /## Before restoring: roles the access rules use[\s\S]*"Team \\"A\\"", "app_staff"[\s\S]*same members and membership options/);
+      assert.ok(doc.indexOf("## Before restoring: roles") < doc.indexOf("Restore the database"));
 
       // 沙箱:不建角色时规则建不出来(这就是之前演练失败的样子);照记录建好后全部建出来
       await installSandboxShim(url(bareSandboxPort), { authFunctions: true });
@@ -178,8 +206,8 @@ test(
       const config = { databaseUrl: url(sourcePort), projectName: "roles", schemas: ["app"], storage: { bucket: "unused" } };
       const restore = (extra = {}) => runRestore(config, { store, targetDatabaseUrl: target(targetPort), confirmTarget: "localhost", ...extra });
       await query(url(targetPort), `${API_ROLES_SQL} create role app_staff nologin;`);
-      await assert.rejects(restore({ dryRun: true }), /role\(s\) the target doesn't have: Team "A"\..*create role "Team ""A""" nologin;/s);
-      await assert.rejects(restore(), /role\(s\) the target doesn't have: Team "A"\..*Nothing was written/s);
+      await assert.rejects(restore({ dryRun: true }), /role\(s\) the target doesn't have: "Team \\"A\\""\..*create role "Team ""A""" nologin;/s);
+      await assert.rejects(restore(), /role\(s\) the target doesn't have: "Team \\"A\\""\..*Nothing was written/s);
       assert.equal((await query(url(targetPort), "select 1 from pg_namespace where nspname = 'app'")).rowCount, 0);
       assert.equal((await query(url(targetPort), `select 1 from pg_roles where rolname = 'Team "A"'`)).rowCount, 0, "the restore never creates roles");
 
@@ -189,6 +217,10 @@ test(
       assert.equal(restored.databaseVerified, true);
       const policies = await query(url(targetPort), "select polname from pg_policy order by 1");
       assert.deepEqual(policies.rows.map((r) => r.polname), ["everyone_reads", "staff_tenant", "team_write"]);
+      // 用户照源库补了成员关系:限制性规则照样只让 authenticated 看到 tenant 1(表权限不在记录里,测试里手动给)
+      await query(url(targetPort), "grant usage on schema app to authenticated; grant select on app.items to authenticated");
+      const seen = await query(url(targetPort), "begin; set local role authenticated; select id from app.items order by id");
+      assert.deepEqual(seen[2].rows.map((r) => r.id), [1]);
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", id]).catch(() => {})));
       rmSync(work, { recursive: true, force: true });

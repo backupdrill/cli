@@ -1286,8 +1286,9 @@ export async function runBackup(
   }
   const grantsAfterDump = await readGrants(config.databaseUrl, db.schemas);
   const rolesAfterDump = await readRoleNames(config.databaseUrl, db.schemas);
+  // dump 来自调用方的快照时,规则就是快照那一刻的:只认快照里读的那次,快照之后才加的规则不在 dump 里
   const roles = underSnapshot && pinned
-    ? rolesSeenThroughout(pinned.roles, rolesBeforeDump, rolesAfterDump)
+    ? rolesSeenThroughout(pinned.roles)
     : rolesSeenThroughout(rolesBeforeDump, rolesAfterDump);
   const grants = underSnapshot && pinned
     ? grantsHeldThroughout(pinned.grants, grantsBeforeDump, grantsAfterDump)

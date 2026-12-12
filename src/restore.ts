@@ -41,7 +41,7 @@ import {
   type StoragePolicyRestore,
 } from "./storage-policies.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
-import { missingRoles, missingRolesMessage } from "./policy-roles.js";
+import { missingRoles, missingRolesMessage, rolesRequired } from "./policy-roles.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
   AUTH_TABLE_KEYS,
@@ -602,12 +602,13 @@ async function dryRunPreflight(
         }
       }
       // 访问规则点名的自建角色:目标上要先有(见 policy-roles.ts)
-      const rolesMissing = await missingRoles(client, db.roles);
+      const required = rolesRequired(manifest, alsoRestoringStorage);
+      const rolesMissing = await missingRoles(client, required);
       if (rolesMissing.length) {
         blockers.push(missingRolesMessage(rolesMissing));
-        log.error(`roles: ${rolesMissing.join(", ")} missing on target`);
-      } else if (db.roles?.length) {
-        log.ok(`roles: all ${db.roles.length} role(s) named in the access rules exist on target`);
+        log.error(`roles: ${rolesMissing.length} role(s) named in the access rules missing on target`);
+      } else if (required.length) {
+        log.ok(`roles: all ${required.length} role(s) named in the access rules exist on target`);
       }
     } finally {
       await client.end();
@@ -1034,10 +1035,12 @@ export async function runRestore(
       }
 
       // 访问规则点名的自建角色:目标上没有就停,什么都不写(不替用户建,见 policy-roles.ts)
-      if (manifest.database.roles?.length) {
+      // Storage 的规则只在这次上传文件、真的重建它们时才要求它们的角色(settleStoragePoliciesAfterDatabase)
+      const requiredRoles = rolesRequired(manifest, uploadsFiles);
+      if (requiredRoles.length) {
         const client = await connectPg(targetUrl);
         try {
-          const rolesMissing = await missingRoles(client, manifest.database.roles);
+          const rolesMissing = await missingRoles(client, requiredRoles);
           if (rolesMissing.length) throw new Error(`${missingRolesMessage(rolesMissing)}. Nothing was written.`);
         } finally {
           await client.end();

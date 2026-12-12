@@ -1,4 +1,6 @@
 import type { Client } from "pg";
+import { quotedName } from "./auth-backup.js";
+import type { Manifest } from "./manifest.js";
 import { quoteIdent } from "./restore-engine.js";
 import { connectPg } from "./supabase-ca.js";
 
@@ -25,10 +27,13 @@ const NAMED_ROLES_SQL = `
     join pg_catalog.pg_namespace n on n.oid = c.relnamespace
     cross join lateral pg_catalog.unnest(p.polroles) as pr(oid)
     join pg_catalog.pg_roles r on r.oid = pr.oid
-   where (n.nspname = any($1::text[]) or n.nspname = 'storage')
+   where n.nspname = any($1::text[])
      and r.rolname !~ '^(pg_|supabase_|pgsodium_)' and r.rolname <> all($2::text[])`;
 
-/** 读源库:备份范围(和 storage)里的访问规则点名的自建角色。可以在调用方开好的事务(导入的快照)里读 */
+/**
+ * 读源库:备份范围里的访问规则点名的自建角色。可以在调用方开好的事务(导入的快照)里读。
+ * Storage 的访问规则另记在 manifest storagePolicies 里(带角色名),只在真的重建它们时才要求那些角色(storagePolicyRoles)
+ */
 export async function captureRoleNames(client: Client, schemas: string[]): Promise<string[]> {
   const { rows } = await client.query<{ roles: string[] }>(NAMED_ROLES_SQL, [schemas, PLATFORM_ROLES]);
   // 一行必有(coalesce 兜成数组);这里再兜一次,只为别的查询桩换来的空行不炸
@@ -51,6 +56,20 @@ export async function readRoleNames(databaseUrl: string, schemas: string[]): Pro
 export function rolesSeenThroughout(...reads: string[][]): string[] | undefined {
   const all = [...new Set(reads.flat())].sort();
   return all.length ? all : undefined;
+}
+
+const ours = (name: string) => name !== "public" && !/^(?:pg_|supabase_|pgsodium_)/.test(name) && !PLATFORM_ROLES.includes(name);
+
+/** manifest 另记的 Storage 访问规则点名的自建角色 */
+export function storagePolicyRoles(manifest: Pick<Manifest, "storagePolicies">): string[] {
+  const section = manifest.storagePolicies;
+  if (section?.status !== "included") return [];
+  return [...new Set(section.policies.flatMap((p) => p.roles).filter(ours))].sort();
+}
+
+/** 这次恢复要先有的角色:数据库里的规则点名的,加上这次真的要重建的 Storage 规则点名的 */
+export function rolesRequired(manifest: Pick<Manifest, "database" | "storagePolicies">, recreatesStoragePolicies: boolean): string[] {
+  return [...new Set([...(manifest.database.roles ?? []), ...(recreatesStoragePolicies ? storagePolicyRoles(manifest) : [])])].sort();
 }
 
 /** 目标上没有的记录角色(只读) */
@@ -77,19 +96,23 @@ export async function createRolesInSandbox(connString: string, roles: string[] |
   }
 }
 
+/** 名字里有控制字符(换行之类)时不拼进可复制的 SQL:那样的名字照显示的样子手动建 */
+const PLAIN = /^[^\u0000-\u001f\u007f-\u009f\u2028\u2029]+$/;
+
 /** 恢复前的拦截说明:缺哪些角色、在目标上执行什么 */
 export function missingRolesMessage(missing: string[]): string {
+  const sql = missing.filter((role) => PLAIN.test(role)).map((role) => `create role ${quoteIdent(role)} nologin;`);
   return (
-    `the access rules in this backup name role(s) the target doesn't have: ${missing.join(", ")}. ` +
-    `Create them on the target first (SQL Editor): ${missing.map((role) => `create role ${quoteIdent(role)} nologin;`).join(" ")} ` +
-    "Then give them the same members as on the source (grant <role> to <member>;) so the rules apply to the same people, and run the restore again"
+    `the access rules in this backup name role(s) the target doesn't have: ${missing.map(quotedName).join(", ")}. ` +
+    `Create them on the target first${sql.length ? ` (SQL Editor: ${sql.join(" ")})` : ""}, ` +
+    "with the same members and membership options as on the source so the rules apply to the same people, then run the restore again"
   );
 }
 
 /** 演练报告里的一句 */
 export function sandboxRolesNote(created: string[]): string {
   return (
-    `the access rules name ${created.length} role(s) made on the source: ${created.join(", ")}. ` +
-    "The drill created them to rebuild the rules; a restore into a new project needs them created there first (the restore lists the SQL)"
+    `the access rules name ${created.length} role(s) made on the source: ${created.map(quotedName).join(", ")}. ` +
+    "The drill created them to rebuild the rules; a restore into a new project needs them created there first, with the same members (the restore lists them)"
   );
 }

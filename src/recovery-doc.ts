@@ -11,7 +11,7 @@ import type { Catalog, IncrementalManifest } from "./incr/format.js";
 import { reconcileSql } from "./incr/replay.js";
 import { recoveryGrantsSql } from "./grants.js";
 import { manualOnlyReason, recoveryStoragePoliciesSql } from "./storage-policies.js";
-import { plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
+import { plainSchemaName, quotedName, restorableAuthObjects } from "./auth-backup.js";
 import { authRestoreNotes, CLEAR_PENDING_AUTH_SQL } from "./auth-restore.js";
 import { SUPABASE_ROOT_CA } from "./supabase-ca.js";
 import { PATCHED_CLIENT_LIST } from "./pgbin.js";
@@ -672,11 +672,7 @@ ${READ_TARGET_PASSWORD.map((line) => `  ${line}`).join("\n")}
 An error before the commit rolls the restore back: the snapshot's tables aren't
 left on the target, but the extensions from step 2 stay installed, and a sequence
 that already existed there (such as one belonging to an extension) can keep a new
-value. Fix the cause and run it again. If it stops with \`role "…" does not exist\`,
-an access rule names a role made on the source project (\`database.roles\` in
-\`manifest.json\` lists them). Create it on the target first (\`create role <name> nologin;\`
-in the SQL Editor), give it the same members as on the source
-(\`grant <role> to <member>;\`) so the rules apply to the same people, then run it again. If the connection drops during the commit,
+value. Fix the cause and run it again. If the connection drops during the commit,
 reconnect and check for one of the snapshot's tables that wasn't on the target
 before. Run it again only once you've confirmed the restore rolled back.
 If a foreign key into \`auth.users\`
@@ -914,7 +910,25 @@ ${authText.contentsLine}- **Machine-readable inventory**: ${fileRef("manifest.js
 ## Not covered — plan for these separately
 
 ${notCovered}
-${restoreDatabase}${storageSection}${authInDump ? "" : cliSection}More: https://backupdrill.com/docs/restore
+${rolesNote(manifest)}${restoreDatabase}${storageSection}${authInDump ? "" : cliSection}More: https://backupdrill.com/docs/restore
+`;
+}
+
+/**
+ * 访问规则点名的自建角色(manifest database.roles,见 policy-roles.ts):转储里没有角色,恢复前目标上要先有。
+ * 含 Auth 和不含 Auth 的手册都看得到,所以放在两种恢复步骤前面
+ */
+function rolesNote(manifest: Manifest): string {
+  const roles = manifest.database.roles ?? [];
+  if (!roles.length) return "";
+  return `
+## Before restoring: roles the access rules use
+
+The access rules in this snapshot name ${roles.length === 1 ? "a role" : "roles"} made on the source project:
+${roles.map(quotedName).join(", ")}. Roles aren't part of a database dump. Create ${roles.length === 1 ? "it" : "them"} on the
+target before restoring, with the same members and membership options as on the source,
+so the rules apply to the same people. Otherwise the restore stops with
+\`role "…" does not exist\` and rolls back.
 `;
 }
 
