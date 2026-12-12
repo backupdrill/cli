@@ -6,6 +6,7 @@ import type { Manifest } from "./manifest.js";
 import { targetClient, resolveSnapshot, getObjectText, downloadToFile } from "./snapshots.js";
 import { renderRecoveryDoc } from "./recovery-doc.js";
 import { dumpPartSizeFor } from "./part-size.js";
+import { s3ChainObjects, type ChainObjects } from "./incr/chain-objects.js";
 
 /**
  * 快照放在哪里,对引擎来说只是这几个动作:建一份新快照往里写、打开一份已有快照往外读。
@@ -96,6 +97,16 @@ export interface SnapshotReader {
    * 本地目录(restore --from-dir)没有桶,只实现这一个。
    */
   storageSource?(manifest: Manifest): StorageObjectSource | null;
+  /**
+   * 可选:这份快照所在项目目录的对象读取(增量点的恢复要从链的基线读起,读同一项目目录下的别的点和 .incr/ 元数据)。
+   * 没实现的位置(Google Drive、本地下载目录)放不了增量点,恢复时如实报错
+   */
+  chainObjects?(): {
+    objects: ChainObjects;
+    location: { prefix: string; project: string };
+    /** readManifest 实际读的对象键:恢复按这个键核对它是不是本项目的点(暂存区的点要另给提交时的 sha256) */
+    manifestKey: string;
+  };
 }
 
 /** 写入时的键都在 <prefix>/<projectName>/<快照名>/ 下;读取时 Storage 文件的 base 从 dump.key 反推。 */
@@ -196,6 +207,11 @@ export function s3SnapshotStore(config: BackupConfig): SnapshotStore {
           return downloadToFile(s3(), storage.bucket, manifest.auth.dump.key, dest, { signal: opts?.signal });
         },
         storageFiles: (manifest) => ({ s3: s3(), bucket: storage.bucket, base: storageBaseOf(manifest) }),
+        chainObjects: () => ({
+          objects: s3ChainObjects(config),
+          location: { prefix: storage.prefix, project: config.projectName },
+          manifestKey: `${prefix}manifest.json`,
+        }),
       };
     },
   };
