@@ -14,6 +14,8 @@ import {
   classifyBlocks,
   finalizePass,
   installExtensions,
+  installExtensionStandIns,
+  standInDependents,
   quoteIdent,
   restoreDatabaseArtifact,
   installSandboxShim,
@@ -1115,6 +1117,9 @@ export async function drillDump(
     // 旧 manifest(≤0.1.1)没有 extensions 字段 → 不装任何扩展,行为与从前一致
     const extensions = manifest.database.extensions ?? [];
     const unavailable = await installExtensions(pg.connString, extensions);
+    // Supabase 自带、沙箱装不上的扩展(pg_net、pg_cron):补上它们自己的空表,引用它们的用户视图才建得出来。
+    // 见 installExtensionStandIns 头注
+    const standIns = await installExtensionStandIns(pg.connString, unavailable, manifest.database.schemas);
     // Supabase 运行面的桩(auth.uid() 等 + 标准角色):没有它,参数/列默认值里引用
     // auth.uid() 的函数与表在 pre-data 就建不出来 —— 见 installSandboxShim 头注。
     // 转储自己带了 auth schema 就不建函数,否则 pg_restore 会撞 "already exists"。
@@ -1129,7 +1134,11 @@ export async function drillDump(
         pass: true,
         detail: unavailable.length
           ? `installed ${extensions.length - unavailable.length}/${extensions.length}; ` +
-            `sandbox image cannot install: ${unavailable.join(", ")}`
+            `sandbox image cannot install: ${unavailable.join(", ")}` +
+            (standIns.created.length
+              ? `; objects that use ${standIns.created.join(", ")} were checked against empty tables from a fresh install`
+              : "") +
+            (standIns.failed.length ? `; could not create empty fresh-install tables for ${standIns.failed.join(", ")}` : "")
           : `installed ${extensions.map((e) => e.name).join(", ")}`,
       });
     }
@@ -1191,6 +1200,18 @@ export async function drillDump(
               `restoring into a new project needs the rows they point at to be there first)`
             : "all post-data objects restored",
     });
+
+    // 在 pg_net / pg_cron 的表上"建东西"的用户对象:沙箱建得出来,真实 Supabase 上恢复会被拒(见 standInDependents)
+    const onStandIns = await standInDependents(pg.connString, standIns);
+    if (onStandIns.length) {
+      checks.push({
+        name: "objects built on extension tables",
+        pass: false,
+        detail:
+          `${onStandIns.join("; ")}. On Supabase, ${standIns.created.join(" and ")} tables belong to supabase_admin, ` +
+          `so a restore can read them but can't build on them; restoring this backup would be refused and roll back`,
+      });
+    }
 
     await opts.supervision?.observe({ phase: "verify" });
     const verify = await verifyRestored(pg.connString, manifest, dumpPath);
