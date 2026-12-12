@@ -155,7 +155,9 @@ test(
       assert.equal(oldReport.pass, false);
       assert.match(oldReport.checks.find((c) => c.name === "post-data objects")?.detail ?? "", /3 failed: .*role "[^"]+" does not exist/);
       // Storage 规则的角色是在数据库恢复之后才建的
-      assert.match(oldReport.checks.find((c) => c.name === "storage roles")?.detail ?? "", /^the Storage access rules name 3 role\(s\)/);
+      assert.match(oldReport.checks.find((c) => c.name === "storage roles")?.detail ?? "", /^the Storage access rules name 3 role\(s\).*with the same members as on the source$/);
+      const storageCheck = oldReport.checks.find((c) => c.name === "storage access rules");
+      assert.equal(storageCheck?.pass, true, JSON.stringify(oldReport.checks));
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", id]).catch(() => {})));
       rmSync(work, { recursive: true, force: true });

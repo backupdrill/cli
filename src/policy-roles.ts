@@ -102,6 +102,6 @@ export function sandboxRolesNote(created: string[]): string {
 export function sandboxStorageRolesNote(created: string[]): string {
   return (
     `the Storage access rules name ${created.length} role(s) made on the source: ${created.map(quotedName).join(", ")}. ` +
-    "The drill created them to rebuild those rules. Recreating the rules on a new project needs them created there first"
+    "The drill created them to rebuild those rules. Recreating the rules on a new project needs them created there first, with the same members as on the source"
   );
 }
