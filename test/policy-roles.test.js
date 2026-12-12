@@ -9,7 +9,7 @@ import { finished } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
-import { captureRoleNames, rolesForSandbox, rolesSeenThroughout, sandboxRolesNote } from "../dist/policy-roles.js";
+import { captureRoleNames, rolesSeenThroughout, storagePolicyRoles } from "../dist/policy-roles.js";
 import { parseManifest } from "../dist/manifest.js";
 import { runBackup } from "../dist/backup.js";
 import { drillDump, undumpedSchemasIn } from "../dist/drill.js";
@@ -23,25 +23,15 @@ test("rolesSeenThroughout: every role any read saw, sorted; nothing recorded whe
   assert.equal(rolesSeenThroughout([], []), undefined);
 });
 
-test("rolesForSandbox: the drill creates the roles named by database and Storage rules", () => {
+test("storagePolicyRoles: the custom roles the Storage rules name, without platform roles or PUBLIC", () => {
   const manifest = {
-    database: { roles: ["app_staff"] },
     storagePolicies: {
       status: "included", tables: [],
       policies: [{ table: "objects", name: "p", permissive: true, command: "SELECT", roles: ["files_reader", "public", "authenticated"], using: "true", withCheck: null }],
     },
   };
-  assert.deepEqual(rolesForSandbox(manifest), ["app_staff", "files_reader"]);
-  assert.deepEqual(rolesForSandbox({ database: {}, storagePolicies: { status: "skipped", reason: "x" } }), []);
-});
-
-test("sandboxRolesNote: Storage-only roles are not called restore prerequisites", () => {
-  assert.equal(
-    sandboxRolesNote(["app_staff", "files_reader"], ["app_staff"]),
-    "the access rules name 2 role(s) made on the source, and the drill created them to rebuild the rules. " +
-      'A restore into a new project needs "app_staff" created there first, with the same members as on the source. ' +
-      '"files_reader" is needed only to recreate the Storage access rules.'
-  );
+  assert.deepEqual(storagePolicyRoles(manifest), ["files_reader"]);
+  assert.deepEqual(storagePolicyRoles({ storagePolicies: { status: "skipped", reason: "x" } }), []);
 });
 
 test("manifest: database.roles must be a list of names", () => {
@@ -150,14 +140,22 @@ test(
       const rolesCheck = report.checks.find((c) => c.name === "database roles");
       assert.equal(
         rolesCheck?.detail,
-        'the access rules name 3 role(s) made on the source, and the drill created them to rebuild the rules. ' +
-          'A restore into a new project needs "Team \\"A\\"", "app_staff", "pgsodium_reports" created there first, with the same members as on the source.'
+        'the access rules name 3 role(s) made on the source: "Team \\"A\\"", "app_staff", "pgsodium_reports". ' +
+          "The drill created them to rebuild the rules. A restore into a new project needs them created there first, with the same members as on the source"
       );
       // 没有记录的旧快照:不建,和之前一样失败
       const { roles: _dropped, ...oldDatabase } = backedUp.database;
-      const oldReport = await drillDump(dumpPath, parseManifest(JSON.stringify({ ...backedUp, database: oldDatabase })), "old");
+      // 同一个角色也被 Storage 规则点名:不能因此提前建出来,让旧快照的数据库规则蒙混过关
+      const storagePolicies = {
+        status: "included",
+        tables: [{ table: "objects", columns: [{ name: "id", type: "uuid" }, { name: "bucket_id", type: "text" }] }],
+        policies: [{ table: "objects", name: "staff files", permissive: true, command: "SELECT", roles: ["app_staff", "Team \"A\"", "pgsodium_reports"], using: "true", withCheck: null, functionSchemas: [] }],
+      };
+      const oldReport = await drillDump(dumpPath, parseManifest(JSON.stringify({ ...backedUp, database: oldDatabase, storagePolicies })), "old");
       assert.equal(oldReport.pass, false);
       assert.match(oldReport.checks.find((c) => c.name === "post-data objects")?.detail ?? "", /3 failed: .*role "[^"]+" does not exist/);
+      // Storage 规则的角色是在数据库恢复之后才建的
+      assert.match(oldReport.checks.find((c) => c.name === "storage roles")?.detail ?? "", /^the Storage access rules name 3 role\(s\)/);
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", id]).catch(() => {})));
       rmSync(work, { recursive: true, force: true });

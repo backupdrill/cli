@@ -11,6 +11,8 @@ import { connectPg } from "./supabase-ca.js";
  *
  * 做法:备份时记下这些角色的名字(manifest database.roles),演练沙箱里先把它们建成 NOLOGIN 角色,规则才能建出来
  * 接受检查;报告里写明恢复进新项目前要先建好它们。沙箱是一次性的,多建一个没用到的角色没有影响。
+ * Storage 规则点名的角色在数据库恢复完、建 Storage 规则之前才建:提前建会让没记 database.roles 的旧快照里、
+ * 两边共用一个角色的数据库规则也建得出来,演练比真实恢复宽松。
  * 真实恢复这次不动:目标上缺这些角色时照旧失败并整个回滚(恢复前的检查和手册说明另做)。
  * 没有记录的旧快照不建,和之前一样失败。
  *
@@ -70,11 +72,6 @@ export function storagePolicyRoles(manifest: Pick<Manifest, "storagePolicies">):
   return [...new Set(section.policies.flatMap((p) => p.roles).filter(ours))].sort();
 }
 
-/** 演练沙箱里要建的:数据库规则点名的,加上 Storage 规则点名的(沙箱是一次性的,两种规则都要建出来接受检查) */
-export function rolesForSandbox(manifest: Pick<Manifest, "database" | "storagePolicies">): string[] {
-  return [...new Set([...(manifest.database.roles ?? []), ...storagePolicyRoles(manifest)])].sort();
-}
-
 /** 演练沙箱里把记录的角色建成 NOLOGIN(没有的才建),返回这次建的。绝不对真实目标调用 */
 export async function createRolesInSandbox(connString: string, roles: string[] | undefined): Promise<string[]> {
   if (!roles?.length) return [];
@@ -93,17 +90,18 @@ export async function createRolesInSandbox(connString: string, roles: string[] |
   }
 }
 
-/** 演练报告里的一句。数据库规则的角色是恢复数据库的前提;只有 Storage 规则用到的,重建那些规则时才要 */
-export function sandboxRolesNote(created: string[], databaseRoles: string[]): string {
-  const forDatabase = created.filter((role) => databaseRoles.includes(role));
-  const forStorage = created.filter((role) => !databaseRoles.includes(role));
-  const list = (roles: string[]) => roles.map(quotedName).join(", ");
-  const parts = [
-    `the access rules name ${created.length} role(s) made on the source, and the drill created them to rebuild the rules.`,
-    forDatabase.length
-      ? `A restore into a new project needs ${list(forDatabase)} created there first, with the same members as on the source.`
-      : "",
-    forStorage.length ? `${list(forStorage)} ${forStorage.length === 1 ? "is" : "are"} needed only to recreate the Storage access rules.` : "",
-  ];
-  return parts.filter(Boolean).join(" ");
+/** 演练报告里的一句:数据库规则点名的角色,恢复数据库前要在目标上建好 */
+export function sandboxRolesNote(created: string[]): string {
+  return (
+    `the access rules name ${created.length} role(s) made on the source: ${created.map(quotedName).join(", ")}. ` +
+    "The drill created them to rebuild the rules. A restore into a new project needs them created there first, with the same members as on the source"
+  );
+}
+
+/** Storage 规则另外点名的角色:只在重建 Storage 规则时需要 */
+export function sandboxStorageRolesNote(created: string[]): string {
+  return (
+    `the Storage access rules name ${created.length} role(s) made on the source: ${created.map(quotedName).join(", ")}. ` +
+    "The drill created them to rebuild those rules. Recreating the rules on a new project needs them created there first"
+  );
 }

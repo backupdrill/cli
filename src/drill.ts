@@ -28,7 +28,7 @@ import { orphanedForeignKeysCheck, tableKey, type OrphanedForeignKey } from "./o
 import { grantsCheck, type GrantRestore, type GrantedObject } from "./grants.js";
 import { drillStoragePolicies } from "./storage-policies.js";
 import { schemaNamesText } from "./schema-patterns.js";
-import { createRolesInSandbox, rolesForSandbox, sandboxRolesNote } from "./policy-roles.js";
+import { createRolesInSandbox, sandboxRolesNote, sandboxStorageRolesNote, storagePolicyRoles } from "./policy-roles.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
 import { log } from "./log.js";
 import { authDrillSection, type AuthDrillReport, type AuthDumpForDrill, type OfflineSandbox } from "./auth-drill.js";
@@ -1173,10 +1173,9 @@ export async function drillDump(
     }
 
     // 访问规则点名的自建角色:照 manifest 的记录在沙箱里先建好,规则才建得出来(见 policy-roles.ts)
-    const sandboxRoles = await createRolesInSandbox(pg.connString, rolesForSandbox(manifest));
-    if (sandboxRoles.length) {
-      checks.push({ name: "database roles", pass: true, detail: sandboxRolesNote(sandboxRoles, manifest.database.roles ?? []) });
-    }
+    // 只建数据库规则的;Storage 规则的等数据库恢复完再建(见 policy-roles.ts)
+    const sandboxRoles = await createRolesInSandbox(pg.connString, manifest.database.roles);
+    if (sandboxRoles.length) checks.push({ name: "database roles", pass: true, detail: sandboxRolesNote(sandboxRoles) });
 
     await opts.supervision?.observe({ phase: "restore" });
     throwIfInterrupted();
@@ -1267,6 +1266,8 @@ export async function drillDump(
     if (postData.grants) checks.push(grantsCheck(postData.grants, "drill"));
     // Storage 访问规则(2.16.0 起):在沙箱里照原样建一遍,建不上的真恢复时也建不上
     if (manifest.storagePolicies?.status === "included") {
+      const storageRoles = await createRolesInSandbox(pg.connString, storagePolicyRoles(manifest));
+      if (storageRoles.length) checks.push({ name: "storage roles", pass: true, detail: sandboxStorageRolesNote(storageRoles) });
       checks.push(await drillStoragePolicies(pg.connString, manifest.storagePolicies, manifest.database.schemas));
     }
     const orphaned = postData.orphanedForeignKeys ?? [];
