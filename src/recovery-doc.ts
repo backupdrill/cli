@@ -12,6 +12,7 @@ import { reconcileSql } from "./incr/replay.js";
 import { recoveryGrantsSql } from "./grants.js";
 import { manualOnlyReason, recoveryStoragePoliciesSql } from "./storage-policies.js";
 import { plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
+import { storagePolicyRoles } from "./policy-roles.js";
 import { authRestoreNotes, CLEAR_PENDING_AUTH_SQL } from "./auth-restore.js";
 import { SUPABASE_ROOT_CA } from "./supabase-ca.js";
 import { PATCHED_CLIENT_LIST } from "./pgbin.js";
@@ -910,7 +911,37 @@ ${authText.contentsLine}- **Machine-readable inventory**: ${fileRef("manifest.js
 ## Not covered — plan for these separately
 
 ${notCovered}
-${restoreDatabase}${storageSection}${authInDump ? "" : cliSection}More: https://backupdrill.com/docs/restore
+${rolesNote(manifest)}${restoreDatabase}${storageSection}${authInDump ? "" : cliSection}More: https://backupdrill.com/docs/restore
+`;
+}
+
+/**
+ * 访问规则点名的自建角色(manifest database.roles,见 policy-roles.ts):转储里没有角色,恢复前目标上要先有。
+ * 含 Auth 和不含 Auth 的手册都看得到,所以放在两种恢复步骤前面
+ */
+function rolesNote(manifest: Manifest): string {
+  const roles = manifest.database.roles ?? [];
+  const storageOnly = storagePolicyRoles(manifest).filter((role) => !roles.includes(role));
+  if (!roles.length && !storageOnly.length) return "";
+  const names = (list: string[]) => list.map(markdownCode).join(", ");
+  const databasePart = roles.length
+    ? `The access rules in this snapshot name roles made on the source project: ${names(roles)}.
+A database dump doesn't include roles, and the snapshot keeps their names but not their members.
+Create them on the target before restoring, with the same members as on the source, so the
+rules apply to the same people. If one is missing, the steps below stop with
+\`role "…" does not exist\` and roll back; \`backupdrill restore\` checks first and stops
+before writing anything.
+`
+    : "";
+  const storagePart = storageOnly.length
+    ? `${roles.length ? "\n" : ""}The Storage access rules also name ${names(storageOnly)}. Create ${storageOnly.length === 1 ? "it" : "them"} the same way before
+recreating those rules.
+`
+    : "";
+  return `
+## Before restoring: roles the access rules use
+
+${databasePart}${storagePart}
 `;
 }
 

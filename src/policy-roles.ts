@@ -13,8 +13,9 @@ import { connectPg } from "./supabase-ca.js";
  * 接受检查;报告里写明恢复进新项目前要先建好它们。沙箱是一次性的,多建一个没用到的角色没有影响。
  * Storage 规则点名的角色在数据库恢复完、建 Storage 规则之前才建:提前建会让没记 database.roles 的旧快照里、
  * 两边共用一个角色的数据库规则也建得出来,演练比真实恢复宽松。
- * 真实恢复这次不动:目标上缺这些角色时照旧失败并整个回滚(恢复前的检查和手册说明另做)。
- * 没有记录的旧快照不建,和之前一样失败。
+ * 真实恢复不替用户建角色(建出来的角色没有源库上的成员,规则管住的人就不一样了):写任何东西之前查目标上有没有,
+ * 缺了就停,报错给出建角色的语句;RECOVERY.md 在恢复步骤前列出要先建的角色。
+ * 没有记录的旧快照不建也不查,和之前一样。
  *
  * 不记的:pg_ 开头(PostgreSQL 保留,建不了)、Data API 角色和别的平台角色(新项目自带)。其余照记,包括 supabase_、
  * pgsodium_ 开头的:用户也可能这样起名,沙箱里已有的平台角色反正不会重建(只建缺的)。
@@ -72,17 +73,36 @@ export function storagePolicyRoles(manifest: Pick<Manifest, "storagePolicies">):
   return [...new Set(section.policies.flatMap((p) => p.roles).filter(ours))].sort();
 }
 
+/** 这些角色里目标上没有的 */
+export async function missingRoles(client: Client, roles: string[] | undefined): Promise<string[]> {
+  if (!roles?.length) return [];
+  const { rows } = await client.query<{ rolname: string }>(
+    "select rolname from pg_catalog.pg_roles where rolname = any($1::text[])",
+    [roles]
+  );
+  const present = new Set(rows.map((row) => row.rolname));
+  return roles.filter((role) => !present.has(role));
+}
+
+/** 只给名字里没有控制字符和换行类字符的出建角色语句(和 quotedName 转义的同一批):贴进 SQL 编辑器会被拆开 */
+const PRINTABLE = /^[^\u0000-\u001f\u007f-\u009f\u2028\u2029]+$/;
+
+/** 真实恢复前目标上缺角色时的报错:列出缺的,给出能直接贴进 SQL 编辑器的建角色语句 */
+export function missingRolesMessage(missing: string[]): string {
+  const sql = missing.filter((role) => PRINTABLE.test(role)).map((role) => `create role ${quoteIdent(role)} nologin;`);
+  return (
+    `the access rules in this backup name role(s) the target doesn't have: ${missing.map(quotedName).join(", ")}. ` +
+    `Create them on the target first${sql.length ? ` (SQL Editor: ${sql.join(" ")})` : ""}, ` +
+    "and give them the same members as on the source so the rules apply to the same people. Then run the restore again"
+  );
+}
+
 /** 演练沙箱里把记录的角色建成 NOLOGIN(没有的才建),返回这次建的。绝不对真实目标调用 */
 export async function createRolesInSandbox(connString: string, roles: string[] | undefined): Promise<string[]> {
   if (!roles?.length) return [];
   const client = await connectPg(connString);
   try {
-    const { rows } = await client.query<{ rolname: string }>(
-      "select rolname from pg_catalog.pg_roles where rolname = any($1::text[])",
-      [roles]
-    );
-    const present = new Set(rows.map((row) => row.rolname));
-    const missing = roles.filter((role) => !present.has(role));
+    const missing = await missingRoles(client, roles);
     for (const role of missing) await client.query(`create role ${quoteIdent(role)} nologin`);
     return missing;
   } finally {

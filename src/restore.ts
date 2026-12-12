@@ -41,6 +41,7 @@ import {
   type StoragePolicyRestore,
 } from "./storage-policies.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
+import { missingRoles, missingRolesMessage } from "./policy-roles.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
   AUTH_TABLE_KEYS,
@@ -600,6 +601,15 @@ async function dryRunPreflight(
           log.ok(`extensions: all ${extensions.length} available on target`);
         }
       }
+      // 访问规则点名的自建角色:目标上要先有(见 policy-roles.ts)
+      const requiredRoles = db.roles ?? [];
+      const rolesMissing = await missingRoles(client, requiredRoles);
+      if (rolesMissing.length) {
+        blockers.push(missingRolesMessage(rolesMissing));
+        log.error(`roles: ${rolesMissing.length} role(s) named in the access rules missing on target`);
+      } else if (requiredRoles.length) {
+        log.ok(`roles: all ${requiredRoles.length} role(s) named in the access rules exist on target`);
+      }
     } finally {
       await client.end();
     }
@@ -1011,6 +1021,18 @@ export async function runRestore(
       // 下载和打开归档之前:没有安全修复的 pg_restore 打开被篡改的归档会在本机执行代码
       const unpatched = await pgRestoreProblem(libpqChildEnv());
       if (unpatched) throw new Error(unpatched);
+
+      // 访问规则点名的自建角色:目标上没有就停,什么都还没写、也还没下载(不替用户建,见 policy-roles.ts)
+      const requiredRoles = manifest.database.roles ?? [];
+      if (requiredRoles.length) {
+        const client = await connectPg(targetUrl);
+        try {
+          const rolesMissing = await missingRoles(client, requiredRoles);
+          if (rolesMissing.length) throw new Error(`${missingRolesMessage(rolesMissing)}. Nothing was written.`);
+        } finally {
+          await client.end();
+        }
+      }
 
       log.step("Downloading dump…");
       const dumpPath = join(workdir, "dump.pgcustom");

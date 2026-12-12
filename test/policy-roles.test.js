@@ -1,15 +1,18 @@
 // 访问规则(RLS 策略)点名的自建角色(policy-roles.ts):转储里没有 CREATE ROLE。备份时记下名字,演练在沙箱里
-// 先建好,规则才建得出来。真实恢复这次不动。
+// 先建好,规则才建得出来。真实恢复不替用户建:写任何东西之前查目标,缺了就停;RECOVERY.md 在恢复步骤前列出来。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createWriteStream, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, createWriteStream, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { finished } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
-import { captureRoleNames, rolesSeenThroughout, storagePolicyRoles } from "../dist/policy-roles.js";
+import { captureRoleNames, missingRolesMessage, rolesSeenThroughout, storagePolicyRoles } from "../dist/policy-roles.js";
+import { renderRecoveryDoc } from "../dist/recovery-doc.js";
+import { runRestore } from "../dist/restore.js";
 import { parseManifest } from "../dist/manifest.js";
 import { runBackup } from "../dist/backup.js";
 import { drillDump, undumpedSchemasIn } from "../dist/drill.js";
@@ -32,6 +35,34 @@ test("storagePolicyRoles: the custom roles the Storage rules name, without platf
   };
   assert.deepEqual(storagePolicyRoles(manifest), ["files_reader"]);
   assert.deepEqual(storagePolicyRoles({ storagePolicies: { status: "skipped", reason: "x" } }), []);
+});
+
+test("missingRolesMessage: lists the SQL to run, with names quoted; names with control characters are shown escaped and left out", () => {
+  const message = missingRolesMessage(["app_staff", 'Team "A"', "bad\nrole"]);
+  assert.match(message, /\(SQL Editor: create role "app_staff" nologin; create role "Team ""A""" nologin;\)/);
+  assert.match(message, /"bad\\nrole"/);
+  assert.doesNotMatch(message, /\n/);
+  assert.match(message, /same members as on the source/);
+});
+
+test("RECOVERY.md: lists the roles to create before the restore steps, database and Storage ones apart", () => {
+  const manifest = {
+    schemaVersion: 2, tool: "backupdrill-cli", toolVersion: "t", createdAt: "2026-12-12T00:00:00.000Z", projectName: "p",
+    database: { serverVersion: "17", pgDumpVersion: "17", schemas: ["app"], tableCount: 0, estimatedRowTotal: 0, tables: [], roles: ["app_staff", 'Team "A"'] },
+    dump: { key: "k/dump.pgcustom", format: "custom", bytes: 1, sha256: "s" }, storage: null,
+    storagePolicies: {
+      status: "included", tables: [],
+      policies: [{ table: "objects", name: "p", permissive: true, command: "SELECT", roles: ["files_reader", "app_staff", "authenticated"], using: "true", withCheck: null, functionSchemas: [] }],
+    },
+  };
+  const doc = renderRecoveryDoc(parseManifest(JSON.stringify(manifest)), { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
+  const section = doc.indexOf("## Before restoring: roles the access rules use");
+  assert.ok(section > 0 && section < doc.indexOf("## Restore the database"));
+  assert.match(doc, /name roles made on the source project: ` app_staff `, ` Team "A" `\./);
+  assert.match(doc, /The Storage access rules also name ` files_reader `\. Create it the same way/);
+  const { roles: _dropped, ...withoutRoles } = manifest.database;
+  const plain = renderRecoveryDoc(parseManifest(JSON.stringify({ ...manifest, database: withoutRoles, storagePolicies: undefined })), { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
+  assert.doesNotMatch(plain, /Before restoring: roles/);
 });
 
 test("manifest: database.roles must be a list of names", () => {
@@ -158,6 +189,43 @@ test(
       assert.match(oldReport.checks.find((c) => c.name === "storage roles")?.detail ?? "", /^the Storage access rules name 3 role\(s\).*with the same members as on the source$/);
       const storageCheck = oldReport.checks.find((c) => c.name === "storage access rules");
       assert.equal(storageCheck?.pass, true, JSON.stringify(oldReport.checks));
+
+      // 真实恢复:目标上缺角色 → 下载和写任何东西之前停下,给出语句;目标原样,也不替用户建角色
+      const targetPort = await startPostgres(ids);
+      const target = `postgresql://postgres:pw@localhost:${targetPort}/postgres`;
+      const buf = readFileSync(dumpPath);
+      const restorable = parseManifest(JSON.stringify({
+        ...backedUp, dump: { ...backedUp.dump, bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex") },
+      }));
+      let downloads = 0;
+      const store = {
+        createSnapshot: async () => { throw new Error("read-only"); },
+        openSnapshot: async () => ({
+          name: "snap",
+          readManifest: async () => JSON.stringify(restorable),
+          downloadDump: async (_m, dest) => {
+            downloads++;
+            copyFileSync(dumpPath, dest);
+            return { bytes: restorable.dump.bytes, sha256: restorable.dump.sha256 };
+          },
+          storageFiles: () => null,
+        }),
+      };
+      const config = { databaseUrl: url(sourcePort), projectName: "roles", schemas: ["app"], storage: { bucket: "unused" } };
+      const restore = (extra = {}) => runRestore(config, { store, targetDatabaseUrl: target, confirmTarget: "localhost", ...extra });
+      await sql(url(targetPort), `${API_ROLES_SQL} create role app_staff nologin; create role pgsodium_reports nologin;`);
+      await assert.rejects(restore({ dryRun: true }), /role\(s\) the target doesn't have: "Team \\"A\\""\..*create role "Team ""A""" nologin;/s);
+      await assert.rejects(restore(), /role\(s\) the target doesn't have: "Team \\"A\\""\..*Nothing was written/s);
+      assert.equal((await sql(url(targetPort), "select 1 from pg_namespace where nspname = 'app'")).rowCount, 0);
+      assert.equal((await sql(url(targetPort), `select 1 from pg_roles where rolname = 'Team "A"'`)).rowCount, 0, "the restore never creates roles");
+      assert.equal(downloads, 1, "only the dry run reads the archive; the real restore stops before downloading");
+
+      // 用户建好之后恢复照常,规则都在
+      await sql(url(targetPort), `create role "Team ""A""" nologin; grant app_staff to authenticated;`);
+      const restored = await restore();
+      assert.equal(restored.databaseVerified, true);
+      const policies = await sql(url(targetPort), "select polname from pg_policy order by 1");
+      assert.deepEqual(policies.rows.map((r) => r.polname), ["everyone_reads", "reports_read", "staff_tenant", "team_write"]);
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", id]).catch(() => {})));
       rmSync(work, { recursive: true, force: true });
