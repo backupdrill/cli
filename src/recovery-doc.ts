@@ -917,7 +917,7 @@ ${restoreDatabase}${storageSection}${authInDump ? "" : cliSection}More: https://
 /**
  * 能恢复增量点的最低 CLI 版本(这一版起 restore 会认 v3 manifest)。更早的 CLI 读到增量点的 manifest 会说"CLI 太旧"
  */
-export const MIN_INCREMENTAL_RESTORE_CLI = "2.17.0";
+export const MIN_INCREMENTAL_RESTORE_CLI = "2.18.0";
 
 /**
  * 增量点目录里的 RECOVERY.md(PRD 增补「大库增量备份」§3.7 末「手工恢复」)。
