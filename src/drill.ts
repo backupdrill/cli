@@ -27,6 +27,7 @@ import { connectPg } from "./supabase-ca.js";
 import { orphanedForeignKeysCheck, tableKey, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck, type GrantRestore, type GrantedObject } from "./grants.js";
 import { drillStoragePolicies } from "./storage-policies.js";
+import { schemaNamesText } from "./schema-patterns.js";
 import { createRolesInSandbox, rolesForSandbox, sandboxRolesNote } from "./policy-roles.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
 import { log } from "./log.js";
@@ -677,8 +678,10 @@ const PG_ATTVER_REJECTED =
   /^pg_restore: error: could not execute query: ERROR:\s+unrecognized parameter "pg_attver"\s+Command was:/;
 
 // 平台和扩展的 schema:缺了是沙箱环境或托管对象的事,不算"用户的 schema 没进备份"
-const PLATFORM_SCHEMA =
-  /^(?:auth|storage|realtime|_realtime|_analytics|_supavisor|vault|extensions|graphql[a-z_]*|net|cron|pgmq|pgsodium[a-z_]*|pgtle|supabase_[a-z_]*|pgbouncer)$/;
+const PLATFORM_SCHEMAS = new Set([
+  "auth", "storage", "realtime", "_realtime", "_analytics", "_supavisor", "vault", "extensions", "graphql", "graphql_public",
+  "net", "cron", "pgmq", "pgmq_public", "pgsodium", "pgsodium_masks", "pgtle", "supabase_functions", "supabase_migrations", "pgbouncer",
+]);
 
 /**
  * 恢复报错里点到、却不在这份备份里的用户 schema(2026-12-12:public 的视图引用了没进备份范围的 schema,
@@ -695,7 +698,7 @@ export function undumpedSchemasIn(failures: string[], dumpedSchemas: string[], e
     if (match) named.add(match[1] ?? match[2]);
   }
   const skip = new Set([...dumpedSchemas, ...extensionSchemas]);
-  return [...named].filter((schema) => !skip.has(schema) && !PLATFORM_SCHEMA.test(schema)).sort();
+  return [...named].filter((schema) => !skip.has(schema) && !PLATFORM_SCHEMAS.has(schema)).sort();
 }
 
 /** pre-data 失败里有没有"沙箱不认 pg_attver"这一条(导出给测试) */
@@ -1206,7 +1209,7 @@ export async function drillDump(
       );
       if (outside.length) {
         throw new Error(
-          `restore failed: objects in this backup use schema(s) ${outside.join(", ")}, which aren't in the backup. ` +
+          `restore failed: objects in this backup use schema(s) ${schemaNamesText(outside)}, which aren't in the backup. ` +
             `Restoring it into a project that doesn't already have ${outside.length > 1 ? "them" : "it"} fails the same way; ` +
             `back up ${outside.length > 1 ? "those schemas" : "that schema"} too. Original error: ${message}`
         );

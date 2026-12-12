@@ -41,7 +41,6 @@ import {
   type StoragePolicyRestore,
 } from "./storage-policies.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
-import { missingRoles, missingRolesMessage } from "./policy-roles.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
   AUTH_TABLE_KEYS,
@@ -601,15 +600,6 @@ async function dryRunPreflight(
           log.ok(`extensions: all ${extensions.length} available on target`);
         }
       }
-      // 访问规则点名的自建角色:目标上要先有(见 policy-roles.ts)
-      const required = db.roles ?? [];
-      const rolesMissing = await missingRoles(client, required);
-      if (rolesMissing.length) {
-        blockers.push(missingRolesMessage(rolesMissing));
-        log.error(`roles: ${rolesMissing.length} role(s) named in the access rules missing on target`);
-      } else if (required.length) {
-        log.ok(`roles: all ${required.length} role(s) named in the access rules exist on target`);
-      }
     } finally {
       await client.end();
     }
@@ -1032,18 +1022,6 @@ export async function runRestore(
           `archive integrity check failed: downloaded sha256 ${sha256.slice(0, 12)}… ` +
             `does not match manifest ${manifest.dump.sha256.slice(0, 12)}… — refusing to restore a corrupted dump`
         );
-      }
-
-      // 访问规则点名的自建角色:目标上没有就停,什么都不写(不替用户建,见 policy-roles.ts)
-      const requiredRoles = manifest.database.roles ?? [];
-      if (requiredRoles.length) {
-        const client = await connectPg(targetUrl);
-        try {
-          const rolesMissing = await missingRoles(client, requiredRoles);
-          if (rolesMissing.length) throw new Error(`${missingRolesMessage(rolesMissing)}. Nothing was written.`);
-        } finally {
-          await client.end();
-        }
       }
 
       // 快照里有 Auth 用户:默认和数据库在同一个事务里写进去(auth-restore.ts)。写任何东西之前把 Auth 的

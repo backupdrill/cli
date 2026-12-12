@@ -1127,8 +1127,9 @@ export async function runBackup(
   // 钩子路径另有一次在调用方快照里读的(pinned.grants):三次都有才记。授权不完全按 MVCC 读,
   // 快照之后收回的权限在快照里还看得见,只信快照那一次会把收回的权限记下、恢复时多开放
   let grantsBeforeDump = ruledOutGrants ?? (await readGrants(config.databaseUrl, db.schemas));
-  // 访问规则点名的自建角色:转储前后各读一次,并起来记(见 policy-roles.ts rolesSeenThroughout)
-  let rolesBeforeDump = await readRoleNames(config.databaseUrl, db.schemas);
+  // 访问规则点名的自建角色(演练沙箱照它建):普通路径转储前后各读一次并起来;dump 来自调用方快照时只认快照里那次
+  // (pinned.roles),退回普通 dump 时 refreshMetadata 再读(见 policy-roles.ts rolesSeenThroughout)
+  let rolesBeforeDump = pinned ? [] : await readRoleNames(config.databaseUrl, db.schemas);
   // 导入快照的 pg_dump 失败、退回普通 dump 时,快照里读的元数据和授权就和这份 dump 不是同一刻了:
   // 在普通 dump 开始前重读,之后按普通路径前后两次核对
   let underSnapshot = pinned !== null;
@@ -1285,11 +1286,9 @@ export async function runBackup(
     }
   }
   const grantsAfterDump = await readGrants(config.databaseUrl, db.schemas);
-  const rolesAfterDump = await readRoleNames(config.databaseUrl, db.schemas);
-  // dump 来自调用方的快照时,规则就是快照那一刻的:只认快照里读的那次,快照之后才加的规则不在 dump 里
   const roles = underSnapshot && pinned
     ? rolesSeenThroughout(pinned.roles)
-    : rolesSeenThroughout(rolesBeforeDump, rolesAfterDump);
+    : rolesSeenThroughout(rolesBeforeDump, await readRoleNames(config.databaseUrl, db.schemas));
   const grants = underSnapshot && pinned
     ? grantsHeldThroughout(pinned.grants, grantsBeforeDump, grantsAfterDump)
     : grantsHeldThroughout(grantsBeforeDump, grantsAfterDump);

@@ -99,7 +99,7 @@ export interface Manifest {
     // (见 grants.ts);在场就照它重建 PUBLIC 和 API 角色的授权。空数组也是"读到了"
     grants?: GrantedObject[];
     // 可选:2.18.1 起。访问规则点名的自建角色的名字(见 policy-roles.ts);缺席 = 没有这样的角色或旧快照。
-    // 演练照它在沙箱里建角色;真实恢复照它先查目标,缺了就停下说明
+    // 演练照它在沙箱里建角色;真实恢复暂不用它
     roles?: string[];
   };
   dump: {

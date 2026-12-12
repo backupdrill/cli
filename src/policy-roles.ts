@@ -7,14 +7,12 @@ import { connectPg } from "./supabase-ca.js";
 /**
  * 访问规则(RLS 策略)点名的自建角色(2026-12-12,真实用户的首演):`CREATE POLICY … TO app_staff` 要这个角色在场
  * 才建得出来。角色属于整个实例,pg_dump --schema 的转储里从来没有 CREATE ROLE,所以这些规则在沙箱里建不出来,
- * 演练失败;恢复进一个没有这些角色的新项目同样失败(单事务,整个回滚)。
+ * 演练失败。
  *
- * 做法:备份时记下这些角色的名字(manifest database.roles)。
- *  - 演练:沙箱里先把它们(和 Storage 规则点名的)建成 NOLOGIN 角色,规则才能建出来接受检查;报告里写明恢复前目标上要先有它们。
- *  - 真实恢复:不替用户建。角色的成员关系、继承方式决定了规则管着谁(源库上 authenticated 属于 app_staff 时,
- *    TO app_staff 的限制性规则也管着 authenticated),这些由用户照源库建最稳。写任何东西之前查目标,缺了就停,
- *    给出要执行的语句。
- * 没有记录的旧快照两边都不建,和之前一样失败。
+ * 做法:备份时记下这些角色的名字(manifest database.roles),演练沙箱里先把它们建成 NOLOGIN 角色,规则才能建出来
+ * 接受检查;报告里写明恢复进新项目前要先建好它们。沙箱是一次性的,多建一个没用到的角色没有影响。
+ * 真实恢复这次不动:目标上缺这些角色时照旧失败并整个回滚(恢复前的检查和手册说明另做)。
+ * 没有记录的旧快照不建,和之前一样失败。
  *
  * 不记的:pg_ 开头(PostgreSQL 保留)、Data API 角色和别的平台角色(新项目自带)。
  */
@@ -32,8 +30,7 @@ const NAMED_ROLES_SQL = `
 
 /**
  * 读源库:备份范围里的访问规则点名的自建角色。可以在调用方开好的事务(导入的快照)里读。
- * Storage 的访问规则另记在 manifest storagePolicies 里(带角色名,见 storagePolicyRoles);真实恢复只拿 database.roles
- * 当前提,Storage 规则缺角色时照旧由它自己的重建流程处理(这次不动)
+ * Storage 的访问规则另记在 manifest storagePolicies 里(带角色名,见 storagePolicyRoles)
  */
 export async function captureRoleNames(client: Client, schemas: string[]): Promise<string[]> {
   const { rows } = await client.query<{ roles: string[] }>(NAMED_ROLES_SQL, [schemas, PLATFORM_ROLES]);
@@ -73,23 +70,17 @@ export function rolesForSandbox(manifest: Pick<Manifest, "database" | "storagePo
   return [...new Set([...(manifest.database.roles ?? []), ...storagePolicyRoles(manifest)])].sort();
 }
 
-/** 目标上没有的记录角色(只读) */
-export async function missingRoles(client: Client, roles: string[] | undefined): Promise<string[]> {
-  if (!roles?.length) return [];
-  const { rows } = await client.query<{ rolname: string }>(
-    "select rolname from pg_catalog.pg_roles where rolname = any($1::text[])",
-    [roles]
-  );
-  const present = new Set(rows.map((row) => row.rolname));
-  return roles.filter((role) => !present.has(role));
-}
-
 /** 演练沙箱里把记录的角色建成 NOLOGIN(没有的才建),返回这次建的。绝不对真实目标调用 */
 export async function createRolesInSandbox(connString: string, roles: string[] | undefined): Promise<string[]> {
   if (!roles?.length) return [];
   const client = await connectPg(connString);
   try {
-    const missing = await missingRoles(client, roles);
+    const { rows } = await client.query<{ rolname: string }>(
+      "select rolname from pg_catalog.pg_roles where rolname = any($1::text[])",
+      [roles]
+    );
+    const present = new Set(rows.map((row) => row.rolname));
+    const missing = roles.filter((role) => !present.has(role));
     for (const role of missing) await client.query(`create role ${quoteIdent(role)} nologin`);
     return missing;
   } finally {
@@ -97,23 +88,10 @@ export async function createRolesInSandbox(connString: string, roles: string[] |
   }
 }
 
-/** 名字里有控制字符(换行之类)时不拼进可复制的 SQL:那样的名字照显示的样子手动建 */
-const PLAIN = /^[^\u0000-\u001f\u007f-\u009f\u2028\u2029]+$/;
-
-/** 恢复前的拦截说明:缺哪些角色、在目标上执行什么 */
-export function missingRolesMessage(missing: string[]): string {
-  const sql = missing.filter((role) => PLAIN.test(role)).map((role) => `create role ${quoteIdent(role)} nologin;`);
-  return (
-    `the access rules in this backup name role(s) the target doesn't have: ${missing.map(quotedName).join(", ")}. ` +
-    `Create them on the target first${sql.length ? ` (SQL Editor: ${sql.join(" ")})` : ""}, ` +
-    "with the same members and membership options as on the source so the rules apply to the same people, then run the restore again"
-  );
-}
-
 /** 演练报告里的一句 */
 export function sandboxRolesNote(created: string[]): string {
   return (
     `the access rules name ${created.length} role(s) made on the source: ${created.map(quotedName).join(", ")}. ` +
-    "The drill created them to rebuild the rules. A restore into a new project needs them created there first, with the same members as on the source; the backup has the names, not the members"
+    "The drill created them to rebuild the rules. A restore into a new project needs them created there first, with the same members as on the source"
   );
 }

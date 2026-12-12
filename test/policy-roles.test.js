@@ -1,20 +1,17 @@
-// 访问规则(RLS 策略)点名的自建角色(policy-roles.ts):转储里没有 CREATE ROLE。备份时记下名字;演练在沙箱里
-// 先建好,规则才建得出来;真实恢复不替用户建,写任何东西之前查目标,缺了就停下说明。
+// 访问规则(RLS 策略)点名的自建角色(policy-roles.ts):转储里没有 CREATE ROLE。备份时记下名字,演练在沙箱里
+// 先建好,规则才建得出来。真实恢复这次不动。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createHash } from "node:crypto";
-import { copyFileSync, createWriteStream, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createWriteStream, mkdtempSync, rmSync } from "node:fs";
 import { finished } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
-import { captureRoleNames, createRolesInSandbox, missingRolesMessage, rolesForSandbox, rolesSeenThroughout } from "../dist/policy-roles.js";
+import { captureRoleNames, createRolesInSandbox, rolesForSandbox, rolesSeenThroughout } from "../dist/policy-roles.js";
 import { installSandboxShim, restoreDatabaseArtifact } from "../dist/restore-engine.js";
 import { parseManifest } from "../dist/manifest.js";
-import { renderRecoveryDoc } from "../dist/recovery-doc.js";
-import { runRestore } from "../dist/restore.js";
 import { runBackup } from "../dist/backup.js";
 import { undumpedSchemasIn } from "../dist/drill.js";
 
@@ -26,14 +23,7 @@ test("rolesSeenThroughout: every role any read saw, sorted; nothing recorded whe
   assert.equal(rolesSeenThroughout([], []), undefined);
 });
 
-test("missingRolesMessage: lists the SQL to run, with names quoted", () => {
-  const message = missingRolesMessage(["app_staff", 'Team "A"']);
-  assert.match(message, /create role "app_staff" nologin; create role "Team ""A""" nologin;/);
-  assert.match(message, /same members and membership options/);
-  assert.doesNotMatch(message, /grant /, "a plain GRANT would drop the source's membership options");
-});
-
-test("rolesForSandbox: the drill creates the database and Storage rule roles; RECOVERY.md lists both", () => {
+test("rolesForSandbox: the drill creates the roles named by database and Storage rules", () => {
   const manifest = {
     database: { roles: ["app_staff"] },
     storagePolicies: {
@@ -43,13 +33,6 @@ test("rolesForSandbox: the drill creates the database and Storage rule roles; RE
   };
   assert.deepEqual(rolesForSandbox(manifest), ["app_staff", "files_reader"]);
   assert.deepEqual(rolesForSandbox({ database: {}, storagePolicies: { status: "skipped", reason: "x" } }), []);
-});
-
-test("missingRolesMessage: a name with control characters is shown escaped and left out of the SQL", () => {
-  const message = missingRolesMessage(["ok_role", "bad\nrole"]);
-  assert.match(message, /"bad\\nrole"/);
-  assert.doesNotMatch(message, /\n/);
-  assert.match(message, /create role "ok_role" nologin;\)/);
 });
 
 test("manifest: database.roles must be a list of names", () => {
@@ -73,8 +56,10 @@ test("undumpedSchemasIn: names user schemas the backup lacks, from each failure'
     'ERROR: schema "geo" does not exist',
     // 语句正文里带着分隔符和"ERROR:"字样:不算
     "ERROR:  permission denied for table t\nCommand was: SELECT 'x | ERROR: schema \"quoted\" does not exist';",
+    // 用户自建、名字像平台的 schema 照样算
+    'ERROR: schema "graphql_reporting" does not exist',
   ];
-  assert.deepEqual(undumpedSchemasIn(failures, ["public"], ["geo"]), ["shop", "shop_auth"]);
+  assert.deepEqual(undumpedSchemasIn(failures, ["public"], ["geo"]), ["graphql_reporting", "shop", "shop_auth"]);
   assert.deepEqual(undumpedSchemasIn(['ERROR: type "vector" does not exist'], ["public"], []), []);
 });
 
@@ -120,15 +105,14 @@ async function query(url, text, params) {
 const API_ROLES_SQL = "create role anon nologin; create role authenticated nologin; create role service_role nologin;";
 
 test(
-  "roles named in access rules: recorded at backup, created in the drill sandbox, and a restore stops before writing until the target has them",
+  "roles named in access rules: recorded at backup and created in the drill sandbox so the rules are rebuilt",
   { skip: canRun ? false : "requires Docker + pg_dump", timeout: 240_000 },
   async () => {
     const ids = [];
     const work = mkdtempSync(join(tmpdir(), "bd-policy-roles-"));
     try {
-      const [sourcePort, bareSandboxPort, sandboxPort, targetPort] = await Promise.all(Array.from({ length: 4 }, () => startPostgres(ids)));
+      const [sourcePort, bareSandboxPort, sandboxPort] = await Promise.all(Array.from({ length: 3 }, () => startPostgres(ids)));
       const url = (port) => `postgresql://postgres:pw@127.0.0.1:${port}/postgres`;
-      const target = (port) => `postgresql://postgres:pw@localhost:${port}/postgres`;
       await query(
         url(sourcePort),
         `${API_ROLES_SQL}
@@ -173,10 +157,6 @@ test(
         },
       });
       assert.deepEqual(backedUp.database.roles, ["Team \"A\"", "app_staff"]);
-      // RECOVERY.md 在两种恢复步骤之前列出要先建的角色(含 Auth 的手册也看得到)
-      const doc = renderRecoveryDoc(backedUp, { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
-      assert.match(doc, /## Before restoring: roles the access rules use[\s\S]*` Team "A" `, ` app_staff `[\s\S]*same members and membership\s+options[\s\S]*rolls back\.\n\n## Restore the database/);
-      assert.ok(doc.indexOf("## Before restoring: roles") < doc.indexOf("Restore the database"));
 
       // 沙箱:不建角色时规则建不出来(这就是之前演练失败的样子);照记录建好后全部建出来
       await installSandboxShim(url(bareSandboxPort), { authFunctions: true });
@@ -187,39 +167,6 @@ test(
       const sandbox = await restoreDatabaseArtifact({ dumpPath, connString: url(sandboxPort), target: "sandbox", dumpedSchemas: ["app"], grants: { schemas: ["app"] } });
       assert.deepEqual([...sandbox.preData.failures, ...sandbox.postData.failures], []);
 
-      // 真实恢复:目标上缺角色 → 写任何东西之前停下,给出语句;目标原样
-      const buf = readFileSync(dumpPath);
-      const manifest = parseManifest(JSON.stringify({ ...backedUp, dump: { ...backedUp.dump, bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex") } }));
-      const store = {
-        createSnapshot: async () => { throw new Error("read-only"); },
-        openSnapshot: async () => ({
-          name: "snap",
-          readManifest: async () => JSON.stringify(manifest),
-          downloadDump: async (_m, dest) => {
-            copyFileSync(dumpPath, dest);
-            return { bytes: manifest.dump.bytes, sha256: manifest.dump.sha256 };
-          },
-          storageFiles: () => null,
-        }),
-      };
-      const config = { databaseUrl: url(sourcePort), projectName: "roles", schemas: ["app"], storage: { bucket: "unused" } };
-      const restore = (extra = {}) => runRestore(config, { store, targetDatabaseUrl: target(targetPort), confirmTarget: "localhost", ...extra });
-      await query(url(targetPort), `${API_ROLES_SQL} create role app_staff nologin;`);
-      await assert.rejects(restore({ dryRun: true }), /role\(s\) the target doesn't have: "Team \\"A\\""\..*create role "Team ""A""" nologin;/s);
-      await assert.rejects(restore(), /role\(s\) the target doesn't have: "Team \\"A\\""\..*Nothing was written/s);
-      assert.equal((await query(url(targetPort), "select 1 from pg_namespace where nspname = 'app'")).rowCount, 0);
-      assert.equal((await query(url(targetPort), `select 1 from pg_roles where rolname = 'Team "A"'`)).rowCount, 0, "the restore never creates roles");
-
-      // 用户建好之后恢复照常,规则都在
-      await query(url(targetPort), `create role "Team ""A""" nologin; grant app_staff to authenticated;`);
-      const restored = await restore();
-      assert.equal(restored.databaseVerified, true);
-      const policies = await query(url(targetPort), "select polname from pg_policy order by 1");
-      assert.deepEqual(policies.rows.map((r) => r.polname), ["everyone_reads", "staff_tenant", "team_write"]);
-      // 用户照源库补了成员关系:限制性规则照样只让 authenticated 看到 tenant 1(表权限不在记录里,测试里手动给)
-      await query(url(targetPort), "grant usage on schema app to authenticated; grant select on app.items to authenticated");
-      const seen = await query(url(targetPort), "begin; set local role authenticated; select id from app.items order by id");
-      assert.deepEqual(seen[2].rows.map((r) => r.id), [1]);
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", id]).catch(() => {})));
       rmSync(work, { recursive: true, force: true });
