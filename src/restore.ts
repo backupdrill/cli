@@ -41,7 +41,7 @@ import {
   type StoragePolicyRestore,
 } from "./storage-policies.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
-import { missingRoleAdvice, missingRoles, missingRolesWarning } from "./policy-roles.js";
+import { missingRoleAdvice, missingRoles, missingRolesWarning, storagePolicyRoles } from "./policy-roles.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
   AUTH_TABLE_KEYS,
@@ -606,6 +606,9 @@ async function dryRunPreflight(
       const rolesMissing = await missingRoles(client, recordedRoles);
       if (rolesMissing.length) log.warn(missingRolesWarning(rolesMissing));
       else if (recordedRoles.length) log.ok(`roles: all ${recordedRoles.length} role(s) the access rules name exist on target`);
+      // Storage 访问规则另外点名的:缺了是数据库恢复完之后建规则那一步失败
+      const storageRolesMissing = await missingRoles(client, storagePolicyRoles(manifest).filter((role) => !recordedRoles.includes(role)));
+      if (storageRolesMissing.length) log.warn(missingRolesWarning(storageRolesMissing, "storage"));
     } finally {
       await client.end();
     }
@@ -1174,7 +1177,8 @@ export async function runRestore(
         if (run.transaction === "committed" && run.afterCommit!.pass.failures.length === 0) markRecordDone = () => advance("done");
         if (run.transaction !== "committed") {
           // 结果由事务本身说了算(没写 COMMIT,或 pg_xact_status 的回答),不再数 schema 里的对象去推断
-          throw new Error(authRestoreFailureMessage(run) + restoreFailureAdvice(run.failure ? [primaryAuthRestoreError(run.failure)] : []));
+          const failures = run.failure ? [primaryAuthRestoreError(run.failure)] : [];
+          throw new Error(authRestoreFailureMessage(run) + restoreFailureAdvice(failures) + missingRoleAdvice(failures));
         }
         const committed = run.transaction === "committed";
         const pass = committed ? run.afterCommit!.pass : { expectedSkips: 0, failures: [run.failure!] };

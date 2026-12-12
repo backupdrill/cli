@@ -122,21 +122,31 @@ export function sandboxStorageRolesNote(created: string[]): string {
   );
 }
 
-/** dry-run 的提示:记录的角色里目标上缺的(备份期间新加的规则可能多出一个转储里没用到的) */
-export function missingRolesWarning(missing: string[]): string {
+/**
+ * dry-run 的提示:记录的角色里目标上缺的(备份期间新加的规则可能多出一个转储里没用到的)。
+ * Storage 规则另外点名的,缺了是数据库恢复完之后建 Storage 规则那一步失败
+ */
+export function missingRolesWarning(missing: string[], rules: "database" | "storage" = "database"): string {
   const sql = createRolesSql(missing);
   return (
-    `roles: the access rules in this snapshot name role(s) the target doesn't have: ${missing.map(quotedName).join(", ")}. ` +
+    `roles: the ${rules === "storage" ? "Storage " : ""}access rules in this snapshot name role(s) the target doesn't have: ` +
+    `${missing.map(quotedName).join(", ")}. ` +
     `Create them first${sql ? ` (SQL Editor: ${sql})` : ""}, with the same members as on the source, ` +
-    "or the restore stops at the first rule that needs one and rolls back"
+    (rules === "storage"
+      ? "or those rules fail after the database is restored"
+      : "or the restore stops at the first rule that needs one and rolls back")
   );
 }
 
-/** 恢复失败在 `role "…" does not exist` 上时接在报错后面的话。failures 每项以服务端主错误开头 */
+/**
+ * 恢复失败在 `role "…" does not exist` 上时接在报错后面的话。failures 每项以服务端主错误开头,后面可能接着
+ * DETAIL 和语句(firstRestoreError 拼成一行),所以名字取到第一个 `" does not exist` 为止。
+ * 平台角色不给语句:新项目本该自带,自己建一个替身不对
+ */
 export function missingRoleAdvice(failures: string[]): string {
   const names = [...new Set(failures.flatMap((failure) => {
-    const match = /^role "(.*)" does not exist(?:\s|$)/.exec(failure.split("\n")[0]);
-    return match ? [match[1]] : [];
+    const match = /^role "(.*?)" does not exist(?:\s|$)/.exec(failure);
+    return match && ours(match[1]) ? [match[1]] : [];
   }))];
   if (!names.length) return "";
   const sql = createRolesSql(names);
@@ -144,6 +154,6 @@ export function missingRoleAdvice(failures: string[]): string {
     ` The access rules in this snapshot name ${names.map(quotedName).join(", ")}, which the target doesn't have; ` +
     "a database dump doesn't include roles. " +
     `Create ${names.length === 1 ? "it" : "them"} on the target${sql ? ` (SQL Editor: ${sql})` : ""}, with the same members as on the source, ` +
-    "then run restore again; restore --dry-run lists every role the snapshot's rules name that the target lacks."
+    "then run restore again."
   );
 }

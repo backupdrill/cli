@@ -17,7 +17,7 @@ import { runRestore } from "../dist/restore.js";
 import { parseManifest } from "../dist/manifest.js";
 import { runBackup } from "../dist/backup.js";
 import { drillDump, undumpedSchemasIn } from "../dist/drill.js";
-import { sql, startPostgres } from "./auth-fixtures.js";
+import { AUTH_DDL, readableMemoryStore, sql, startPostgres } from "./auth-fixtures.js";
 
 const x = promisify(execFile);
 const pgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
@@ -52,6 +52,13 @@ test("missingRolesWarning / missingRoleAdvice: name the roles and give SQL to pa
   assert.match(advice, /name "Team \\"A\\"", which the target doesn't have/);
   assert.match(advice, /SQL Editor: create role "Team ""A""" nologin;/);
   assert.equal(missingRoleAdvice(['invalid input syntax for type uuid: "role "x" does not exist"']), "", "only the server's main error counts");
+  // firstRestoreError 把语句接在同一行:名字只取到第一个 `" does not exist`
+  assert.match(
+    missingRoleAdvice(['role "app_staff" does not exist (statement: CREATE POLICY p ON app.t TO app_staff USING ((note <> \'x" does not exist\'::text));)']),
+    /SQL Editor: create role "app_staff" nologin;\)/
+  );
+  assert.equal(missingRoleAdvice(['role "supabase_auth_admin" does not exist']), "", "no stand-in for a platform role");
+  assert.match(missingRolesWarning(["files_reader"], "storage"), /Storage access rules .*fail after the database is restored/);
 });
 
 test("RECOVERY.md: lists the roles to create before the restore steps, database and Storage ones apart", () => {
@@ -75,10 +82,10 @@ test("RECOVERY.md: lists the roles to create before the restore steps, database 
   const { roles: _dropped, ...withoutRoles } = manifest.database;
   const plain = renderRecoveryDoc(parseManifest(JSON.stringify({ ...manifest, database: withoutRoles, storagePolicies: undefined })), { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
   assert.doesNotMatch(plain, /Before restoring: roles/);
-  assert.match(doc, /`backupdrill restore --dry-run` lists the ones the target doesn't have/);
+  assert.match(doc, /run with `--dry-run` added,\nlists the ones the target doesn't have/);
   const drive = renderRunbook(parseManifest(JSON.stringify(manifest)), { snapshot: "s", projectName: "p", source: { kind: "drive", folderPath: "f" } });
   assert.match(drive, /## Before restoring: roles the access rules use/);
-  assert.doesNotMatch(drive, /backupdrill restore --dry-run/);
+  assert.doesNotMatch(drive, /lists the ones the target doesn't have/);
 });
 
 test("manifest: database.roles must be a list of names", () => {
@@ -257,6 +264,40 @@ test(
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", id]).catch(() => {})));
       rmSync(work, { recursive: true, force: true });
+    }
+  }
+);
+
+test(
+  "a restore that also writes the Auth users and runs into a missing role rolls back and names the role with the SQL",
+  { skip: canRun ? false : "requires Docker + pg_dump", timeout: 240_000 },
+  async () => {
+    const ids = [];
+    try {
+      const [sourcePort, targetPort] = await Promise.all([startPostgres(ids), startPostgres(ids)]);
+      const url = (port) => `postgresql://postgres:pw@127.0.0.1:${port}/postgres`;
+      await sql(url(sourcePort), `${AUTH_DDL} ${API_ROLES_SQL}
+        create role app_staff nologin;
+        insert into auth.users (id, email) values ('11111111-1111-1111-1111-111111111111', 'a@example.test');
+        create table public.items (id int primary key);
+        alter table public.items enable row level security;
+        create policy staff_read on public.items for select to app_staff using (true);`);
+      const config = { databaseUrl: url(sourcePort), projectName: "roles-auth", schemas: ["public"], storage: { bucket: "unused" } };
+      const mem = readableMemoryStore();
+      await runBackup({ ...config, auth: "default" }, { store: mem.store });
+      assert.equal(mem.manifest().auth.status, "included");
+      assert.deepEqual(mem.manifest().database.roles, ["app_staff"]);
+
+      await sql(url(targetPort), `${AUTH_DDL} ${API_ROLES_SQL}`);
+      const target = `postgresql://postgres:pw@localhost:${targetPort}/postgres`;
+      await assert.rejects(
+        runRestore(config, { store: mem.store, targetDatabaseUrl: target, confirmTarget: "localhost" }),
+        /role "app_staff" does not exist.*rolled back.*SQL Editor: create role "app_staff" nologin;/s
+      );
+      assert.equal((await sql(url(targetPort), "select count(*)::int as n from auth.users")).rows[0].n, 0);
+      assert.equal((await sql(url(targetPort), "select to_regclass('public.items') as t")).rows[0].t, null);
+    } finally {
+      await Promise.all(ids.map((id) => x("docker", ["rm", "-f", id]).catch(() => {})));
     }
   }
 );

@@ -931,7 +931,8 @@ A database dump doesn't include roles, and the snapshot keeps their names but no
 Create them on the target before restoring, with the same members as on the source, so the
 rules apply to the same people. If one the dump uses is missing, the restore stops with
 \`role "…" does not exist\` and rolls back.${hasCli ? `
-\`backupdrill restore --dry-run\` lists the ones the target doesn't have.` : ""}
+The CLI command under "Easiest path — the BackupDrill CLI" below, run with \`--dry-run\` added,
+lists the ones the target doesn't have.` : ""}
 `
     : "";
   const storagePart = !storageOnly.length
