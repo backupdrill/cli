@@ -10,7 +10,7 @@ import { finished } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
-import { captureRoleNames, missingRolesMessage, rolesSeenThroughout, storagePolicyRoles } from "../dist/policy-roles.js";
+import { captureRoleNames, missingRolesMessage, policyRolesInSql, rolesSeenThroughout, storagePolicyRoles } from "../dist/policy-roles.js";
 import { renderRecoveryDoc } from "../dist/recovery-doc.js";
 import { runRestore } from "../dist/restore.js";
 import { parseManifest } from "../dist/manifest.js";
@@ -45,6 +45,19 @@ test("missingRolesMessage: lists the SQL to run, with names quoted; names with c
   assert.match(message, /same members as on the source/);
 });
 
+test("policyRolesInSql: reads the TO list pg_dump writes, quoted names unescaped; an unreadable policy makes it unsure", () => {
+  const sql = [
+    "CREATE POLICY everyone_reads ON app.items FOR SELECT TO authenticated USING (true);",
+    'CREATE POLICY "staff, tenant" ON app."Items" AS RESTRICTIVE FOR SELECT TO app_staff USING ((tenant = 1));',
+    'CREATE POLICY team_write ON app.items FOR UPDATE TO "Team ""A""", authenticated USING (true) WITH CHECK (true);',
+    "CREATE POLICY open ON app.items USING (true);",
+    "CREATE POLICY ins ON app.items FOR INSERT TO \"user\" WITH CHECK (true);",
+  ].join("\n");
+  assert.deepEqual([...policyRolesInSql(sql)].sort(), ["Team \"A\"", "app_staff", "authenticated", "user"]);
+  assert.equal(policyRolesInSql("CREATE POLICY odd ON items TO x USING (true);"), null);
+  assert.deepEqual([...policyRolesInSql("SET search_path = '';")], []);
+});
+
 test("RECOVERY.md: lists the roles to create before the restore steps, database and Storage ones apart", () => {
   const manifest = {
     schemaVersion: 2, tool: "backupdrill-cli", toolVersion: "t", createdAt: "2026-12-12T00:00:00.000Z", projectName: "p",
@@ -60,6 +73,9 @@ test("RECOVERY.md: lists the roles to create before the restore steps, database 
   assert.ok(section > 0 && section < doc.indexOf("## Restore the database"));
   assert.match(doc, /name roles made on the source project: ` app_staff `, ` Team "A" `\./);
   assert.match(doc, /The Storage access rules also name ` files_reader `\. Create it the same way/);
+  const { roles: _r, ...noDatabaseRoles } = manifest.database;
+  const storageOnly = renderRecoveryDoc(parseManifest(JSON.stringify({ ...manifest, database: noDatabaseRoles })), { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
+  assert.match(storageOnly, /The Storage access rules in this snapshot name roles made on the source project: ` app_staff `, ` files_reader `\.[\s\S]*with the same members as on the source/);
   const { roles: _dropped, ...withoutRoles } = manifest.database;
   const plain = renderRecoveryDoc(parseManifest(JSON.stringify({ ...manifest, database: withoutRoles, storagePolicies: undefined })), { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
   assert.doesNotMatch(plain, /Before restoring: roles/);
@@ -198,11 +214,12 @@ test(
         ...backedUp, dump: { ...backedUp.dump, bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex") },
       }));
       let downloads = 0;
+      let current = restorable;
       const store = {
         createSnapshot: async () => { throw new Error("read-only"); },
         openSnapshot: async () => ({
           name: "snap",
-          readManifest: async () => JSON.stringify(restorable),
+          readManifest: async () => JSON.stringify(current),
           downloadDump: async (_m, dest) => {
             downloads++;
             copyFileSync(dumpPath, dest);
@@ -218,10 +235,12 @@ test(
       await assert.rejects(restore(), /role\(s\) the target doesn't have: "Team \\"A\\""\..*Nothing was written/s);
       assert.equal((await sql(url(targetPort), "select 1 from pg_namespace where nspname = 'app'")).rowCount, 0);
       assert.equal((await sql(url(targetPort), `select 1 from pg_roles where rolname = 'Team "A"'`)).rowCount, 0, "the restore never creates roles");
-      assert.equal(downloads, 1, "only the dry run reads the archive; the real restore stops before downloading");
+      assert.equal(downloads, 2);
 
-      // 用户建好之后恢复照常,规则都在
+      // 用户建好之后恢复照常,规则都在。记录里多出一个转储之后才加的规则用到的角色:归档里没用到,不拦
       await sql(url(targetPort), `create role "Team ""A""" nologin; grant app_staff to authenticated;`);
+      current = parseManifest(JSON.stringify({ ...restorable, database: { ...restorable.database, roles: [...restorable.database.roles, "added_later"] } }));
+      await restore({ dryRun: true });
       const restored = await restore();
       assert.equal(restored.databaseVerified, true);
       const policies = await sql(url(targetPort), "select polname from pg_policy order by 1");

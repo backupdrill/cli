@@ -933,11 +933,18 @@ rules apply to the same people. If one is missing, the steps below stop with
 before writing anything.
 `
     : "";
-  const storagePart = storageOnly.length
-    ? `${roles.length ? "\n" : ""}The Storage access rules also name ${names(storageOnly)}. Create ${storageOnly.length === 1 ? "it" : "them"} the same way before
+  const storagePart = !storageOnly.length
+    ? ""
+    : roles.length
+      ? `
+The Storage access rules also name ${names(storageOnly)}. Create ${storageOnly.length === 1 ? "it" : "them"} the same way before
 recreating those rules.
 `
-    : "";
+      : `The Storage access rules in this snapshot name roles made on the source project: ${names(storageOnly)}.
+The snapshot keeps their names but not their members. Create them on the target before
+recreating those rules, with the same members as on the source, so the rules apply to the
+same people.
+`;
   return `
 ## Before restoring: roles the access rules use
 

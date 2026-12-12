@@ -1,7 +1,10 @@
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { Client } from "pg";
 import { quotedName } from "./auth-backup.js";
 import type { Manifest } from "./manifest.js";
-import { quoteIdent } from "./restore-engine.js";
+import { resolvePgRestoreBin } from "./pgbin.js";
+import { pgRestoreOutput, quoteIdent } from "./restore-engine.js";
 import { connectPg } from "./supabase-ca.js";
 
 /**
@@ -13,8 +16,9 @@ import { connectPg } from "./supabase-ca.js";
  * 接受检查;报告里写明恢复进新项目前要先建好它们。沙箱是一次性的,多建一个没用到的角色没有影响。
  * Storage 规则点名的角色在数据库恢复完、建 Storage 规则之前才建:提前建会让没记 database.roles 的旧快照里、
  * 两边共用一个角色的数据库规则也建得出来,演练比真实恢复宽松。
- * 真实恢复不替用户建角色(建出来的角色没有源库上的成员,规则管住的人就不一样了):写任何东西之前查目标上有没有,
- * 缺了就停,报错给出建角色的语句;RECOVERY.md 在恢复步骤前列出要先建的角色。
+ * 真实恢复不替用户建角色(建出来的角色没有源库上的成员,规则管住的人就不一样了):写任何东西之前查目标上有没有、
+ * 归档里的规则是不是真用到(记录可能多出转储之后才加的),缺了就停,报错给出建角色的语句;RECOVERY.md 在恢复步骤前
+ * 列出要先建的角色。Storage 规则点名的角色恢复时不查:建 Storage 规则失败照旧单独报告,手册里写明要先建。
  * 没有记录的旧快照不建也不查,和之前一样。
  *
  * 不记的:pg_ 开头(PostgreSQL 保留,建不了)、Data API 角色和别的平台角色(新项目自带)。其余照记,包括 supabase_、
@@ -82,6 +86,58 @@ export async function missingRoles(client: Client, roles: string[] | undefined):
   );
   const present = new Set(rows.map((row) => row.rolname));
   return roles.filter((role) => !present.has(role));
+}
+
+/** pg_dump 写出的标识符:quote_ident 的结果,要么带双引号(里面的双引号写两遍),要么是不带引号的小写名字 */
+const IDENT = String.raw`(?:"(?:[^"]|"")*"|[a-z_\u0080-\uffff][a-z0-9_$\u0080-\uffff]*)`;
+/**
+ * pg_dump 写 CREATE POLICY 的固定顺序(pg_dump.c dumpPolicy):名字 ON 表 [AS RESTRICTIVE] [FOR 命令] [TO 角色, …],
+ * 之后才是 USING / WITH CHECK。TO 省略 = PUBLIC
+ */
+const POLICY_HEAD = new RegExp(
+  String.raw`^CREATE POLICY ${IDENT} ON ${IDENT}\.${IDENT}(?: AS RESTRICTIVE)?(?: FOR [A-Z]+)?(?: TO (${IDENT}(?:, ${IDENT})*))?(?: USING \(| WITH CHECK \(|;)`
+);
+
+/** 一段 SQL 里各条 CREATE POLICY 点名的角色;有一条认不出就返回 null(读不全) */
+export function policyRolesInSql(sql: string): Set<string> | null {
+  const roles = new Set<string>();
+  for (const line of sql.split("\n")) {
+    if (!line.startsWith("CREATE POLICY ")) continue;
+    const head = POLICY_HEAD.exec(line);
+    if (!head) return null;
+    for (const [name] of (head[1] ?? "").matchAll(new RegExp(IDENT, "g"))) {
+      roles.add(name.startsWith('"') ? name.slice(1, -1).replace(/""/g, '"') : name);
+    }
+  }
+  return roles;
+}
+
+/**
+ * 归档里的访问规则真正点名的角色。备份记的名字是转储前后两次读数的并集(rolesSeenThroughout),可能多出转储之后
+ * 才加的规则用到的角色:真实恢复只为归档里确实用到的拦。读不全时返回 null,调用方照记录的名字处理
+ */
+export async function rolesUsedInArchive(dumpPath: string, workdir: string): Promise<Set<string> | null> {
+  const bin = resolvePgRestoreBin();
+  const listing = await pgRestoreOutput(bin, ["--list", dumpPath]);
+  if (listing.code !== 0) return null;
+  const policies = listing.stdout.split("\n").filter((line) => /^\d+; \d+ \d+ POLICY /.test(line));
+  if (!policies.length) return new Set();
+  const listFile = join(workdir, "policies.list");
+  await writeFile(listFile, `${policies.join("\n")}\n`);
+  const script = await pgRestoreOutput(bin, ["-L", listFile, "-f", "-", dumpPath]);
+  return script.code === 0 ? policyRolesInSql(script.stdout) : null;
+}
+
+/**
+ * 目标上缺、归档里又确实用到的角色(真实恢复和 dry-run 共用)。只有记录、读不了归档时照记录的名字算
+ */
+export async function missingRolesForArchive(
+  client: Client, recorded: string[] | undefined, archive: { dumpPath: string; workdir: string } | null
+): Promise<string[]> {
+  const missing = await missingRoles(client, recorded);
+  if (!missing.length || !archive) return missing;
+  const used = await rolesUsedInArchive(archive.dumpPath, archive.workdir);
+  return used ? missing.filter((role) => used.has(role)) : missing;
 }
 
 /** 只给名字里没有控制字符和换行类字符的出建角色语句(和 quotedName 转义的同一批):贴进 SQL 编辑器会被拆开 */
