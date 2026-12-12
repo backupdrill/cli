@@ -911,7 +911,7 @@ ${authText.contentsLine}- **Machine-readable inventory**: ${fileRef("manifest.js
 ## Not covered — plan for these separately
 
 ${notCovered}
-${rolesNote(manifest, hasCli)}${restoreDatabase}${storageSection}${authInDump ? "" : cliSection}More: https://backupdrill.com/docs/restore
+${rolesNote(manifest, hasCli ? cliHeading : null)}${restoreDatabase}${storageSection}${authInDump ? "" : cliSection}More: https://backupdrill.com/docs/restore
 `;
 }
 
@@ -919,7 +919,7 @@ ${rolesNote(manifest, hasCli)}${restoreDatabase}${storageSection}${authInDump ? 
  * 访问规则点名的自建角色(manifest database.roles,见 policy-roles.ts):转储里没有角色,恢复前目标上要先有。
  * 含 Auth 和不含 Auth 的手册都看得到,所以放在两种恢复步骤前面
  */
-function rolesNote(manifest: Manifest, hasCli: boolean): string {
+function rolesNote(manifest: Manifest, cliHeading: string | null): string {
   const roles = manifest.database.roles ?? [];
   const storageOnly = storagePolicyRoles(manifest).filter((role) => !roles.includes(role));
   if (!roles.length && !storageOnly.length) return "";
@@ -930,8 +930,8 @@ function rolesNote(manifest: Manifest, hasCli: boolean): string {
 A database dump doesn't include roles, and the snapshot keeps their names but not their members.
 Create them on the target before restoring, with the same members as on the source, so the
 rules apply to the same people. If one the dump uses is missing, the restore stops with
-\`role "…" does not exist\` and rolls back.${hasCli ? `
-The CLI command under "Easiest path — the BackupDrill CLI" below, run with \`--dry-run\` added,
+\`role "…" does not exist\` and rolls back.${cliHeading ? `
+The CLI command under "${cliHeading}" below, run with \`--dry-run\` added,
 lists the ones the target doesn't have.` : ""}
 `
     : "";

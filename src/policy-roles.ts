@@ -140,12 +140,13 @@ export function missingRolesWarning(missing: string[], rules: "database" | "stor
 
 /**
  * 恢复失败在 `role "…" does not exist` 上时接在报错后面的话。failures 每项以服务端主错误开头,后面可能接着
- * DETAIL 和语句(firstRestoreError 拼成一行),所以名字取到第一个 `" does not exist` 为止。
+ * DETAIL/HINT 和语句(firstRestoreError、firstPsqlError 拼成一行):先截掉这些,剩下的才是主错误。
  * 平台角色不给语句:新项目本该自带,自己建一个替身不对
  */
 export function missingRoleAdvice(failures: string[]): string {
   const names = [...new Set(failures.flatMap((failure) => {
-    const match = /^role "(.*?)" does not exist(?:\s|$)/.exec(failure);
+    const primary = failure.split(/ (?:DETAIL|HINT): | \(statement: /)[0];
+    const match = /^role "(.*)" does not exist$/.exec(primary);
     return match && ours(match[1]) ? [match[1]] : [];
   }))];
   if (!names.length) return "";

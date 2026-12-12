@@ -46,17 +46,18 @@ test("missingRolesWarning / missingRoleAdvice: name the roles and give SQL to pa
   assert.match(warning, /same members as on the source/);
 
   const advice = missingRoleAdvice([
-    'role "Team "A"" does not exist\nCommand was: CREATE POLICY team_write ON app.items ...',
+    'role "Team "A"" does not exist (statement: CREATE POLICY team_write ON app.items ...)',
     "relation \"x\" does not exist",
   ]);
   assert.match(advice, /name "Team \\"A\\"", which the target doesn't have/);
   assert.match(advice, /SQL Editor: create role "Team ""A""" nologin;/);
   assert.equal(missingRoleAdvice(['invalid input syntax for type uuid: "role "x" does not exist"']), "", "only the server's main error counts");
-  // firstRestoreError 把语句接在同一行:名字只取到第一个 `" does not exist`
+  // firstRestoreError 把语句接在同一行:先截掉语句再取名字;名字里带 `" does not exist` 也照原样取
   assert.match(
     missingRoleAdvice(['role "app_staff" does not exist (statement: CREATE POLICY p ON app.t TO app_staff USING ((note <> \'x" does not exist\'::text));)']),
     /SQL Editor: create role "app_staff" nologin;\)/
   );
+  assert.match(missingRoleAdvice(['role "qa" does not exist here" does not exist']), /create role "qa"" does not exist here" nologin;/);
   assert.equal(missingRoleAdvice(['role "supabase_auth_admin" does not exist']), "", "no stand-in for a platform role");
   assert.match(missingRolesWarning(["files_reader"], "storage"), /Storage access rules .*fail after the database is restored/);
 });

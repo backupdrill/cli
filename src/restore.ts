@@ -606,9 +606,12 @@ async function dryRunPreflight(
       const rolesMissing = await missingRoles(client, recordedRoles);
       if (rolesMissing.length) log.warn(missingRolesWarning(rolesMissing));
       else if (recordedRoles.length) log.ok(`roles: all ${recordedRoles.length} role(s) the access rules name exist on target`);
-      // Storage 访问规则另外点名的:缺了是数据库恢复完之后建规则那一步失败
-      const storageRolesMissing = await missingRoles(client, storagePolicyRoles(manifest).filter((role) => !recordedRoles.includes(role)));
-      if (storageRolesMissing.length) log.warn(missingRolesWarning(storageRolesMissing, "storage"));
+      // Storage 访问规则另外点名的:这次连同文件一起传(和正式恢复的 uploadsFiles 同一个条件)才会建那些规则,
+      // 缺了是数据库恢复完之后建规则那一步失败
+      if (alsoRestoringStorage && !!storageTarget && hasStorageToRestore(manifest)) {
+        const storageRolesMissing = await missingRoles(client, storagePolicyRoles(manifest).filter((role) => !recordedRoles.includes(role)));
+        if (storageRolesMissing.length) log.warn(missingRolesWarning(storageRolesMissing, "storage"));
+      }
     } finally {
       await client.end();
     }
