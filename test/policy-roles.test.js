@@ -9,11 +9,10 @@ import { finished } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
-import { captureRoleNames, createRolesInSandbox, rolesForSandbox, rolesSeenThroughout } from "../dist/policy-roles.js";
-import { installSandboxShim, restoreDatabaseArtifact } from "../dist/restore-engine.js";
+import { captureRoleNames, rolesForSandbox, rolesSeenThroughout } from "../dist/policy-roles.js";
 import { parseManifest } from "../dist/manifest.js";
 import { runBackup } from "../dist/backup.js";
-import { undumpedSchemasIn } from "../dist/drill.js";
+import { drillDump, undumpedSchemasIn } from "../dist/drill.js";
 
 const x = promisify(execFile);
 const pgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
@@ -58,6 +57,8 @@ test("undumpedSchemasIn: names user schemas the backup lacks, from each failure'
     "ERROR:  permission denied for table t\nCommand was: SELECT 'x | ERROR: schema \"quoted\" does not exist';",
     // 用户自建、名字像平台的 schema 照样算
     'ERROR: schema "graphql_reporting" does not exist',
+    // 带点的 schema 名分不清哪段是 schema:不下结论
+    'ERROR: relation "shop.old.items" does not exist',
   ];
   assert.deepEqual(undumpedSchemasIn(failures, ["public"], ["geo"]), ["graphql_reporting", "shop", "shop_auth"]);
   assert.deepEqual(undumpedSchemasIn(['ERROR: type "vector" does not exist'], ["public"], []), []);
@@ -111,12 +112,12 @@ test(
     const ids = [];
     const work = mkdtempSync(join(tmpdir(), "bd-policy-roles-"));
     try {
-      const [sourcePort, bareSandboxPort, sandboxPort] = await Promise.all(Array.from({ length: 3 }, () => startPostgres(ids)));
+      const [sourcePort] = await Promise.all(Array.from({ length: 1 }, () => startPostgres(ids)));
       const url = (port) => `postgresql://postgres:pw@127.0.0.1:${port}/postgres`;
       await query(
         url(sourcePort),
         `${API_ROLES_SQL}
-         create role app_staff nologin; create role "Team ""A""" nologin; create role unrelated nologin;
+         create role app_staff nologin; create role "Team ""A""" nologin; create role unrelated nologin; create role pgsodium_reports nologin;
          grant app_staff to authenticated;
          create schema app;
          create table app.items (id int primary key, tenant int);
@@ -124,11 +125,12 @@ test(
          alter table app.items enable row level security;
          create policy everyone_reads on app.items for select to authenticated using (true);
          create policy staff_tenant on app.items as restrictive for select to app_staff using (tenant = 1);
-         create policy team_write on app.items for update to "Team ""A""", authenticated using (true) with check (true);`
+         create policy team_write on app.items for update to "Team ""A""", authenticated using (true) with check (true);
+         create policy reports_read on app.items for select to pgsodium_reports using (true);`
       );
       const sourceClient = new pg.Client({ connectionString: url(sourcePort) });
       await sourceClient.connect();
-      assert.deepEqual(await captureRoleNames(sourceClient, ["app"]).finally(() => sourceClient.end()), ["Team \"A\"", "app_staff"]);
+      assert.deepEqual(await captureRoleNames(sourceClient, ["app"]).finally(() => sourceClient.end()), ["Team \"A\"", "app_staff", "pgsodium_reports"]);
 
       // runBackup 把它们写进 manifest
       const dumpPath = join(work, "dump.pgcustom");
@@ -156,17 +158,19 @@ test(
           openSnapshot: async () => { throw new Error("write-only"); },
         },
       });
-      assert.deepEqual(backedUp.database.roles, ["Team \"A\"", "app_staff"]);
+      assert.deepEqual(backedUp.database.roles, ["Team \"A\"", "app_staff", "pgsodium_reports"]);
 
-      // 沙箱:不建角色时规则建不出来(这就是之前演练失败的样子);照记录建好后全部建出来
-      await installSandboxShim(url(bareSandboxPort), { authFunctions: true });
-      const bare = await restoreDatabaseArtifact({ dumpPath, connString: url(bareSandboxPort), target: "sandbox", dumpedSchemas: ["app"], grants: { schemas: ["app"] } });
-      assert.match(bare.postData.failures.join(" "), /role "(app_staff|Team "A")" does not exist/);
-      await installSandboxShim(url(sandboxPort), { authFunctions: true });
-      assert.deepEqual(await createRolesInSandbox(url(sandboxPort), backedUp.database.roles), ["Team \"A\"", "app_staff"]);
-      const sandbox = await restoreDatabaseArtifact({ dumpPath, connString: url(sandboxPort), target: "sandbox", dumpedSchemas: ["app"], grants: { schemas: ["app"] } });
-      assert.deepEqual([...sandbox.preData.failures, ...sandbox.postData.failures], []);
-
+      // 走真正的演练入口:照记录在沙箱里建好角色,规则全部建出来,演练通过,报告里有这一项
+      const manifest = parseManifest(JSON.stringify(backedUp));
+      const report = await drillDump(dumpPath, manifest, "roles");
+      assert.equal(report.pass, true, JSON.stringify(report.checks));
+      const rolesCheck = report.checks.find((c) => c.name === "database roles");
+      assert.match(rolesCheck?.detail ?? "", /name 3 role\(s\) made on the source: "Team \\"A\\"", "app_staff", "pgsodium_reports"\. The drill created them/);
+      // 没有记录的旧快照:不建,和之前一样失败
+      const { roles: _dropped, ...oldDatabase } = backedUp.database;
+      const oldReport = await drillDump(dumpPath, parseManifest(JSON.stringify({ ...backedUp, database: oldDatabase })), "old");
+      assert.equal(oldReport.pass, false);
+      assert.match(oldReport.checks.find((c) => c.name === "post-data objects")?.detail ?? "", /3 failed: .*role "[^"]+" does not exist/);
     } finally {
       await Promise.all(ids.map((id) => x("docker", ["rm", "-f", id]).catch(() => {})));
       rmSync(work, { recursive: true, force: true });

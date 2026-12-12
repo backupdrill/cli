@@ -694,7 +694,7 @@ export function undumpedSchemasIn(failures: string[], dumpedSchemas: string[], e
     const at = block.indexOf("ERROR:");
     if (at < 0) continue;
     const primary = block.slice(at + "ERROR:".length).trimStart();
-    const match = /^(?:schema "([^"]+)" does not exist|relation "([^".]+)\.[^"]+" does not exist)/.exec(primary);
+    const match = /^(?:schema "([^"]+)" does not exist|relation "([^".]+)\.[^".]+" does not exist)/.exec(primary);
     if (match) named.add(match[1] ?? match[2]);
   }
   const skip = new Set([...dumpedSchemas, ...extensionSchemas]);

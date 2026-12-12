@@ -14,9 +14,14 @@ import { connectPg } from "./supabase-ca.js";
  * 真实恢复这次不动:目标上缺这些角色时照旧失败并整个回滚(恢复前的检查和手册说明另做)。
  * 没有记录的旧快照不建,和之前一样失败。
  *
- * 不记的:pg_ 开头(PostgreSQL 保留)、Data API 角色和别的平台角色(新项目自带)。
+ * 不记的:pg_ 开头(PostgreSQL 保留,建不了)、Data API 角色和别的平台角色(新项目自带)。其余照记,包括 supabase_、
+ * pgsodium_ 开头的:用户也可能这样起名,沙箱里已有的平台角色反正不会重建(只建缺的)。
  */
-const PLATFORM_ROLES = ["postgres", "anon", "authenticated", "service_role", "authenticator", "dashboard_user", "pgbouncer"];
+const PLATFORM_ROLES = [
+  "postgres", "anon", "authenticated", "service_role", "authenticator", "dashboard_user", "pgbouncer",
+  "supabase_admin", "supabase_auth_admin", "supabase_storage_admin", "supabase_functions_admin", "supabase_realtime_admin",
+  "supabase_replication_admin", "supabase_read_only_user", "supabase_etl_admin", "pgsodium_keyholder", "pgsodium_keyiduser", "pgsodium_keymaker",
+];
 
 const NAMED_ROLES_SQL = `
   select coalesce(pg_catalog.json_agg(distinct r.rolname order by r.rolname), '[]') as roles
@@ -26,7 +31,7 @@ const NAMED_ROLES_SQL = `
     cross join lateral pg_catalog.unnest(p.polroles) as pr(oid)
     join pg_catalog.pg_roles r on r.oid = pr.oid
    where n.nspname = any($1::text[])
-     and r.rolname !~ '^(pg_|supabase_|pgsodium_)' and r.rolname <> all($2::text[])`;
+     and r.rolname !~ '^pg_' and r.rolname <> all($2::text[])`;
 
 /**
  * 读源库:备份范围里的访问规则点名的自建角色。可以在调用方开好的事务(导入的快照)里读。
@@ -56,7 +61,7 @@ export function rolesSeenThroughout(...reads: string[][]): string[] | undefined 
   return all.length ? all : undefined;
 }
 
-const ours = (name: string) => name !== "public" && !/^(?:pg_|supabase_|pgsodium_)/.test(name) && !PLATFORM_ROLES.includes(name);
+const ours = (name: string) => name !== "public" && !name.startsWith("pg_") && !PLATFORM_ROLES.includes(name);
 
 /** manifest 另记的 Storage 访问规则点名的自建角色 */
 export function storagePolicyRoles(manifest: Pick<Manifest, "storagePolicies">): string[] {
