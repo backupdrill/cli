@@ -57,7 +57,10 @@ test("missingRolesWarning / missingRoleAdvice: name the roles and give SQL to pa
     missingRoleAdvice(['role "app_staff" does not exist (statement: CREATE POLICY p ON app.t TO app_staff USING ((note <> \'x" does not exist\'::text));)']),
     /SQL Editor: create role "app_staff" nologin;\)/
   );
-  assert.match(missingRoleAdvice(['role "qa" does not exist here" does not exist']), /create role "qa"" does not exist here" nologin;/);
+  // 名字里带拼接用的分隔文字:说不准名字到哪为止,只点名不给语句
+  const ambiguous = missingRoleAdvice(['role "foo" does not exist DETAIL: bar" does not exist']);
+  assert.match(ambiguous, /which the target doesn't have/);
+  assert.doesNotMatch(ambiguous, /SQL Editor/);
   assert.equal(missingRoleAdvice(['role "supabase_auth_admin" does not exist']), "", "no stand-in for a platform role");
   assert.match(missingRolesWarning(["files_reader"], "storage"), /Storage access rules .*fail after the database is restored/);
 });

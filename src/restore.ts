@@ -36,6 +36,7 @@ import { grantsCheck } from "./grants.js";
 import {
   checkStorageTargetForLaterUpload,
   restoreStoragePolicies,
+  manualOnlyReason,
   storagePoliciesCheck,
   storagePoliciesMissingNote,
   type StoragePolicyRestore,
@@ -605,10 +606,16 @@ async function dryRunPreflight(
       const recordedRoles = db.roles ?? [];
       const rolesMissing = await missingRoles(client, recordedRoles);
       if (rolesMissing.length) log.warn(missingRolesWarning(rolesMissing));
-      else if (recordedRoles.length) log.ok(`roles: all ${recordedRoles.length} role(s) the access rules name exist on target`);
+      else if (recordedRoles.length) {
+        log.ok(`roles: all ${recordedRoles.length} role(s) the access rules name exist on target; check they have the same members as on the source`);
+      }
       // Storage 访问规则另外点名的:这次连同文件一起传(和正式恢复的 uploadsFiles 同一个条件)才会建那些规则,
       // 缺了是数据库恢复完之后建规则那一步失败
-      if (alsoRestoringStorage && !!storageTarget && hasStorageToRestore(manifest)) {
+      // 有一条要手动建时整套都不自动建(storage-policies.ts),那就不是这一步失败,手册里写着先建角色
+      const storageSection = manifest.storagePolicies;
+      const recreatesStorageRules =
+        storageSection?.status === "included" && storageSection.policies.every((policy) => !manualOnlyReason(policy, storageSection));
+      if (alsoRestoringStorage && !!storageTarget && hasStorageToRestore(manifest) && recreatesStorageRules) {
         const storageRolesMissing = await missingRoles(client, storagePolicyRoles(manifest).filter((role) => !recordedRoles.includes(role)));
         if (storageRolesMissing.length) log.warn(missingRolesWarning(storageRolesMissing, "storage"));
       }

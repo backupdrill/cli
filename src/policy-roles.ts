@@ -144,13 +144,18 @@ export function missingRolesWarning(missing: string[], rules: "database" | "stor
  * 平台角色不给语句:新项目本该自带,自己建一个替身不对
  */
 export function missingRoleAdvice(failures: string[]): string {
+  let ambiguous = false;
   const names = [...new Set(failures.flatMap((failure) => {
     const primary = failure.split(/ (?:DETAIL|HINT): | \(statement: /)[0];
     const match = /^role "(.*)" does not exist$/.exec(primary);
-    return match && ours(match[1]) ? [match[1]] : [];
+    if (!match || !ours(match[1])) return [];
+    // 名字本身也可能带这些分隔文字:语句之前出现不止一次 `" does not exist`,就说不准名字到哪为止
+    if ((failure.split(" (statement: ")[0].match(/" does not exist/g) ?? []).length > 1) ambiguous = true;
+    return [match[1]];
   }))];
   if (!names.length) return "";
-  const sql = createRolesSql(names);
+  // 说不准名字的时候只点名不给语句,免得建出一个不相干的角色
+  const sql = ambiguous ? "" : createRolesSql(names);
   return (
     ` The access rules in this snapshot name ${names.map(quotedName).join(", ")}, which the target doesn't have; ` +
     "a database dump doesn't include roles. " +
