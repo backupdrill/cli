@@ -674,7 +674,6 @@ export function restoreFailureAdvice(failures: string[]): string {
   );
 }
 
-/** dry-run 的读 dump 部分:下载到临时目录,对校验和,查指向备份之外的外键。返回 blocker。 */
 /** dry-run 里缺角色的那一条阻断 */
 function rolesBlocker(missing: string[]): string[] {
   if (!missing.length) return [];
@@ -682,6 +681,7 @@ function rolesBlocker(missing: string[]): string[] {
   return [missingRolesMessage(missing)];
 }
 
+/** dry-run 的读 dump 部分:下载到临时目录,对校验和,查指向备份之外的外键。返回 blocker。 */
 async function inspectDumpForTarget(
   manifest: Manifest,
   targetUrl: string,

@@ -98,17 +98,34 @@ const POLICY_HEAD = new RegExp(
   String.raw`^CREATE POLICY ${IDENT} ON ${IDENT}\.${IDENT}(?: AS RESTRICTIVE)?(?: FOR [A-Z]+)?(?: TO (${IDENT}(?:, ${IDENT})*))?(?: USING \(| WITH CHECK \(|;)`
 );
 
-/** 一段 SQL 里各条 CREATE POLICY 点名的角色;有一条认不出就返回 null(读不全) */
-export function policyRolesInSql(sql: string): Set<string> | null {
+/**
+ * pg_restore 只放 POLICY 条目时写出的脚本里,各条 CREATE POLICY 点名的角色。每个条目前有 `-- Name: …; Type: POLICY;`
+ * 的注释头,语句从注释头后第一行开始:只认这一行,规则条件里多行字符串中的文字不会被当成语句。
+ * 读不全(脚本不是 UTF-8、条目头后面不是认得出的 CREATE POLICY、条目数对不上)返回 null
+ */
+export function policyRolesInSql(sql: string, expectedEntries?: number): Set<string> | null {
+  // 归档按源库编码写出;只有 UTF-8 才能按字节原样比对名字(Supabase 都是 UTF-8)
+  const encoding = /^SET client_encoding = '([^']*)';$/m.exec(sql)?.[1];
+  if (encoding !== undefined && encoding.toUpperCase() !== "UTF8") return null;
   const roles = new Set<string>();
+  let entries = 0;
+  let awaitingStatement = false;
   for (const line of sql.split("\n")) {
-    if (!line.startsWith("CREATE POLICY ")) continue;
+    if (/^-- Name: .*; Type: POLICY; /.test(line)) {
+      if (awaitingStatement) return null;
+      awaitingStatement = true;
+      entries++;
+      continue;
+    }
+    if (!awaitingStatement || line === "--" || line === "") continue;
+    awaitingStatement = false;
     const head = POLICY_HEAD.exec(line);
     if (!head) return null;
     for (const [name] of (head[1] ?? "").matchAll(new RegExp(IDENT, "g"))) {
       roles.add(name.startsWith('"') ? name.slice(1, -1).replace(/""/g, '"') : name);
     }
   }
+  if (awaitingStatement || (expectedEntries !== undefined && entries !== expectedEntries)) return null;
   return roles;
 }
 
@@ -125,7 +142,7 @@ export async function rolesUsedInArchive(dumpPath: string, workdir: string): Pro
   const listFile = join(workdir, "policies.list");
   await writeFile(listFile, `${policies.join("\n")}\n`);
   const script = await pgRestoreOutput(bin, ["-L", listFile, "-f", "-", dumpPath]);
-  return script.code === 0 ? policyRolesInSql(script.stdout) : null;
+  return script.code === 0 ? policyRolesInSql(script.stdout, policies.length) : null;
 }
 
 /**

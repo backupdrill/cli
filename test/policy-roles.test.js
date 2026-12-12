@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
 import { captureRoleNames, missingRolesMessage, policyRolesInSql, rolesSeenThroughout, storagePolicyRoles } from "../dist/policy-roles.js";
-import { renderRecoveryDoc } from "../dist/recovery-doc.js";
+import { renderRecoveryDoc, renderRunbook } from "../dist/recovery-doc.js";
 import { runRestore } from "../dist/restore.js";
 import { parseManifest } from "../dist/manifest.js";
 import { runBackup } from "../dist/backup.js";
@@ -45,16 +45,20 @@ test("missingRolesMessage: lists the SQL to run, with names quoted; names with c
   assert.match(message, /same members as on the source/);
 });
 
-test("policyRolesInSql: reads the TO list pg_dump writes, quoted names unescaped; an unreadable policy makes it unsure", () => {
-  const sql = [
-    "CREATE POLICY everyone_reads ON app.items FOR SELECT TO authenticated USING (true);",
-    'CREATE POLICY "staff, tenant" ON app."Items" AS RESTRICTIVE FOR SELECT TO app_staff USING ((tenant = 1));',
-    'CREATE POLICY team_write ON app.items FOR UPDATE TO "Team ""A""", authenticated USING (true) WITH CHECK (true);',
-    "CREATE POLICY open ON app.items USING (true);",
-    "CREATE POLICY ins ON app.items FOR INSERT TO \"user\" WITH CHECK (true);",
-  ].join("\n");
-  assert.deepEqual([...policyRolesInSql(sql)].sort(), ["Team \"A\"", "app_staff", "authenticated", "user"]);
-  assert.equal(policyRolesInSql("CREATE POLICY odd ON items TO x USING (true);"), null);
+test("policyRolesInSql: reads the TO list of each policy entry, quoted names unescaped; unsure on anything it can't read", () => {
+  const entry = (name, statement) => `--\n-- Name: ${name}; Type: POLICY; Schema: app; Owner: -\n--\n\n${statement}\n\n`;
+  const sql = "SET client_encoding = 'UTF8';\n\n" + [
+    entry("items everyone_reads", "CREATE POLICY everyone_reads ON app.items FOR SELECT TO authenticated USING (true);"),
+    entry('items "staff, tenant"', 'CREATE POLICY "staff, tenant" ON app."Items" AS RESTRICTIVE FOR SELECT TO app_staff USING ((tenant = 1));'),
+    entry("items team_write", 'CREATE POLICY team_write ON app.items FOR UPDATE TO "Team ""A""", authenticated USING (true) WITH CHECK (true);'),
+    entry("items open", "CREATE POLICY open ON app.items USING (true);"),
+    // 规则条件里的多行字符串:里面的文字不是语句
+    entry("items ins", "CREATE POLICY ins ON app.items FOR INSERT TO \"user\" WITH CHECK ((note <> '\nCREATE POLICY x ON app.items TO added_later USING (true);\n'::text));"),
+  ].join("");
+  assert.deepEqual([...policyRolesInSql(sql, 5)].sort(), ["Team \"A\"", "app_staff", "authenticated", "user"]);
+  assert.equal(policyRolesInSql(sql, 6), null, "an entry count that doesn't match the list");
+  assert.equal(policyRolesInSql(entry("odd", "CREATE POLICY odd ON items TO x USING (true);")), null);
+  assert.equal(policyRolesInSql("SET client_encoding = 'LATIN1';\n" + entry("p", "CREATE POLICY p ON app.t TO caf USING (true);")), null);
   assert.deepEqual([...policyRolesInSql("SET search_path = '';")], []);
 });
 
@@ -79,6 +83,10 @@ test("RECOVERY.md: lists the roles to create before the restore steps, database 
   const { roles: _dropped, ...withoutRoles } = manifest.database;
   const plain = renderRecoveryDoc(parseManifest(JSON.stringify({ ...manifest, database: withoutRoles, storagePolicies: undefined })), { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
   assert.doesNotMatch(plain, /Before restoring: roles/);
+  assert.match(doc, /`backupdrill restore` checks first/);
+  const drive = renderRunbook(parseManifest(JSON.stringify(manifest)), { snapshot: "s", projectName: "p", source: { kind: "drive", folderPath: "f" } });
+  assert.match(drive, /## Before restoring: roles the access rules use/);
+  assert.doesNotMatch(drive, /`backupdrill restore` checks first/);
 });
 
 test("manifest: database.roles must be a list of names", () => {
@@ -206,7 +214,7 @@ test(
       const storageCheck = oldReport.checks.find((c) => c.name === "storage access rules");
       assert.equal(storageCheck?.pass, true, JSON.stringify(oldReport.checks));
 
-      // 真实恢复:目标上缺角色 → 下载和写任何东西之前停下,给出语句;目标原样,也不替用户建角色
+      // 真实恢复:目标上缺角色 → 下载并核对归档之后、写任何东西之前停下,给出语句;目标原样,也不替用户建角色
       const targetPort = await startPostgres(ids);
       const target = `postgresql://postgres:pw@localhost:${targetPort}/postgres`;
       const buf = readFileSync(dumpPath);
