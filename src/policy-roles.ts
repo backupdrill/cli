@@ -93,10 +93,17 @@ export async function createRolesInSandbox(connString: string, roles: string[] |
   }
 }
 
-/** 演练报告里的一句 */
-export function sandboxRolesNote(created: string[]): string {
-  return (
-    `the access rules name ${created.length} role(s) made on the source: ${created.map(quotedName).join(", ")}. ` +
-    "The drill created them to rebuild the rules. A restore into a new project needs them created there first, with the same members as on the source"
-  );
+/** 演练报告里的一句。数据库规则的角色是恢复数据库的前提;只有 Storage 规则用到的,重建那些规则时才要 */
+export function sandboxRolesNote(created: string[], databaseRoles: string[]): string {
+  const forDatabase = created.filter((role) => databaseRoles.includes(role));
+  const forStorage = created.filter((role) => !databaseRoles.includes(role));
+  const list = (roles: string[]) => roles.map(quotedName).join(", ");
+  const parts = [
+    `the access rules name ${created.length} role(s) made on the source, and the drill created them to rebuild the rules.`,
+    forDatabase.length
+      ? `A restore into a new project needs ${list(forDatabase)} created there first, with the same members as on the source.`
+      : "",
+    forStorage.length ? `${list(forStorage)} ${forStorage.length === 1 ? "is" : "are"} needed only to recreate the Storage access rules.` : "",
+  ];
+  return parts.filter(Boolean).join(" ");
 }

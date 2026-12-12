@@ -9,10 +9,11 @@ import { finished } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
-import { captureRoleNames, rolesForSandbox, rolesSeenThroughout } from "../dist/policy-roles.js";
+import { captureRoleNames, rolesForSandbox, rolesSeenThroughout, sandboxRolesNote } from "../dist/policy-roles.js";
 import { parseManifest } from "../dist/manifest.js";
 import { runBackup } from "../dist/backup.js";
 import { drillDump, undumpedSchemasIn } from "../dist/drill.js";
+import { sql, startPostgres } from "./auth-fixtures.js";
 
 const x = promisify(execFile);
 const pgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
@@ -32,6 +33,15 @@ test("rolesForSandbox: the drill creates the roles named by database and Storage
   };
   assert.deepEqual(rolesForSandbox(manifest), ["app_staff", "files_reader"]);
   assert.deepEqual(rolesForSandbox({ database: {}, storagePolicies: { status: "skipped", reason: "x" } }), []);
+});
+
+test("sandboxRolesNote: Storage-only roles are not called restore prerequisites", () => {
+  assert.equal(
+    sandboxRolesNote(["app_staff", "files_reader"], ["app_staff"]),
+    "the access rules name 2 role(s) made on the source, and the drill created them to rebuild the rules. " +
+      'A restore into a new project needs "app_staff" created there first, with the same members as on the source. ' +
+      '"files_reader" is needed only to recreate the Storage access rules.'
+  );
 });
 
 test("manifest: database.roles must be a list of names", () => {
@@ -59,6 +69,8 @@ test("undumpedSchemasIn: names user schemas the backup lacks, from each failure'
     'ERROR: schema "graphql_reporting" does not exist',
     // 带点的 schema 名分不清哪段是 schema:不下结论
     'ERROR: relation "shop.old.items" does not exist',
+    // 空白已被压过,名字不一定是原样:不下结论
+    'ERROR: schema "client data" does not exist',
   ];
   assert.deepEqual(undumpedSchemasIn(failures, ["public"], ["geo"]), ["graphql_reporting", "shop", "shop_auth"]);
   assert.deepEqual(undumpedSchemasIn(['ERROR: type "vector" does not exist'], ["public"], []), []);
@@ -74,35 +86,6 @@ async function available(cmd, args) {
 }
 const canRun = (await available("docker", ["version"])) && (await available(pgDump, ["--version"]));
 
-async function startPostgres(ids) {
-  const { stdout } = await x("docker", [
-    "run", "-d", "--rm", "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=pw",
-    "-p", "127.0.0.1:0:5432", "postgres:17-alpine",
-  ]);
-  const id = stdout.trim();
-  ids.push(id);
-  const port = (await x("docker", ["port", id, "5432/tcp"])).stdout.trim().split("\n")[0].split(":").pop();
-  for (let i = 0; i < 60; i++) {
-    try {
-      await x("docker", ["exec", id, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-q"]);
-      return port;
-    } catch {
-      await new Promise((r) => setTimeout(r, 500));
-    }
-  }
-  throw new Error("postgres did not become ready");
-}
-
-async function query(url, text, params) {
-  const client = new pg.Client({ connectionString: url });
-  await client.connect();
-  try {
-    return await client.query(text, params);
-  } finally {
-    await client.end();
-  }
-}
-
 const API_ROLES_SQL = "create role anon nologin; create role authenticated nologin; create role service_role nologin;";
 
 test(
@@ -112,9 +95,9 @@ test(
     const ids = [];
     const work = mkdtempSync(join(tmpdir(), "bd-policy-roles-"));
     try {
-      const [sourcePort] = await Promise.all(Array.from({ length: 1 }, () => startPostgres(ids)));
+      const sourcePort = await startPostgres(ids);
       const url = (port) => `postgresql://postgres:pw@127.0.0.1:${port}/postgres`;
-      await query(
+      await sql(
         url(sourcePort),
         `${API_ROLES_SQL}
          create role app_staff nologin; create role "Team ""A""" nologin; create role unrelated nologin; create role pgsodium_reports nologin;
@@ -165,7 +148,11 @@ test(
       const report = await drillDump(dumpPath, manifest, "roles");
       assert.equal(report.pass, true, JSON.stringify(report.checks));
       const rolesCheck = report.checks.find((c) => c.name === "database roles");
-      assert.match(rolesCheck?.detail ?? "", /name 3 role\(s\) made on the source: "Team \\"A\\"", "app_staff", "pgsodium_reports"\. The drill created them/);
+      assert.equal(
+        rolesCheck?.detail,
+        'the access rules name 3 role(s) made on the source, and the drill created them to rebuild the rules. ' +
+          'A restore into a new project needs "Team \\"A\\"", "app_staff", "pgsodium_reports" created there first, with the same members as on the source.'
+      );
       // 没有记录的旧快照:不建,和之前一样失败
       const { roles: _dropped, ...oldDatabase } = backedUp.database;
       const oldReport = await drillDump(dumpPath, parseManifest(JSON.stringify({ ...backedUp, database: oldDatabase })), "old");

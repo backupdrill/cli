@@ -695,7 +695,9 @@ export function undumpedSchemasIn(failures: string[], dumpedSchemas: string[], e
     if (at < 0) continue;
     const primary = block.slice(at + "ERROR:".length).trimStart();
     const match = /^(?:schema "([^"]+)" does not exist|relation "([^".]+)\.[^".]+" does not exist)/.exec(primary);
-    if (match) named.add(match[1] ?? match[2]);
+    // 失败文本里的空白已被压成单个空格(restore-engine),名字带空白就可能已经不是原样,不下结论
+    const name = match?.[1] ?? match?.[2];
+    if (name && !/\s/.test(name)) named.add(name);
   }
   const skip = new Set([...dumpedSchemas, ...extensionSchemas]);
   return [...named].filter((schema) => !skip.has(schema) && !PLATFORM_SCHEMAS.has(schema)).sort();
@@ -1172,7 +1174,9 @@ export async function drillDump(
 
     // 访问规则点名的自建角色:照 manifest 的记录在沙箱里先建好,规则才建得出来(见 policy-roles.ts)
     const sandboxRoles = await createRolesInSandbox(pg.connString, rolesForSandbox(manifest));
-    if (sandboxRoles.length) checks.push({ name: "database roles", pass: true, detail: sandboxRolesNote(sandboxRoles) });
+    if (sandboxRoles.length) {
+      checks.push({ name: "database roles", pass: true, detail: sandboxRolesNote(sandboxRoles, manifest.database.roles ?? []) });
+    }
 
     await opts.supervision?.observe({ phase: "restore" });
     throwIfInterrupted();
