@@ -27,7 +27,7 @@ import { connectPg } from "./supabase-ca.js";
 import { orphanedForeignKeysCheck, tableKey, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck, type GrantRestore, type GrantedObject } from "./grants.js";
 import { drillStoragePolicies } from "./storage-policies.js";
-import { createRolesInSandbox, rolesRequired, sandboxRolesNote } from "./policy-roles.js";
+import { createRolesInSandbox, rolesForSandbox, sandboxRolesNote } from "./policy-roles.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
 import { log } from "./log.js";
 import { authDrillSection, type AuthDrillReport, type AuthDumpForDrill, type OfflineSandbox } from "./auth-drill.js";
@@ -1168,7 +1168,7 @@ export async function drillDump(
     }
 
     // 访问规则点名的自建角色:照 manifest 的记录在沙箱里先建好,规则才建得出来(见 policy-roles.ts)
-    const sandboxRoles = await createRolesInSandbox(pg.connString, rolesRequired(manifest, manifest.storagePolicies?.status === "included"));
+    const sandboxRoles = await createRolesInSandbox(pg.connString, rolesForSandbox(manifest));
     if (sandboxRoles.length) checks.push({ name: "database roles", pass: true, detail: sandboxRolesNote(sandboxRoles) });
 
     await opts.supervision?.observe({ phase: "restore" });

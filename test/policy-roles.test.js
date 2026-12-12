@@ -10,7 +10,7 @@ import { finished } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
-import { captureRoleNames, createRolesInSandbox, missingRolesMessage, rolesRequired, rolesSeenThroughout } from "../dist/policy-roles.js";
+import { captureRoleNames, createRolesInSandbox, missingRolesMessage, rolesForSandbox, rolesSeenThroughout } from "../dist/policy-roles.js";
 import { installSandboxShim, restoreDatabaseArtifact } from "../dist/restore-engine.js";
 import { parseManifest } from "../dist/manifest.js";
 import { renderRecoveryDoc } from "../dist/recovery-doc.js";
@@ -33,7 +33,7 @@ test("missingRolesMessage: lists the SQL to run, with names quoted", () => {
   assert.doesNotMatch(message, /grant /, "a plain GRANT would drop the source's membership options");
 });
 
-test("rolesRequired: Storage rule roles only when those rules are recreated", () => {
+test("rolesForSandbox: the drill creates the database and Storage rule roles; RECOVERY.md lists both", () => {
   const manifest = {
     database: { roles: ["app_staff"] },
     storagePolicies: {
@@ -41,9 +41,8 @@ test("rolesRequired: Storage rule roles only when those rules are recreated", ()
       policies: [{ table: "objects", name: "p", permissive: true, command: "SELECT", roles: ["files_reader", "public", "authenticated"], using: "true", withCheck: null }],
     },
   };
-  assert.deepEqual(rolesRequired(manifest, false), ["app_staff"]);
-  assert.deepEqual(rolesRequired(manifest, true), ["app_staff", "files_reader"]);
-  assert.deepEqual(rolesRequired({ database: {}, storagePolicies: { status: "skipped", reason: "x" } }, true), []);
+  assert.deepEqual(rolesForSandbox(manifest), ["app_staff", "files_reader"]);
+  assert.deepEqual(rolesForSandbox({ database: {}, storagePolicies: { status: "skipped", reason: "x" } }), []);
 });
 
 test("missingRolesMessage: a name with control characters is shown escaped and left out of the SQL", () => {
@@ -176,7 +175,7 @@ test(
       assert.deepEqual(backedUp.database.roles, ["Team \"A\"", "app_staff"]);
       // RECOVERY.md 在两种恢复步骤之前列出要先建的角色(含 Auth 的手册也看得到)
       const doc = renderRecoveryDoc(backedUp, { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
-      assert.match(doc, /## Before restoring: roles the access rules use[\s\S]*"Team \\"A\\"", "app_staff"[\s\S]*same members and membership options/);
+      assert.match(doc, /## Before restoring: roles the access rules use[\s\S]*` Team "A" `, ` app_staff `[\s\S]*same members and membership\s+options[\s\S]*rolls back\.\n\n## Restore the database/);
       assert.ok(doc.indexOf("## Before restoring: roles") < doc.indexOf("Restore the database"));
 
       // 沙箱:不建角色时规则建不出来(这就是之前演练失败的样子);照记录建好后全部建出来

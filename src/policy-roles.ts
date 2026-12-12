@@ -10,7 +10,7 @@ import { connectPg } from "./supabase-ca.js";
  * 演练失败;恢复进一个没有这些角色的新项目同样失败(单事务,整个回滚)。
  *
  * 做法:备份时记下这些角色的名字(manifest database.roles)。
- *  - 演练:沙箱里先把它们建成 NOLOGIN 角色,规则才能建出来接受检查;报告里写明恢复前目标上要先有它们。
+ *  - 演练:沙箱里先把它们(和 Storage 规则点名的)建成 NOLOGIN 角色,规则才能建出来接受检查;报告里写明恢复前目标上要先有它们。
  *  - 真实恢复:不替用户建。角色的成员关系、继承方式决定了规则管着谁(源库上 authenticated 属于 app_staff 时,
  *    TO app_staff 的限制性规则也管着 authenticated),这些由用户照源库建最稳。写任何东西之前查目标,缺了就停,
  *    给出要执行的语句。
@@ -32,7 +32,8 @@ const NAMED_ROLES_SQL = `
 
 /**
  * 读源库:备份范围里的访问规则点名的自建角色。可以在调用方开好的事务(导入的快照)里读。
- * Storage 的访问规则另记在 manifest storagePolicies 里(带角色名),只在真的重建它们时才要求那些角色(storagePolicyRoles)
+ * Storage 的访问规则另记在 manifest storagePolicies 里(带角色名,见 storagePolicyRoles);真实恢复只拿 database.roles
+ * 当前提,Storage 规则缺角色时照旧由它自己的重建流程处理(这次不动)
  */
 export async function captureRoleNames(client: Client, schemas: string[]): Promise<string[]> {
   const { rows } = await client.query<{ roles: string[] }>(NAMED_ROLES_SQL, [schemas, PLATFORM_ROLES]);
@@ -50,8 +51,8 @@ export async function readRoleNames(databaseUrl: string, schemas: string[]): Pro
 }
 
 /**
- * 转储前后(钩子路径再加快照里那次)读到的并起来:转储的快照可能还带着期间删掉的规则,要的角色只多不少。
- * 一个都没有就不写这个字段,manifest 与之前逐字节一致
+ * 把几次读数并起来。普通路径并转储前后两次:转储的快照可能还带着期间删掉的规则,要的角色只多不少;
+ * dump 来自调用方快照时只传快照里那一次。一个都没有就不写这个字段,manifest 与之前逐字节一致
  */
 export function rolesSeenThroughout(...reads: string[][]): string[] | undefined {
   const all = [...new Set(reads.flat())].sort();
@@ -67,9 +68,9 @@ export function storagePolicyRoles(manifest: Pick<Manifest, "storagePolicies">):
   return [...new Set(section.policies.flatMap((p) => p.roles).filter(ours))].sort();
 }
 
-/** 这次恢复要先有的角色:数据库里的规则点名的,加上这次真的要重建的 Storage 规则点名的 */
-export function rolesRequired(manifest: Pick<Manifest, "database" | "storagePolicies">, recreatesStoragePolicies: boolean): string[] {
-  return [...new Set([...(manifest.database.roles ?? []), ...(recreatesStoragePolicies ? storagePolicyRoles(manifest) : [])])].sort();
+/** 演练沙箱里要建的:数据库规则点名的,加上 Storage 规则点名的(沙箱是一次性的,两种规则都要建出来接受检查) */
+export function rolesForSandbox(manifest: Pick<Manifest, "database" | "storagePolicies">): string[] {
+  return [...new Set([...(manifest.database.roles ?? []), ...storagePolicyRoles(manifest)])].sort();
 }
 
 /** 目标上没有的记录角色(只读) */
@@ -113,6 +114,6 @@ export function missingRolesMessage(missing: string[]): string {
 export function sandboxRolesNote(created: string[]): string {
   return (
     `the access rules name ${created.length} role(s) made on the source: ${created.map(quotedName).join(", ")}. ` +
-    "The drill created them to rebuild the rules; a restore into a new project needs them created there first, with the same members (the restore lists them)"
+    "The drill created them to rebuild the rules. A restore into a new project needs them created there first, with the same members as on the source; the backup has the names, not the members"
   );
 }

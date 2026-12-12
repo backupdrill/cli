@@ -41,7 +41,7 @@ import {
   type StoragePolicyRestore,
 } from "./storage-policies.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
-import { missingRoles, missingRolesMessage, rolesRequired } from "./policy-roles.js";
+import { missingRoles, missingRolesMessage } from "./policy-roles.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
   AUTH_TABLE_KEYS,
@@ -602,7 +602,7 @@ async function dryRunPreflight(
         }
       }
       // 访问规则点名的自建角色:目标上要先有(见 policy-roles.ts)
-      const required = rolesRequired(manifest, alsoRestoringStorage);
+      const required = db.roles ?? [];
       const rolesMissing = await missingRoles(client, required);
       if (rolesMissing.length) {
         blockers.push(missingRolesMessage(rolesMissing));
@@ -1035,8 +1035,7 @@ export async function runRestore(
       }
 
       // 访问规则点名的自建角色:目标上没有就停,什么都不写(不替用户建,见 policy-roles.ts)
-      // Storage 的规则只在这次上传文件、真的重建它们时才要求它们的角色(settleStoragePoliciesAfterDatabase)
-      const requiredRoles = rolesRequired(manifest, uploadsFiles);
+      const requiredRoles = manifest.database.roles ?? [];
       if (requiredRoles.length) {
         const client = await connectPg(targetUrl);
         try {

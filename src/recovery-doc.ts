@@ -11,7 +11,8 @@ import type { Catalog, IncrementalManifest } from "./incr/format.js";
 import { reconcileSql } from "./incr/replay.js";
 import { recoveryGrantsSql } from "./grants.js";
 import { manualOnlyReason, recoveryStoragePoliciesSql } from "./storage-policies.js";
-import { plainSchemaName, quotedName, restorableAuthObjects } from "./auth-backup.js";
+import { plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
+import { storagePolicyRoles } from "./policy-roles.js";
 import { authRestoreNotes, CLEAR_PENDING_AUTH_SQL } from "./auth-restore.js";
 import { SUPABASE_ROOT_CA } from "./supabase-ca.js";
 import { PATCHED_CLIENT_LIST } from "./pgbin.js";
@@ -920,15 +921,26 @@ ${rolesNote(manifest)}${restoreDatabase}${storageSection}${authInDump ? "" : cli
  */
 function rolesNote(manifest: Manifest): string {
   const roles = manifest.database.roles ?? [];
-  if (!roles.length) return "";
+  const storageOnly = storagePolicyRoles(manifest).filter((role) => !roles.includes(role));
+  if (!roles.length && !storageOnly.length) return "";
+  const names = (list: string[]) => list.map(markdownCode).join(", ");
+  const databasePart = roles.length
+    ? `The access rules in this snapshot name roles made on the source project: ${names(roles)}.
+Roles aren't part of a database dump, and the snapshot has their names, not their members.
+Create them on the target before restoring, with the same members and membership
+options as on the source, so the rules apply to the same people. Otherwise the restore
+stops with \`role "…" does not exist\` and rolls back.
+`
+    : "";
+  const storagePart = storageOnly.length
+    ? `${roles.length ? "\n" : ""}The Storage access rules also name ${names(storageOnly)}. Create ${storageOnly.length === 1 ? "it" : "them"} the same way before
+recreating those rules.
+`
+    : "";
   return `
 ## Before restoring: roles the access rules use
 
-The access rules in this snapshot name ${roles.length === 1 ? "a role" : "roles"} made on the source project:
-${roles.map(quotedName).join(", ")}. Roles aren't part of a database dump. Create ${roles.length === 1 ? "it" : "them"} on the
-target before restoring, with the same members and membership options as on the source,
-so the rules apply to the same people. Otherwise the restore stops with
-\`role "…" does not exist\` and rolls back.
+${databasePart}${storagePart}
 `;
 }
 
