@@ -484,10 +484,12 @@ export async function finishIncrementalPoint(opts: {
 /**
  * 提交前在恢复事务里执行:把 PUBLIC 和目标上**实际存在**的 anon / authenticated / service_role 在恢复出来的
  * schema、表、序列、函数上的权限全部收走(扩展自带的对象不动)。对象名和函数签名全取自目标目录,
- * manifest 里只有 schema 名以字面量进来。按 manifest 补回授权在提交后由 afterCommit 按目标目录做
+ * manifest 里只有 schema 名,以十六进制字面量进来。按 manifest 补回授权在提交后由 afterCommit 按目标目录做
  */
-function revokeApiAccessSql(schemas: string[]): string {
-  const list = `ARRAY[${schemas.map((schema) => `'${schema.replace(/'/g, "''")}'`).join(", ")}]::pg_catalog.text[]`;
+export function revokeApiAccessSql(schemas: string[]): string {
+  // schema 名来自桶里的 manifest:按十六进制带进来再在库里解码,任何名字(含 $bd_revoke$ 或引号)都拼不出 SQL
+  const list = `ARRAY[${schemas.map((schema) =>
+    `pg_catalog.convert_from(pg_catalog.decode('${Buffer.from(schema, "utf8").toString("hex")}', 'hex'), 'UTF8')`).join(", ")}]::pg_catalog.text[]`;
   const notFromExtension = (catalog: string, alias: string) =>
     `NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) '${catalog}'::pg_catalog.regclass ` +
     `AND d.objid OPERATOR(pg_catalog.=) ${alias}.oid AND d.deptype OPERATOR(pg_catalog.=) 'e')`;
