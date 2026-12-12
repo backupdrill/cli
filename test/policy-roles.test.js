@@ -1,5 +1,6 @@
 // 访问规则(RLS 策略)点名的自建角色(policy-roles.ts):转储里没有 CREATE ROLE。备份时记下名字,演练在沙箱里
-// 先建好,规则才建得出来。真实恢复不替用户建:写任何东西之前查目标,缺了就停;RECOVERY.md 在恢复步骤前列出来。
+// 先建好,规则才建得出来。真实恢复不替用户建也不提前拦:dry-run 提示缺哪些,真缺了失败回滚时报错给出语句;
+// RECOVERY.md 在恢复步骤前列出来。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -10,7 +11,7 @@ import { finished } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
-import { captureRoleNames, missingRolesMessage, policyRolesInSql, rolesSeenThroughout, storagePolicyRoles } from "../dist/policy-roles.js";
+import { captureRoleNames, missingRoleAdvice, missingRolesWarning, rolesSeenThroughout, storagePolicyRoles } from "../dist/policy-roles.js";
 import { renderRecoveryDoc, renderRunbook } from "../dist/recovery-doc.js";
 import { runRestore } from "../dist/restore.js";
 import { parseManifest } from "../dist/manifest.js";
@@ -37,29 +38,20 @@ test("storagePolicyRoles: the custom roles the Storage rules name, without platf
   assert.deepEqual(storagePolicyRoles({ storagePolicies: { status: "skipped", reason: "x" } }), []);
 });
 
-test("missingRolesMessage: lists the SQL to run, with names quoted; names with control characters are shown escaped and left out", () => {
-  const message = missingRolesMessage(["app_staff", 'Team "A"', "bad\nrole"]);
-  assert.match(message, /\(SQL Editor: create role "app_staff" nologin; create role "Team ""A""" nologin;\)/);
-  assert.match(message, /"bad\\nrole"/);
-  assert.doesNotMatch(message, /\n/);
-  assert.match(message, /same members as on the source/);
-});
+test("missingRolesWarning / missingRoleAdvice: name the roles and give SQL to paste; names with control characters are escaped and left out", () => {
+  const warning = missingRolesWarning(["app_staff", 'Team "A"', "bad\nrole"]);
+  assert.match(warning, /\(SQL Editor: create role "app_staff" nologin; create role "Team ""A""" nologin;\)/);
+  assert.match(warning, /"bad\\nrole"/);
+  assert.doesNotMatch(warning, /\n/);
+  assert.match(warning, /same members as on the source/);
 
-test("policyRolesInSql: reads the TO list of each policy entry, quoted names unescaped; unsure on anything it can't read", () => {
-  const entry = (name, statement) => `--\n-- Name: ${name}; Type: POLICY; Schema: app; Owner: -\n--\n\n${statement}\n\n`;
-  const sql = "SET client_encoding = 'UTF8';\n\n" + [
-    entry("items everyone_reads", "CREATE POLICY everyone_reads ON app.items FOR SELECT TO authenticated USING (true);"),
-    entry('items "staff, tenant"', 'CREATE POLICY "staff, tenant" ON app."Items" AS RESTRICTIVE FOR SELECT TO app_staff USING ((tenant = 1));'),
-    entry("items team_write", 'CREATE POLICY team_write ON app.items FOR UPDATE TO "Team ""A""", authenticated USING (true) WITH CHECK (true);'),
-    entry("items open", "CREATE POLICY open ON app.items USING (true);"),
-    // 规则条件里的多行字符串:里面的文字不是语句
-    entry("items ins", "CREATE POLICY ins ON app.items FOR INSERT TO \"user\" WITH CHECK ((note <> '\nCREATE POLICY x ON app.items TO added_later USING (true);\n'::text));"),
-  ].join("");
-  assert.deepEqual([...policyRolesInSql(sql, 5)].sort(), ["Team \"A\"", "app_staff", "authenticated", "user"]);
-  assert.equal(policyRolesInSql(sql, 6), null, "an entry count that doesn't match the list");
-  assert.equal(policyRolesInSql(entry("odd", "CREATE POLICY odd ON items TO x USING (true);")), null);
-  assert.equal(policyRolesInSql("SET client_encoding = 'LATIN1';\n" + entry("p", "CREATE POLICY p ON app.t TO caf USING (true);")), null);
-  assert.deepEqual([...policyRolesInSql("SET search_path = '';")], []);
+  const advice = missingRoleAdvice([
+    'role "Team "A"" does not exist\nCommand was: CREATE POLICY team_write ON app.items ...',
+    "relation \"x\" does not exist",
+  ]);
+  assert.match(advice, /name "Team \\"A\\"", which the target doesn't have/);
+  assert.match(advice, /SQL Editor: create role "Team ""A""" nologin;/);
+  assert.equal(missingRoleAdvice(['invalid input syntax for type uuid: "role "x" does not exist"']), "", "only the server's main error counts");
 });
 
 test("RECOVERY.md: lists the roles to create before the restore steps, database and Storage ones apart", () => {
@@ -83,10 +75,10 @@ test("RECOVERY.md: lists the roles to create before the restore steps, database 
   const { roles: _dropped, ...withoutRoles } = manifest.database;
   const plain = renderRecoveryDoc(parseManifest(JSON.stringify({ ...manifest, database: withoutRoles, storagePolicies: undefined })), { snapshot: "s", bucket: "b", prefix: "p", projectName: "p" });
   assert.doesNotMatch(plain, /Before restoring: roles/);
-  assert.match(doc, /`backupdrill restore` checks first/);
+  assert.match(doc, /`backupdrill restore --dry-run` lists the ones the target doesn't have/);
   const drive = renderRunbook(parseManifest(JSON.stringify(manifest)), { snapshot: "s", projectName: "p", source: { kind: "drive", folderPath: "f" } });
   assert.match(drive, /## Before restoring: roles the access rules use/);
-  assert.doesNotMatch(drive, /`backupdrill restore` checks first/);
+  assert.doesNotMatch(drive, /backupdrill restore --dry-run/);
 });
 
 test("manifest: database.roles must be a list of names", () => {
@@ -214,14 +206,14 @@ test(
       const storageCheck = oldReport.checks.find((c) => c.name === "storage access rules");
       assert.equal(storageCheck?.pass, true, JSON.stringify(oldReport.checks));
 
-      // 真实恢复:目标上缺角色 → 下载并核对归档之后、写任何东西之前停下,给出语句;目标原样,也不替用户建角色
+      // 真实恢复:目标上缺角色 → dry-run 提示但不拦(可能由要装的扩展建出来);真恢复失败回滚,报错给出语句,
+      // 目标原样,也不替用户建角色
       const targetPort = await startPostgres(ids);
       const target = `postgresql://postgres:pw@localhost:${targetPort}/postgres`;
       const buf = readFileSync(dumpPath);
       const restorable = parseManifest(JSON.stringify({
         ...backedUp, dump: { ...backedUp.dump, bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex") },
       }));
-      let downloads = 0;
       let current = restorable;
       const store = {
         createSnapshot: async () => { throw new Error("read-only"); },
@@ -229,7 +221,6 @@ test(
           name: "snap",
           readManifest: async () => JSON.stringify(current),
           downloadDump: async (_m, dest) => {
-            downloads++;
             copyFileSync(dumpPath, dest);
             return { bytes: restorable.dump.bytes, sha256: restorable.dump.sha256 };
           },
@@ -239,21 +230,26 @@ test(
       const config = { databaseUrl: url(sourcePort), projectName: "roles", schemas: ["app"], storage: { bucket: "unused" } };
       const restore = (extra = {}) => runRestore(config, { store, targetDatabaseUrl: target, confirmTarget: "localhost", ...extra });
       await sql(url(targetPort), `${API_ROLES_SQL} create role app_staff nologin; create role pgsodium_reports nologin;`);
-      await assert.rejects(restore({ dryRun: true }), /role\(s\) the target doesn't have: "Team \\"A\\""\..*create role "Team ""A""" nologin;/s);
-      await assert.rejects(restore(), /role\(s\) the target doesn't have: "Team \\"A\\""\..*Nothing was written/s);
+      const warnings = [];
+      const stderr = console.error;
+      console.error = (...args) => warnings.push(args.join(" "));
+      try {
+        await restore({ dryRun: true });
+      } finally {
+        console.error = stderr;
+      }
+      assert.match(warnings.join("\n"), /role\(s\) the target doesn't have: "Team \\"A\\""\..*create role "Team ""A""" nologin;/);
+      await assert.rejects(restore(), /role "Team "A"" does not exist.*rolled back.*SQL Editor: create role "Team ""A""" nologin;/s);
       assert.equal((await sql(url(targetPort), "select 1 from pg_namespace where nspname = 'app'")).rowCount, 0);
       assert.equal((await sql(url(targetPort), `select 1 from pg_roles where rolname = 'Team "A"'`)).rowCount, 0, "the restore never creates roles");
-      assert.equal(downloads, 2);
-      // 以归档里的规则为准:没记角色的旧快照照样提前停
+      // 没记角色的旧快照:失败时同样给出语句
       const { roles: _old, ...oldDb } = restorable.database;
       current = parseManifest(JSON.stringify({ ...restorable, database: oldDb }));
-      await assert.rejects(restore(), /role\(s\) the target doesn't have: "Team \\"A\\""\..*Nothing was written/s);
-      assert.equal((await sql(url(targetPort), "select 1 from pg_namespace where nspname = 'app'")).rowCount, 0);
+      await assert.rejects(restore(), /SQL Editor: create role "Team ""A""" nologin;/);
 
       // 用户建好之后恢复照常,规则都在。记录里多出一个归档没用到的角色(备份期间新加的规则):不拦
       await sql(url(targetPort), `create role "Team ""A""" nologin; grant app_staff to authenticated;`);
       current = parseManifest(JSON.stringify({ ...restorable, database: { ...restorable.database, roles: [...restorable.database.roles, "added_later"] } }));
-      await restore({ dryRun: true });
       const restored = await restore();
       assert.equal(restored.databaseVerified, true);
       const policies = await sql(url(targetPort), "select polname from pg_policy order by 1");

@@ -41,7 +41,7 @@ import {
   type StoragePolicyRestore,
 } from "./storage-policies.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
-import { missingRolesForArchive, missingRolesMessage } from "./policy-roles.js";
+import { missingRoleAdvice, missingRoles, missingRolesWarning } from "./policy-roles.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
   AUTH_TABLE_KEYS,
@@ -601,13 +601,18 @@ async function dryRunPreflight(
           log.ok(`extensions: all ${extensions.length} available on target`);
         }
       }
+      // 访问规则点名的自建角色(见 policy-roles.ts):只提示不拦,角色可能由要装的扩展建出来
+      const recordedRoles = db.roles ?? [];
+      const rolesMissing = await missingRoles(client, recordedRoles);
+      if (rolesMissing.length) log.warn(missingRolesWarning(rolesMissing));
+      else if (recordedRoles.length) log.ok(`roles: all ${recordedRoles.length} role(s) the access rules name exist on target`);
     } finally {
       await client.end();
     }
     if (toolReadsArchive) {
       blockers.push(...(await inspectDumpForTarget(manifest, targetUrl, reader, skipAuth)));
     } else {
-      log.warn("dump not inspected (archive checksum, references outside the backup, roles the access rules use) — needs a working pg_restore");
+      log.warn("dump not inspected (archive checksum, references outside the backup) — needs a working pg_restore");
     }
   } else {
     log.warn("no target database URL — database restore would be skipped");
@@ -666,7 +671,6 @@ export function restoreFailureAdvice(failures: string[]): string {
   );
 }
 
-
 /** dry-run 的读 dump 部分:下载到临时目录,对校验和,查指向备份之外的外键。返回 blocker。 */
 async function inspectDumpForTarget(
   manifest: Manifest,
@@ -695,25 +699,6 @@ async function inspectDumpForTarget(
       return ["archive checksum does not match the manifest"];
     }
     log.ok(`archive integrity: sha256 matches (${sha256.slice(0, 12)}…)`);
-    // 归档里的访问规则点名的自建角色:目标上要先有(见 policy-roles.ts)
-    const roleBlockers: string[] = [];
-    try {
-      const client = await connectPg(targetUrl);
-      try {
-        const rolesMissing = await missingRolesForArchive(client, manifest.database.roles, { dumpPath, workdir });
-        if (rolesMissing.length) {
-          roleBlockers.push(missingRolesMessage(rolesMissing));
-          log.error(`roles: ${rolesMissing.length} role(s) named in the access rules missing on target`);
-        } else {
-          log.ok("roles: the target has every role the access rules in this dump name");
-        }
-      } finally {
-        await client.end();
-      }
-    } catch (error) {
-      log.error(`roles: could not check — ${(error as Error).message}`);
-      roleBlockers.push(`could not check the roles the access rules use: ${(error as Error).message}`);
-    }
     let withAuth = false;
     try {
       const plan = await planAuthRestore(manifest, reader, targetUrl, dumpPath, workdir, skipAuth);
@@ -721,7 +706,7 @@ async function inspectDumpForTarget(
       if (withAuth) log.ok("auth: the target can take the Auth users; they'd be restored with the database in one transaction");
     } catch (error) {
       log.error(`auth: ${(error as Error).message}`);
-      return [...roleBlockers, (error as Error).message];
+      return [(error as Error).message];
     }
     try {
       const check = await checkExternalReferences({
@@ -731,10 +716,10 @@ async function inspectDumpForTarget(
         pendingExtensions,
         restoredTables: withAuth ? AUTH_TABLES : [],
       });
-      return [...roleBlockers, ...logExternalReferences(check, manifest.database.schemas, true)];
+      return logExternalReferences(check, manifest.database.schemas, true);
     } catch (error) {
       log.error(`references outside the backup: could not read the dump — ${(error as Error).message}`);
-      return [...roleBlockers, `could not read the dump: ${(error as Error).message}`];
+      return [`could not read the dump: ${(error as Error).message}`];
     }
   } finally {
     await rm(workdir, { recursive: true, force: true }).catch(() => {});
@@ -1045,17 +1030,6 @@ export async function runRestore(
         );
       }
 
-      // 归档里的访问规则点名的自建角色:目标上没有就停,什么都还没写(不替用户建,见 policy-roles.ts)
-      {
-        const client = await connectPg(targetUrl);
-        try {
-          const rolesMissing = await missingRolesForArchive(client, manifest.database.roles, { dumpPath, workdir });
-          if (rolesMissing.length) throw new Error(`${missingRolesMessage(rolesMissing)}. Nothing was written.`);
-        } finally {
-          await client.end();
-        }
-      }
-
       // 快照里有 Auth 用户:默认和数据库在同一个事务里写进去(auth-restore.ts)。写任何东西之前把 Auth 的
       // 只读检查全部做完,过不了就停;读端不支持 auth.dump、或显式 --skip-auth 时按 2.9 的方式只恢复数据库
       const authPlan = await planAuthRestore(manifest, reader, targetUrl, dumpPath, workdir, !!opts.skipAuth);
@@ -1246,7 +1220,8 @@ export async function runRestore(
                 " Check the target before doing anything else; restore won't write into it again while those " +
                 "objects are there."
               : await targetStateAfterFailure(targetUrl, manifest.database.schemas)) +
-            restoreFailureAdvice(failures)
+            restoreFailureAdvice(failures) +
+            missingRoleAdvice(failures)
         );
       }
       result.restoredToDatabase = true;

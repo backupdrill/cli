@@ -1,10 +1,7 @@
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import type { Client } from "pg";
 import { quotedName } from "./auth-backup.js";
 import type { Manifest } from "./manifest.js";
-import { resolvePgRestoreBin } from "./pgbin.js";
-import { pgRestoreOutput, quoteIdent } from "./restore-engine.js";
+import { quoteIdent } from "./restore-engine.js";
 import { connectPg } from "./supabase-ca.js";
 
 /**
@@ -16,9 +13,10 @@ import { connectPg } from "./supabase-ca.js";
  * 接受检查;报告里写明恢复进新项目前要先建好它们。沙箱是一次性的,多建一个没用到的角色没有影响。
  * Storage 规则点名的角色在数据库恢复完、建 Storage 规则之前才建:提前建会让没记 database.roles 的旧快照里、
  * 两边共用一个角色的数据库规则也建得出来,演练比真实恢复宽松。
- * 真实恢复不替用户建角色(建出来的角色没有源库上的成员,规则管住的人就不一样了):下载并核对归档之后、写任何东西
- * 之前,读出归档里的规则点名的角色,目标上缺就停,报错给出建角色的语句;RECOVERY.md 在恢复步骤前列出要先建的角色。Storage 规则点名的角色恢复时不查:建 Storage 规则失败照旧单独报告,手册里写明要先建。
- * 没有记录的旧快照不建也不查,和之前一样。
+ * 真实恢复不替用户建角色(建出来的角色没有源库上的成员,规则管住的人就不一样了),也不在恢复前硬拦(角色可能
+ * 由要装的扩展建出来,记录也可能多出转储里没用到的):dry-run 提示目标上缺哪些、给出建角色的语句;真的因为缺角色
+ * 失败时(单事务整个回滚),报错里同样给出语句。RECOVERY.md 在恢复步骤前列出要先建的角色。
+ * 没有记录的旧快照演练不建,和之前一样失败。
  *
  * 不记的:pg_ 开头(PostgreSQL 保留,建不了)、Data API 角色和别的平台角色(新项目自带)。其余照记,包括 supabase_、
  * pgsodium_ 开头的:用户也可能这样起名,沙箱里已有的平台角色反正不会重建(只建缺的)。
@@ -87,86 +85,12 @@ export async function missingRoles(client: Client, roles: string[] | undefined):
   return roles.filter((role) => !present.has(role));
 }
 
-/** pg_dump 写出的标识符:quote_ident 的结果,要么带双引号(里面的双引号写两遍),要么是不带引号的小写名字 */
-const IDENT = String.raw`(?:"(?:[^"]|"")*"|[a-z_\u0080-\uffff][a-z0-9_$\u0080-\uffff]*)`;
-/**
- * pg_dump 写 CREATE POLICY 的固定顺序(pg_dump.c dumpPolicy):名字 ON 表 [AS RESTRICTIVE] [FOR 命令] [TO 角色, …],
- * 之后才是 USING / WITH CHECK。TO 省略 = PUBLIC
- */
-const POLICY_HEAD = new RegExp(
-  String.raw`^CREATE POLICY ${IDENT} ON ${IDENT}\.${IDENT}(?: AS RESTRICTIVE)?(?: FOR [A-Z]+)?(?: TO (${IDENT}(?:, ${IDENT})*))?(?: USING \(| WITH CHECK \(|;)`
-);
-
-/**
- * pg_restore 只放 POLICY 条目时写出的脚本里,各条 CREATE POLICY 点名的角色。每个条目前有 `-- Name: …; Type: POLICY;`
- * 的注释头,语句从注释头后第一行开始:只认这一行,规则条件里多行字符串中的文字不会被当成语句。
- * 读不全(脚本不是 UTF-8、条目头后面不是认得出的 CREATE POLICY、条目数对不上)返回 null
- */
-export function policyRolesInSql(sql: string, expectedEntries?: number): Set<string> | null {
-  // 归档按源库编码写出;只有 UTF-8 才能按字节原样比对名字(Supabase 都是 UTF-8)
-  const encoding = /^SET client_encoding = '([^']*)';$/m.exec(sql)?.[1];
-  if (encoding !== undefined && encoding.toUpperCase() !== "UTF8") return null;
-  const roles = new Set<string>();
-  let entries = 0;
-  let awaitingStatement = false;
-  for (const line of sql.split("\n")) {
-    if (/^-- Name: .*; Type: POLICY; /.test(line)) {
-      if (awaitingStatement) return null;
-      awaitingStatement = true;
-      entries++;
-      continue;
-    }
-    if (!awaitingStatement || line === "--" || line === "") continue;
-    awaitingStatement = false;
-    const head = POLICY_HEAD.exec(line);
-    if (!head) return null;
-    for (const [name] of (head[1] ?? "").matchAll(new RegExp(IDENT, "g"))) {
-      roles.add(name.startsWith('"') ? name.slice(1, -1).replace(/""/g, '"') : name);
-    }
-  }
-  if (awaitingStatement || (expectedEntries !== undefined && entries !== expectedEntries)) return null;
-  return roles;
-}
-
-/**
- * 归档里的访问规则点名的角色(pg_dump 写出的 TO 列表)。读不全时返回 null
- */
-export async function rolesUsedInArchive(dumpPath: string, workdir: string): Promise<Set<string> | null> {
-  const bin = resolvePgRestoreBin();
-  const listing = await pgRestoreOutput(bin, ["--list", dumpPath]);
-  if (listing.code !== 0) return null;
-  const policies = listing.stdout.split("\n").filter((line) => /^\d+; \d+ \d+ POLICY /.test(line));
-  if (!policies.length) return new Set();
-  const listFile = join(workdir, "policies.list");
-  await writeFile(listFile, `${policies.join("\n")}\n`);
-  const script = await pgRestoreOutput(bin, ["-L", listFile, "-f", "-", dumpPath]);
-  return script.code === 0 ? policyRolesInSql(script.stdout, policies.length) : null;
-}
-
-/**
- * 恢复前要在目标上先有、目标上又缺的角色(真实恢复和 dry-run 共用,归档已下载并核对过)。以归档里的规则为准:
- * 备份记的名字是转储前后两次读数的并集,可能多出、也可能漏掉转储里的;读不全归档时才照记录的名字查。
- * 平台角色新项目自带,目标上有就不算缺
- */
-export async function missingRolesForArchive(
-  client: Client, recorded: string[] | undefined, archive: { dumpPath: string; workdir: string }
-): Promise<string[]> {
-  const used = await rolesUsedInArchive(archive.dumpPath, archive.workdir);
-  const required = used ? [...used].filter((role) => role !== "public").sort() : recorded ?? [];
-  return missingRoles(client, required);
-}
-
 /** 只给名字里没有控制字符和换行类字符的出建角色语句(和 quotedName 转义的同一批):贴进 SQL 编辑器会被拆开 */
 const PRINTABLE = /^[^\u0000-\u001f\u007f-\u009f\u2028\u2029]+$/;
 
-/** 真实恢复前目标上缺角色时的报错:列出缺的,给出能直接贴进 SQL 编辑器的建角色语句 */
-export function missingRolesMessage(missing: string[]): string {
-  const sql = missing.filter((role) => PRINTABLE.test(role)).map((role) => `create role ${quoteIdent(role)} nologin;`);
-  return (
-    `the access rules in this backup name role(s) the target doesn't have: ${missing.map(quotedName).join(", ")}. ` +
-    `Create them on the target first${sql.length ? ` (SQL Editor: ${sql.join(" ")})` : ""}, ` +
-    "and give them the same members as on the source so the rules apply to the same people. Then run the restore again"
-  );
+/** 能直接贴进 SQL 编辑器的建角色语句;名字带控制字符的不给 */
+export function createRolesSql(roles: string[]): string {
+  return roles.filter((role) => PRINTABLE.test(role)).map((role) => `create role ${quoteIdent(role)} nologin;`).join(" ");
 }
 
 /** 演练沙箱里把记录的角色建成 NOLOGIN(没有的才建),返回这次建的。绝不对真实目标调用 */
@@ -195,5 +119,31 @@ export function sandboxStorageRolesNote(created: string[]): string {
   return (
     `the Storage access rules name ${created.length} role(s) made on the source: ${created.map(quotedName).join(", ")}. ` +
     "The drill created them to rebuild those rules. Recreating the rules on a new project needs them created there first, with the same members as on the source"
+  );
+}
+
+/** dry-run 的提示:记录的角色里目标上缺的(备份期间新加的规则可能多出一个转储里没用到的) */
+export function missingRolesWarning(missing: string[]): string {
+  const sql = createRolesSql(missing);
+  return (
+    `roles: the access rules in this snapshot name role(s) the target doesn't have: ${missing.map(quotedName).join(", ")}. ` +
+    `Create them first${sql ? ` (SQL Editor: ${sql})` : ""}, with the same members as on the source, ` +
+    "or the restore stops at the first rule that needs one and rolls back"
+  );
+}
+
+/** 恢复失败在 `role "…" does not exist` 上时接在报错后面的话。failures 每项以服务端主错误开头 */
+export function missingRoleAdvice(failures: string[]): string {
+  const names = [...new Set(failures.flatMap((failure) => {
+    const match = /^role "(.*)" does not exist(?:\s|$)/.exec(failure.split("\n")[0]);
+    return match ? [match[1]] : [];
+  }))];
+  if (!names.length) return "";
+  const sql = createRolesSql(names);
+  return (
+    ` The access rules in this snapshot name ${names.map(quotedName).join(", ")}, which the target doesn't have; ` +
+    "a database dump doesn't include roles. " +
+    `Create ${names.length === 1 ? "it" : "them"} on the target${sql ? ` (SQL Editor: ${sql})` : ""}, with the same members as on the source, ` +
+    "then run restore again; restore --dry-run lists every role the snapshot's rules name that the target lacks."
   );
 }

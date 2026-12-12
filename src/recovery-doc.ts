@@ -929,10 +929,9 @@ function rolesNote(manifest: Manifest, hasCli: boolean): string {
 (A rule added while the backup ran can add a name the dump doesn't use.)
 A database dump doesn't include roles, and the snapshot keeps their names but not their members.
 Create them on the target before restoring, with the same members as on the source, so the
-rules apply to the same people. If one the dump uses is missing, the steps below stop with
-\`role "…" does not exist\` and roll back.${hasCli ? `
-\`backupdrill restore\` checks first, names the ones the dump uses that the target lacks, and
-stops before writing anything.` : ""}
+rules apply to the same people. If one the dump uses is missing, the restore stops with
+\`role "…" does not exist\` and rolls back.${hasCli ? `
+\`backupdrill restore --dry-run\` lists the ones the target doesn't have.` : ""}
 `
     : "";
   const storagePart = !storageOnly.length
