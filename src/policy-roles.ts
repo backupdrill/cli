@@ -16,9 +16,8 @@ import { connectPg } from "./supabase-ca.js";
  * 接受检查;报告里写明恢复进新项目前要先建好它们。沙箱是一次性的,多建一个没用到的角色没有影响。
  * Storage 规则点名的角色在数据库恢复完、建 Storage 规则之前才建:提前建会让没记 database.roles 的旧快照里、
  * 两边共用一个角色的数据库规则也建得出来,演练比真实恢复宽松。
- * 真实恢复不替用户建角色(建出来的角色没有源库上的成员,规则管住的人就不一样了):写任何东西之前查目标上有没有、
- * 归档里的规则是不是真用到(记录可能多出转储之后才加的),缺了就停,报错给出建角色的语句;RECOVERY.md 在恢复步骤前
- * 列出要先建的角色。Storage 规则点名的角色恢复时不查:建 Storage 规则失败照旧单独报告,手册里写明要先建。
+ * 真实恢复不替用户建角色(建出来的角色没有源库上的成员,规则管住的人就不一样了):下载并核对归档之后、写任何东西
+ * 之前,读出归档里的规则点名的角色,目标上缺就停,报错给出建角色的语句;RECOVERY.md 在恢复步骤前列出要先建的角色。Storage 规则点名的角色恢复时不查:建 Storage 规则失败照旧单独报告,手册里写明要先建。
  * 没有记录的旧快照不建也不查,和之前一样。
  *
  * 不记的:pg_ 开头(PostgreSQL 保留,建不了)、Data API 角色和别的平台角色(新项目自带)。其余照记,包括 supabase_、
@@ -130,8 +129,7 @@ export function policyRolesInSql(sql: string, expectedEntries?: number): Set<str
 }
 
 /**
- * 归档里的访问规则真正点名的角色。备份记的名字是转储前后两次读数的并集(rolesSeenThroughout),可能多出转储之后
- * 才加的规则用到的角色:真实恢复只为归档里确实用到的拦。读不全时返回 null,调用方照记录的名字处理
+ * 归档里的访问规则点名的角色(pg_dump 写出的 TO 列表)。读不全时返回 null
  */
 export async function rolesUsedInArchive(dumpPath: string, workdir: string): Promise<Set<string> | null> {
   const bin = resolvePgRestoreBin();
@@ -146,15 +144,16 @@ export async function rolesUsedInArchive(dumpPath: string, workdir: string): Pro
 }
 
 /**
- * 目标上缺、归档里又确实用到的角色(真实恢复和 dry-run 共用)。只有记录、读不了归档时照记录的名字算
+ * 恢复前要在目标上先有、目标上又缺的角色(真实恢复和 dry-run 共用,归档已下载并核对过)。以归档里的规则为准:
+ * 备份记的名字是转储前后两次读数的并集,可能多出、也可能漏掉转储里的;读不全归档时才照记录的名字查。
+ * 平台角色新项目自带,目标上有就不算缺
  */
 export async function missingRolesForArchive(
-  client: Client, recorded: string[] | undefined, archive: { dumpPath: string; workdir: string } | null
+  client: Client, recorded: string[] | undefined, archive: { dumpPath: string; workdir: string }
 ): Promise<string[]> {
-  const missing = await missingRoles(client, recorded);
-  if (!missing.length || !archive) return missing;
   const used = await rolesUsedInArchive(archive.dumpPath, archive.workdir);
-  return used ? missing.filter((role) => used.has(role)) : missing;
+  const required = used ? [...used].filter((role) => role !== "public").sort() : recorded ?? [];
+  return missingRoles(client, required);
 }
 
 /** 只给名字里没有控制字符和换行类字符的出建角色语句(和 quotedName 转义的同一批):贴进 SQL 编辑器会被拆开 */

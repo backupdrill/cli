@@ -244,8 +244,13 @@ test(
       assert.equal((await sql(url(targetPort), "select 1 from pg_namespace where nspname = 'app'")).rowCount, 0);
       assert.equal((await sql(url(targetPort), `select 1 from pg_roles where rolname = 'Team "A"'`)).rowCount, 0, "the restore never creates roles");
       assert.equal(downloads, 2);
+      // 以归档里的规则为准:没记角色的旧快照照样提前停
+      const { roles: _old, ...oldDb } = restorable.database;
+      current = parseManifest(JSON.stringify({ ...restorable, database: oldDb }));
+      await assert.rejects(restore(), /role\(s\) the target doesn't have: "Team \\"A\\""\..*Nothing was written/s);
+      assert.equal((await sql(url(targetPort), "select 1 from pg_namespace where nspname = 'app'")).rowCount, 0);
 
-      // 用户建好之后恢复照常,规则都在。记录里多出一个转储之后才加的规则用到的角色:归档里没用到,不拦
+      // 用户建好之后恢复照常,规则都在。记录里多出一个归档没用到的角色(备份期间新加的规则):不拦
       await sql(url(targetPort), `create role "Team ""A""" nologin; grant app_staff to authenticated;`);
       current = parseManifest(JSON.stringify({ ...restorable, database: { ...restorable.database, roles: [...restorable.database.roles, "added_later"] } }));
       await restore({ dryRun: true });
