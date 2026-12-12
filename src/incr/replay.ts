@@ -18,8 +18,7 @@ import {
   type AuthArchive,
   type TargetIdentity,
 } from "../auth-restore.js";
-import { MAX_COPY_HEADER, parseCopyHeader, parseCreateSchemas, parseForeignKeys, parsePolicyRoles, unquoteIdent } from "../dump-sql.js";
-import { createRolesSql, rolesToCreate } from "../policy-roles.js";
+import { MAX_COPY_HEADER, parseCopyHeader, parseCreateSchemas, parseForeignKeys, unquoteIdent } from "../dump-sql.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "../interrupt.js";
 import type { ExtensionInfo } from "../manifest.js";
 import { isDeferrableForeignKey, notValidStatement, tableKey, type OrphanedForeignKey } from "../orphaned-foreign-keys.js";
@@ -1151,12 +1150,6 @@ END $bd$;
       const schema = await step("reading the target schema archive", async () => {
         const path = await opts.inputs.localPath(opts.schemaRef, signal);
         return { path, entries: await list(path), post: await list(path, ["--section=post-data"]) };
-      });
-
-      // 访问规则点名的自建角色:同一个事务里先建成空角色(见 policy-roles.ts),事务回滚时一起撤掉
-      await step("creating the roles the access rules name", async () => {
-        const roles = rolesToCreate(parsePolicyRoles(await ddl(schema.path, schema.entries.filter((entry) => entry.type === "POLICY"))).roles);
-        if (roles.length) await send(createRolesSql(roles) + "\n");
       });
 
       // 内联 CHECK 被重新建立,外键也可能延后。等约束全部就位再还原注释,不用拆 TOC 里的名字。

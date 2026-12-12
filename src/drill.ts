@@ -27,8 +27,8 @@ import { connectPg } from "./supabase-ca.js";
 import { orphanedForeignKeysCheck, tableKey, type OrphanedForeignKey } from "./orphaned-foreign-keys.js";
 import { grantsCheck, type GrantRestore, type GrantedObject } from "./grants.js";
 import { drillStoragePolicies } from "./storage-policies.js";
-import { createMissingRoles, createdRolesNote, rolesForRestore } from "./policy-roles.js";
-import { localPgRestoreMajor, pgRestoreProblem, resolvePgRestoreBin, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
+import { createRecordedRoles, createdRolesNote } from "./policy-roles.js";
+import { localPgRestoreMajor, pgRestoreProblem, restoreToolBreaksOnTarget, sandboxMajorFor } from "./pgbin.js";
 import { log } from "./log.js";
 import { authDrillSection, type AuthDrillReport, type AuthDumpForDrill, type OfflineSandbox } from "./auth-drill.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "./interrupt.js";
@@ -685,8 +685,13 @@ const PLATFORM_SCHEMA = /^(?:auth|storage|realtime|_realtime|vault|extensions|gr
  */
 export function undumpedSchemasIn(message: string, dumpedSchemas: string[], extensionSchemas: string[]): string[] {
   const named = new Set<string>();
-  for (const match of message.matchAll(/(?:schema "([^"]+)" does not exist|relation "([^".]+)\.[^"]+" does not exist)/g)) {
-    named.add(match[1] ?? match[2]);
+  // 每段失败只认服务端主诊断(段里第一个 ERROR: 之后那句),语句正文和 DETAIL 里同样的字样不算
+  for (const block of message.split(" | ")) {
+    const at = block.indexOf("ERROR:");
+    if (at < 0) continue;
+    const primary = block.slice(at + "ERROR:".length).trimStart();
+    const match = /^(?:schema "([^"]+)" does not exist|relation "([^".]+)\.[^"]+" does not exist)/.exec(primary);
+    if (match) named.add(match[1] ?? match[2]);
   }
   const skip = new Set([...dumpedSchemas, ...extensionSchemas]);
   return [...named].filter((schema) => !skip.has(schema) && !PLATFORM_SCHEMA.test(schema)).sort();
@@ -1160,10 +1165,9 @@ export async function drillDump(
       });
     }
 
-    // 访问规则点名的自建角色:恢复前建成空角色,和真实恢复同一做法(见 policy-roles.ts)
-    const neededRoles = await rolesForRestore(resolvePgRestoreBin(), dumpPath, manifest);
-    const createdRoles = await createMissingRoles(pg.connString, neededRoles.roles);
-    if (createdRoles.length) checks.push({ name: "database roles", pass: true, detail: createdRolesNote(createdRoles) });
+    // 访问规则点名的自建角色和成员关系:照 manifest 的记录先建好,和真实恢复同一做法(见 policy-roles.ts)
+    const createdRoles = await createRecordedRoles(pg.connString, manifest.database.roles);
+    if (createdRoles.roles.length) checks.push({ name: "database roles", pass: true, detail: createdRolesNote(createdRoles) });
 
     await opts.supervision?.observe({ phase: "restore" });
     throwIfInterrupted();
@@ -1196,9 +1200,9 @@ export async function drillDump(
       const outside = undumpedSchemasIn(message, manifest.database.schemas, extensions.map((e) => e.schema));
       if (outside.length) {
         throw new Error(
-          `restore failed: objects in this backup use schema(s) ${outside.join(", ")}, which aren't in the backup, ` +
-            `so restoring it fails the same way anywhere. Back up ${outside.length > 1 ? "those schemas" : "that schema"} too. ` +
-            `Original error: ${message}`
+          `restore failed: objects in this backup use schema(s) ${outside.join(", ")}, which aren't in the backup. ` +
+            `Restoring it into a project that doesn't already have ${outside.length > 1 ? "them" : "it"} fails the same way; ` +
+            `back up ${outside.length > 1 ? "those schemas" : "that schema"} too. Original error: ${message}`
         );
       }
       if (unavailable.length && MISSING_EXTENSION_ERROR.test(message)) {

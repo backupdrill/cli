@@ -191,25 +191,3 @@ export function decodeCopyField(field: string): string | null {
     return named[char!] ?? char!;
   });
 }
-
-/**
- * `pg_restore -f - -L <只含 POLICY 条目的清单>` 的输出 → 这些访问规则(RLS 策略)TO 后面列的角色,去重。
- * pg_dump dumpPolicy 的形态:
- *   CREATE POLICY <名> ON <表>[ AS RESTRICTIVE][ FOR <命令>][ TO <角色>[, <角色>…]][ USING (…)][ WITH CHECK (…)];
- * 角色名由 quote_ident 生成、", " 分隔;对 PUBLIC 的规则不写 TO。认不出的语句计入 unreadable,调用方如实报。
- */
-export function parsePolicyRoles(sql: string): { roles: string[]; policies: number; unreadable: number } {
-  const policies = (sql.match(/^CREATE POLICY /gm) ?? []).length;
-  const statement = new RegExp(
-    String.raw`^CREATE POLICY ${IDENT} ON ${IDENT}\.${IDENT}(?: AS RESTRICTIVE)?(?: FOR (?:ALL|SELECT|INSERT|UPDATE|DELETE))?` +
-      String.raw`(?: TO (?<to>${IDENT}(?:, ${IDENT})*))?(?= USING \(| WITH CHECK \(|;$)`,
-    "gm"
-  );
-  const roles = new Set<string>();
-  let readable = 0;
-  for (const match of sql.matchAll(statement)) {
-    readable += 1;
-    for (const role of splitColumns(match.groups?.to ?? "")) roles.add(role);
-  }
-  return { roles: [...roles], policies, unreadable: Math.max(0, policies - readable) };
-}

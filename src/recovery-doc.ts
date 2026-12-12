@@ -673,9 +673,10 @@ An error before the commit rolls the restore back: the snapshot's tables aren't
 left on the target, but the extensions from step 2 stay installed, and a sequence
 that already existed there (such as one belonging to an extension) can keep a new
 value. Fix the cause and run it again. If it stops with \`role "…" does not exist\`,
-an access rule names a role made on the source project: create it on the target
-first (\`create role <name> nologin;\` in the SQL Editor), then run it again; give
-the role its members and privileges as on the source. If the connection drops during the commit,
+an access rule names a role made on the source project. Create it on the target
+first (\`create role <name> nologin;\` in the SQL Editor), add the memberships listed
+under \`database.roles\` in \`manifest.json\` (\`grant <role> to <member>;\`), then run
+it again. If the connection drops during the commit,
 reconnect and check for one of the snapshot's tables that wasn't on the target
 before. Run it again only once you've confirmed the restore rolled back.
 If a foreign key into \`auth.users\`

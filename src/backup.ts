@@ -28,6 +28,7 @@ import { TOOL_VERSION } from "./version.js";
 import { parsePgDumpMajor } from "./pgbin.js";
 import { relationBytes } from "./estimate.js";
 import { captureIdentifiedGrants, captureIdentifiedGrantsInTransaction, grantsHeldThroughout, type IdentifiedGrants } from "./grants.js";
+import { readRoles, rolesHeldThroughout } from "./policy-roles.js";
 import { readStoragePolicies, settleStoragePolicies } from "./storage-policies.js";
 import { resolveSchemaPatterns, schemaNamesText } from "./schema-patterns.js";
 
@@ -1124,6 +1125,8 @@ export async function runBackup(
   // 钩子路径另有一次在调用方快照里读的(pinned.grants):三次都有才记。授权不完全按 MVCC 读,
   // 快照之后收回的权限在快照里还看得见,只信快照那一次会把收回的权限记下、恢复时多开放
   let grantsBeforeDump = ruledOutGrants ?? (await readGrants(config.databaseUrl, db.schemas));
+  // 访问规则点名的自建角色和成员关系:同样前后各读一次,完全一样才记(见 policy-roles.ts rolesHeldThroughout)
+  let rolesBeforeDump = await readRoles(config.databaseUrl, db.schemas);
   // 导入快照的 pg_dump 失败、退回普通 dump 时,快照里读的元数据和授权就和这份 dump 不是同一刻了:
   // 在普通 dump 开始前重读,之后按普通路径前后两次核对
   let underSnapshot = pinned !== null;
@@ -1135,6 +1138,7 @@ export async function runBackup(
     await retryWhenConnectionsFull(async () => {
       db = await inspectDatabase(config.databaseUrl, config.schemas);
       grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
+      rolesBeforeDump = await readRoles(config.databaseUrl, db.schemas);
     });
     // 主 dump 带不带 Auth、要不要提醒 token,都按重读的元数据重算(快照前后 auth 里的表变了,普通 dump 里的就跟着变)。
     // 结论不取决于主 dump 的(目标放不了、名字不普通、库太老),照旧
@@ -1279,6 +1283,13 @@ export async function runBackup(
     }
   }
   const grantsAfterDump = await readGrants(config.databaseUrl, db.schemas);
+  const roles = rolesHeldThroughout(rolesBeforeDump, await readRoles(config.databaseUrl, db.schemas));
+  if (rolesBeforeDump.roles.length && !roles) {
+    log.warn(
+      "The roles that the access rules name changed while the backup ran, so this snapshot doesn't record them; " +
+        "a restore of it can't rebuild those rules. The next backup records them again."
+    );
+  }
   const grants = underSnapshot && pinned
     ? grantsHeldThroughout(pinned.grants, grantsBeforeDump, grantsAfterDump)
     : grantsHeldThroughout(grantsBeforeDump, grantsAfterDump);
@@ -1369,6 +1380,8 @@ export async function runBackup(
       tables: db.tables,
       extensions: db.extensions,
       grants,
+      // 没有自建角色时不写:manifest 与之前逐字节一致
+      ...(roles ? { roles } : {}),
     },
     dump: { key: dumpKey, format: "custom", bytes, sha256 },
     // 关闭时不写这个字段:manifest 与之前逐字节一致

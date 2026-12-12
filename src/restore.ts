@@ -40,8 +40,8 @@ import {
   storagePoliciesMissingNote,
   type StoragePolicyRestore,
 } from "./storage-policies.js";
-import { localPgRestoreMajor, pgRestoreProblem, resolvePgRestoreBin, restoreToolTargetBlocker } from "./pgbin.js";
-import { createMissingRoles, createdRolesNote, dropCreatedRoles, rolesForRestore } from "./policy-roles.js";
+import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
+import { createRecordedRoles, createdRolesNote, dropCreatedRoles, type CreatedRoles } from "./policy-roles.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
   AUTH_TABLE_KEYS,
@@ -1119,10 +1119,15 @@ export async function runRestore(
       const grantsToRestore = { schemas: manifest.database.schemas, recorded: manifest.database.grants };
       let engine: Awaited<ReturnType<typeof restoreDatabaseArtifact>>;
       let markRecordDone: (() => Promise<void>) | undefined;
-      // 访问规则点名、目标上还没有的自建角色:先建成空角色,恢复没提交就撤掉(见 policy-roles.ts)
-      const neededRoles = await rolesForRestore(resolvePgRestoreBin(), dumpPath, manifest);
-      const createdRoles = await createMissingRoles(targetUrl, neededRoles.roles);
-      if (createdRoles.length) log.ok(createdRolesNote(createdRoles));
+      // 访问规则点名、目标上还没有的自建角色:照 manifest 的记录先建好、补上成员关系,恢复没提交就撤掉(见 policy-roles.ts)。
+      // 建不了(目标上的用户没有 CREATEROLE)不在这里拦:用到它们的规则会让恢复照常失败并说明是哪个角色
+      let createdRoles: CreatedRoles = { roles: [], granted: [], skipped: [] };
+      try {
+        createdRoles = await createRecordedRoles(targetUrl, manifest.database.roles);
+      } catch (error) {
+        log.warn(`couldn't create the roles that the access rules name (${(error as Error).message})`);
+      }
+      if (createdRoles.roles.length) log.ok(createdRolesNote(createdRoles));
       let databaseCommitted = false;
       try {
         if (authArchive) {
@@ -1242,7 +1247,7 @@ export async function runRestore(
       log.step("Verifying restored tables…");
       const verified = await verifyRestored(targetUrl, manifest, dumpPath);
       result.databaseChecks = verified.checks;
-      if (createdRoles.length) result.databaseChecks.push({ name: "database roles", pass: true, detail: createdRolesNote(createdRoles) });
+      if (createdRoles.roles.length) result.databaseChecks.push({ name: "database roles", pass: true, detail: createdRolesNote(createdRoles) });
       if (engine.grants) result.databaseChecks.push(grantsCheck(engine.grants, "restore"));
       result.databaseVerified = verified.checks.every((c) => c.pass);
       if (orphaned.length) {
