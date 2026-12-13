@@ -36,11 +36,13 @@ import { grantsCheck } from "./grants.js";
 import {
   checkStorageTargetForLaterUpload,
   restoreStoragePolicies,
+  manualOnlyReason,
   storagePoliciesCheck,
   storagePoliciesMissingNote,
   type StoragePolicyRestore,
 } from "./storage-policies.js";
 import { localPgRestoreMajor, pgRestoreProblem, restoreToolTargetBlocker } from "./pgbin.js";
+import { missingRoleAdvice, missingRoles, missingRolesWarning, storagePolicyRoles } from "./policy-roles.js";
 import { describeTarget, restoreRecordKey, type RestorePhase, type RestoreRecord, type RestoreRecordStore } from "./restore-record.js";
 import { primaryAuthRestoreError,
   AUTH_TABLE_KEYS,
@@ -599,6 +601,23 @@ async function dryRunPreflight(
         } else {
           log.ok(`extensions: all ${extensions.length} available on target`);
         }
+      }
+      // 访问规则点名的自建角色(见 policy-roles.ts):只提示不拦,角色可能由要装的扩展建出来
+      const recordedRoles = db.roles ?? [];
+      const rolesMissing = await missingRoles(client, recordedRoles);
+      if (rolesMissing.length) log.warn(missingRolesWarning(rolesMissing));
+      else if (recordedRoles.length) {
+        log.ok(`roles: all ${recordedRoles.length} role(s) the access rules name exist on target; check they have the same members as on the source`);
+      }
+      // Storage 访问规则另外点名的:这次连同文件一起传(和正式恢复的 uploadsFiles 同一个条件)才会建那些规则,
+      // 缺了是数据库恢复完之后建规则那一步失败
+      // 有一条要手动建时整套都不自动建(storage-policies.ts),那就不是这一步失败,手册里写着先建角色
+      const storageSection = manifest.storagePolicies;
+      const recreatesStorageRules =
+        storageSection?.status === "included" && storageSection.policies.every((policy) => !manualOnlyReason(policy, storageSection));
+      if (alsoRestoringStorage && !!storageTarget && hasStorageToRestore(manifest) && recreatesStorageRules) {
+        const storageRolesMissing = await missingRoles(client, storagePolicyRoles(manifest).filter((role) => !recordedRoles.includes(role)));
+        if (storageRolesMissing.length) log.warn(missingRolesWarning(storageRolesMissing, "storage"));
       }
     } finally {
       await client.end();
@@ -1168,7 +1187,8 @@ export async function runRestore(
         if (run.transaction === "committed" && run.afterCommit!.pass.failures.length === 0) markRecordDone = () => advance("done");
         if (run.transaction !== "committed") {
           // 结果由事务本身说了算(没写 COMMIT,或 pg_xact_status 的回答),不再数 schema 里的对象去推断
-          throw new Error(authRestoreFailureMessage(run) + restoreFailureAdvice(run.failure ? [primaryAuthRestoreError(run.failure)] : []));
+          const failures = run.failure ? [primaryAuthRestoreError(run.failure)] : [];
+          throw new Error(authRestoreFailureMessage(run) + restoreFailureAdvice(failures) + missingRoleAdvice(failures));
         }
         const committed = run.transaction === "committed";
         const pass = committed ? run.afterCommit!.pass : { expectedSkips: 0, failures: [run.failure!] };
@@ -1214,7 +1234,8 @@ export async function runRestore(
                 " Check the target before doing anything else; restore won't write into it again while those " +
                 "objects are there."
               : await targetStateAfterFailure(targetUrl, manifest.database.schemas)) +
-            restoreFailureAdvice(failures)
+            restoreFailureAdvice(failures) +
+            missingRoleAdvice(failures)
         );
       }
       result.restoredToDatabase = true;
