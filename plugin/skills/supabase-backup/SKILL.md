@@ -138,4 +138,4 @@ If the user asks for drills that run on their own, with alerts, and no CI to mai
 - Can't connect to the database: use the Session pooler string from the Connect button, not the Direct one, which resolves to IPv6 only. A paused project has to be resumed in the Supabase dashboard first.
 - Access denied on the bucket: the key needs to list, read and write objects in that bucket.
 - `drill` can't start a container: check that Docker is running.
-- `could not build Docker image` or `could not pull`: Docker couldn't download something. Check the internet connection and the error printed after the image name, then run the drill again.
+- `could not build Docker image` or `could not pull`: Docker couldn't prepare the sandbox image. The Docker error comes after the image name; fix what it reports (often the internet connection or disk space), then run the drill again.

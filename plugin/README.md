@@ -56,7 +56,7 @@ Everything runs on your machine:
 
 - `npx` downloads the `backupdrill` package from the npm registry the first time.
 - The CLI connects to your Supabase project's database, to its Storage if you add Storage S3 keys, and to your bucket. `restore` also connects to the target project you name.
-- `drill` starts a temporary Postgres container in Docker. Before each drill, Docker checks Docker Hub and downloads any missing image layers. For databases with PostGIS or pgRouting, it builds the image locally, which also downloads packages from PostgreSQL's apt repository. If that fails and a local image is available, `drill` uses it.
+- `drill` starts a temporary Postgres container in Docker. Before each drill, Docker checks Docker Hub and downloads any missing image layers. For databases with PostGIS or pgRouting, Docker builds the image locally and downloads packages from PostgreSQL's apt repository when needed. If the download or build fails, `drill` uses the local image if there is one.
 - Nothing goes to BackupDrill. There is no account, telemetry or license check.
 
 What the agent reads while it works, such as command output with table names, row counts and file names, goes to your model provider like the rest of your conversation. The CLI itself never deletes objects in your bucket.

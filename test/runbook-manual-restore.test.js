@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import pg from "pg";
-import { renderRecoveryDoc } from "../dist/recovery-doc.js";
+import { renderIncrementalRecoveryDoc, renderRecoveryDoc } from "../dist/recovery-doc.js";
 
 const x = promisify(execFile);
 const pgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
@@ -227,6 +227,52 @@ line";
       assert.equal(Number((await sql(orphan, "select count(*) from public.orders")).rows[0].count), 3);
     } finally {
       for (const id of ids) await x("docker", ["rm", "-fv", id]).catch(() => {});
+      rmSync(work, { recursive: true, force: true });
+    }
+  }
+);
+
+test(
+  "增量点 RECOVERY.md 手工步骤照做:扩展装在备份范围内的 schema 里,pre-data 也能整段跑完",
+  { skip: canRun ? false : "requires Docker + pg_dump + pg_restore", timeout: 300_000 },
+  async () => {
+    const ids = [];
+    const work = mkdtempSync(join(tmpdir(), "bd-runbook-incr-"));
+    try {
+      const base = await startPostgres(ids);
+      await sql(`${base}/postgres`, "create database src");
+      await sql(`${base}/postgres`, "create database target");
+      // schema 名带反引号和换行;函数体里有一行以 CREATE SCHEMA 开头,不能被改写
+      await sql(`${base}/src`, `
+        create schema "Ext \`\`\`\nx"; create extension pg_trgm schema "Ext \`\`\`\nx"; create schema empty_one;
+        create table "Ext \`\`\`\nx".notes(id int primary key, body text);
+        create view public.scores as select id, "Ext \`\`\`\nx".similarity(body, 'a') as score from "Ext \`\`\`\nx".notes;
+        create function public.make() returns text language sql as $f$ select '
+CREATE SCHEMA untouched' $f$;`);
+      await x(pgDump, ["--format=custom", "--schema-only", "--no-owner", "--no-privileges",
+        "--schema=public", "--schema=\"Ext\"*", "--schema=empty_one",
+        "--dbname", `${base}/src`, "-f", join(work, "schema.pgcustom")], { env: { ...process.env, PATH } });
+      const ref = (key) => ({ key, sha256: "a".repeat(64), bytes: 1 });
+      const doc = renderIncrementalRecoveryDoc({
+        schemaVersion: 3, kind: "incremental",
+        database: { schemas: ["public", "Ext ```\nx", "empty_one"], tableCount: 1, grants: [],
+          extensions: [{ name: "pg_trgm", version: "1.6", schema: "Ext ```\nx" }] },
+        chain: { depth: 1, parent: { name: "p", manifestKey: "p/manifest.json" },
+          base: { name: "b", manifestKey: "b/manifest.json", catalog: ref("c") },
+          meta: { schema: ref("schema.pgcustom"), catalog: ref("c"), digests: ref("d") } },
+        tables: [], sequences: ref("q"), auth: null, dump: null, storage: null,
+      }, { snapshot: "s", bucket: "b", prefix: "p", projectName: "runbook" });
+      const manual = doc.slice(doc.indexOf("## Replaying by hand"));
+      const prepare = manual.match(/```bash\n([\s\S]*?)```/)[1].replace(/^gunzip .*$/m, "");
+      const install = manual.match(/^(`{4,})sql\n([\s\S]*?)\n\1$/m)[2];
+      await x("bash", ["-euo", "pipefail", "-c", prepare], { cwd: work, env: { ...process.env, PATH } });
+      writeFileSync(join(work, "run.sql"), `BEGIN;\n${install}\n\\i pre-data.sql\nCOMMIT;\n`);
+      await x("psql", ["-X", "-v", "ON_ERROR_STOP=1", "-d", `${base}/target`, "-f", "run.sql"], { cwd: work, env: { ...process.env, PATH } });
+      const { rows } = await sql(`${base}/target`, `select to_regclass('public.scores') is not null as view,
+        to_regnamespace('empty_one') is not null as schema, public.make() as body`);
+      assert.deepEqual(rows, [{ view: true, schema: true, body: "\nCREATE SCHEMA untouched" }]);
+    } finally {
+      for (const id of ids) await x("docker", ["rm", "-f", id]).catch(() => {});
       rmSync(work, { recursive: true, force: true });
     }
   }

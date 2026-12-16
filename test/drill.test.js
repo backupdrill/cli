@@ -379,7 +379,8 @@ test(
     const { name: image } = sandboxImage({ database: { extensions } }, sandboxMajorFor(17, await localPgRestoreMajor()));
     // 源库用自己的标签:用演练那个标签的话,演练的构建命令坏了也会退回这一份,测不出来
     const sourceImage = "backupdrill-test:pg17-postgis";
-    const building = x("docker", ["build", "--force-rm", "--quiet", "--tag", sourceImage, "-"]);
+    const { BUILDX_BUILDER: _selectedBuilder, ...buildEnv } = process.env;
+    const building = x("docker", ["build", "--force-rm", "--quiet", "--tag", sourceImage, "-"], { env: buildEnv });
     building.child.stdin.end(build.dockerfile);
     await building;
     const { stdout: idOut } = await x("docker", [
