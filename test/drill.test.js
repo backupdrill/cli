@@ -346,6 +346,8 @@ test("sandbox image: PostGIS and pgvector pick an image that has them", () => {
     sandboxImage({ database: { extensions: names.map((name) => ({ name, version: "1", schema: "extensions" })) } }, 17);
   assert.deepEqual(imageFor("pg_net", "supabase_vault"), { name: "postgres:17-alpine" });
   assert.deepEqual(imageFor("vector"), { name: "pgvector/pgvector:pg17" });
+  // 名字像但不是 PostGIS 的,不为它多构建一个镜像
+  assert.deepEqual(imageFor("postgis_custom"), { name: "postgres:17-alpine" });
   for (const names of [["postgis"], ["vector", "postgis"], ["postgis_topology"], ["pgrouting"]]) {
     const image = imageFor(...names);
     assert.equal(image.name, "backupdrill-sandbox:pg17-postgis", names.join("+"));
@@ -362,7 +364,9 @@ test(
   async () => {
     // 2026-12-16 真实用户:public 表有 extensions.geometry(MultiPolygon,4326) 列,沙箱没有 PostGIS,
     // 建表报 type "extensions.geometry" does not exist,好备份被判演练失败。
+    // pgrouting 排在它依赖的 postgis 前面、又在别的 schema:先装它会把 postgis 带进 public,geometry 就解析不到
     const extensions = [
+      { name: "pgrouting", version: "3.4.1", schema: "public" },
       { name: "postgis", version: "3.3.7", schema: "extensions" },
       { name: "vector", version: "0.8.0", schema: "extensions" },
       // 镜像里仍然装不上的:不能因为它们挡住演练
@@ -370,11 +374,14 @@ test(
       { name: "supabase_vault", version: "0.3.1", schema: "vault" },
     ];
     const { name: image, build } = sandboxImage({ database: { extensions } }, 17);
-    const building = x("docker", ["build", "--quiet", "--tag", image, "-"]);
+    // 源库用自己的标签:用演练那个标签的话,演练的构建命令坏了也会退回这一份,测不出来
+    const sourceImage = "backupdrill-test:pg17-postgis";
+    const building = x("docker", ["build", "--quiet", "--tag", sourceImage, "-"]);
     building.child.stdin.end(build.dockerfile);
     await building;
+    await x("docker", ["rmi", "-f", image]);
     const { stdout: idOut } = await x("docker", [
-      "run", "-d", "--rm", "-e", "POSTGRES_PASSWORD=seed", "-p", "127.0.0.1:0:5432", image,
+      "run", "-d", "--rm", "-e", "POSTGRES_PASSWORD=seed", "-p", "127.0.0.1:0:5432", sourceImage,
     ]);
     const id = idOut.trim();
     const dumpPath = join(tmpdir(), `bd-test-postgis-${id.slice(0, 8)}.pgcustom`);
@@ -393,7 +400,7 @@ test(
         }
         await x("docker", [
           "exec", id, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c",
-          "create schema extensions; create extension postgis schema extensions; create extension vector schema extensions; " +
+          "create schema extensions; create extension postgis schema extensions; create extension vector schema extensions; create extension pgrouting; " +
           "create table regions(code text primary key, geom extensions.geometry(MultiPolygon,4326) not null, embedding extensions.vector(3)); " +
           "insert into regions select 'r' || g, extensions.st_multi(extensions.st_makeenvelope(g, 0, g + 1, 1, 4326)), '[1,2,3]' from generate_series(1, 50) g; " +
           "create index regions_geom_idx on regions using gist (geom); " +
@@ -410,7 +417,7 @@ test(
       } finally {
         await x("docker", ["rm", "-f", "-v", id]).catch(() => {});
       }
-      const report = await drillDump(dumpPath, {
+      const manifest = {
         tool: "backupdrill-cli", toolVersion: "test", createdAt: "2026-12-16T00:00:00.000Z", projectName: "test",
         database: {
           serverVersion: "17.6", pgDumpVersion: "test", schemas: ["public"], tableCount: 1, estimatedRowTotal: 50,
@@ -418,13 +425,45 @@ test(
         },
         dump: { key: "seed/dump.pgcustom", format: "custom", bytes, sha256: sha },
         storage: null,
-      }, "postgis");
-      assert.equal(report.pass, true, JSON.stringify(report.checks.filter((c) => !c.pass)));
-      assert.equal(report.restoredRowTotal, 50);
-      assert.match(
-        report.checks.find((c) => c.name === "sandbox extensions").detail,
-        /^installed 2\/4; sandbox image cannot install: pg_cron, supabase_vault/
-      );
+      };
+      const assertPassed = (report) => {
+        assert.equal(report.pass, true, JSON.stringify(report.checks.filter((c) => !c.pass)));
+        assert.equal(report.restoredRowTotal, 50);
+        assert.match(
+          report.checks.find((c) => c.name === "sandbox extensions").detail,
+          /^installed 3\/5; sandbox image cannot install: pg_cron, supabase_vault/
+        );
+      };
+      // 本地没有镜像:演练自己构建
+      assertPassed(await drillDump(dumpPath, manifest, "postgis"));
+      await x("docker", ["image", "inspect", image]);
+
+      // 构建失败(断网、apt 源出错):本地有上次构建的就用它,没有就说明原因。假的 docker 只拦构建和镜像检查
+      const bin = mkdtempSync(join(tmpdir(), "bd-fake-docker-"));
+      const path = process.env.PATH;
+      const realDocker = (await x("sh", ["-c", "command -v docker"])).stdout.trim();
+      const failBuilds = (imagePresent) => {
+        writeFileSync(join(bin, "docker"), [
+          "#!/bin/sh",
+          'case "$1 $2" in',
+          '  "build "*|"buildx build") cat > /dev/null; echo "DEPRECATED: legacy builder" >&2; echo "E: Unable to fetch some archives" >&2; exit 1 ;;',
+          ...(imagePresent ? [] : ['  "image inspect") exit 1 ;;']),
+          "esac",
+          `exec "${realDocker}" "$@"`,
+        ].join("\n"), { mode: 0o755 });
+      };
+      try {
+        process.env.PATH = `${bin}:${path}`;
+        failBuilds(true);
+        assertPassed(await drillDump(dumpPath, manifest, "postgis-cached"));
+        failBuilds(false);
+        await assert.rejects(drillDump(dumpPath, manifest, "postgis-unbuilt"), {
+          message: `could not build ${image}: E: Unable to fetch some archives`,
+        });
+      } finally {
+        process.env.PATH = path;
+        rmSync(bin, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dumpPath, { force: true });
     }

@@ -51,6 +51,16 @@ export interface ExtensionInfo {
 }
 
 /**
+ * 按清单装扩展时的顺序:被依赖的先装。清单按名字排序,依赖别的扩展的几个里只有 pgrouting 排在它依赖的 postgis 前面。
+ * 先装它的话,CASCADE 会把 postgis 一起装进 pgrouting 的 schema,之后轮到 postgis 时"已存在"跳过,
+ * dump 里的 extensions.geometry 就解析不到了(交叉审查 2026-12-16 复现)。
+ */
+export function extensionsInInstallOrder<T extends { name: string }>(extensions: T[]): T[] {
+  const needsPostgis = (extension: T) => extension.name === "pgrouting";
+  return [...extensions.filter((e) => !needsPostgis(e)), ...extensions.filter(needsPostgis)];
+}
+
+/**
  * manifest.json 的格式版本。**这是留在客户桶里、可能躺很多年的持久产物**——将来改结构时,
  * 读取端要靠它分支判断,而不是去猜 toolVersion。
  *

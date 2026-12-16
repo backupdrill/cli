@@ -19,7 +19,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Client } from "pg";
-import type { ExtensionInfo } from "./manifest.js";
+import { extensionsInInstallOrder, type ExtensionInfo } from "./manifest.js";
 import {
   MAX_COPY_HEADER,
   parseCopyHeader,
@@ -576,11 +576,11 @@ export async function installExtensions(
   const client = inTransaction ?? (await connectPg(connString));
   const unavailable: string[] = [];
   try {
-    for (const ext of extensions) {
+    for (const ext of extensionsInInstallOrder(extensions)) {
       if (inTransaction) await client.query("savepoint backupdrill_extension");
       try {
         await client.query(`create schema if not exists ${quoteIdent(ext.schema)}`);
-        // CASCADE 自动带上依赖扩展,免受 manifest 里的安装顺序摆布
+        // CASCADE 兜住清单里没记的依赖;记了的靠安装顺序进各自的 schema
         await client.query(
           `create extension if not exists ${quoteIdent(ext.name)} schema ${quoteIdent(ext.schema)} cascade`
         );

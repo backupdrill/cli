@@ -15,7 +15,7 @@
 import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { AuthSection, ExtensionInfo, Manifest } from "./manifest.js";
+import { extensionsInInstallOrder, type AuthSection, type ExtensionInfo, type Manifest } from "./manifest.js";
 import { connectCancellable, manualAuthObjects, plainSchemaName, restorableAuthObjects } from "./auth-backup.js";
 import { describeSqlstate } from "./auth-drill.js";
 import { parseGeneratedColumns, parseTableColumns } from "./dump-sql.js";
@@ -581,9 +581,9 @@ export async function restoreWithAuth(opts: {
 
     // 扩展装在事务里、重查之后:重查看不到这次要装的东西(带配置表的扩展不会把自己拦下),失败时一起回滚
     if (extensions.length) {
-      const install = extensions.flatMap((ext) => [
+      const install = extensionsInInstallOrder(extensions).flatMap((ext) => [
         `create schema if not exists ${quoteIdent(ext.schema)};`,
-        // CASCADE 自动带上依赖扩展,免受 manifest 里的安装顺序摆布
+        // CASCADE 兜住清单里没记的依赖;记了的靠安装顺序进各自的 schema
         `create extension if not exists ${quoteIdent(ext.name)} schema ${quoteIdent(ext.schema)} cascade;`,
       ]);
       if (!(await send(["", `\\echo ${STAGE_MARK}extensions`, ...install, ""].join("\n")))) return;

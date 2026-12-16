@@ -121,8 +121,11 @@ export interface SandboxImage {
   build?: { dockerfile: string; base: string };
 }
 
-/** PostGIS 自己的几个扩展,和建在它上面的 pgrouting */
-const POSTGIS_FAMILY = /^(postgis|address_standardizer|pgrouting)/;
+/** 装 PostGIS 和 pgRouting 的两个 apt 包提供的扩展 */
+const POSTGIS_FAMILY = new Set([
+  "postgis", "postgis_raster", "postgis_sfcgal", "postgis_topology", "postgis_tiger_geocoder",
+  "address_standardizer", "address_standardizer_data_us", "pgrouting",
+]);
 
 /**
  * 沙箱镜像选择:alpine 镜像只带 contrib 扩展,装不了 pgvector——含 vector 列的
@@ -137,7 +140,7 @@ const POSTGIS_FAMILY = /^(postgis|address_standardizer|pgrouting)/;
 export function sandboxImage(manifest: Manifest, major: number): SandboxImage {
   const names = (manifest.database.extensions ?? []).map((e) => e.name);
   const pgvectorImage = `pgvector/pgvector:pg${major}`;
-  if (names.some((name) => POSTGIS_FAMILY.test(name))) {
+  if (names.some((name) => POSTGIS_FAMILY.has(name))) {
     return {
       name: `backupdrill-sandbox:pg${major}-postgis`,
       build: {
@@ -313,9 +316,14 @@ async function ensureImage({ name: image, build }: SandboxImage): Promise<void> 
   // 构建带 --pull:基础镜像出了新小版本就跟着重建,没变时全走缓存,和 pull 只比一次清单一样快。
   // Dockerfile 从 stdin 给(没有构建上下文,不会把用户目录里的文件发给 Docker)
   // --force-rm:没有 buildx 的 Docker 用老构建器,构建失败会留下停掉的中间容器,每次演练攒一个
+  // --load:用户选了 docker-container 这类 buildx 构建器时,不加它构建成功也不会出现在本地镜像里。
+  // 老构建器不认 --load,没装 buildx 才用它
+  const buildx = build !== undefined && (await execFileAsync("docker", ["buildx", "version"]).then(() => true, () => false));
+  throwIfInterrupted();
+  const buildCommand = buildx ? ["buildx", "build", "--load"] : ["build", "--force-rm"];
   const pull = spawn(
     "docker",
-    build ? ["build", "--quiet", "--pull", "--force-rm", "--tag", image, "-"] : ["pull", "--quiet", image],
+    build ? [...buildCommand, "--quiet", "--pull", "--tag", image, "-"] : ["pull", "--quiet", image],
     { stdio: [build ? "pipe" : "ignore", "ignore", "pipe"] }
   );
   // docker 没起来或提前退出时写 stdin 会报 EPIPE;失败原因由下面的 error / exit 给出

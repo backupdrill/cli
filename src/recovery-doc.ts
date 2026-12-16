@@ -6,7 +6,7 @@
 //    就不给凭据留入口;测试钉住内容与 manifest 一致。
 //  - 诚实边界:未覆盖项(Auth/秘密值/Edge Functions/平台配置)必须写明,
 //    不把部分恢复表述成完整项目恢复(PRD §2.2 禁用表述)。
-import type { Manifest } from "./manifest.js";
+import { extensionsInInstallOrder, type Manifest } from "./manifest.js";
 import type { Catalog, IncrementalManifest } from "./incr/format.js";
 import { reconcileSql } from "./incr/replay.js";
 import { recoveryGrantsSql } from "./grants.js";
@@ -475,7 +475,7 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext | Download
   // 清单这类和 dump 放在一起的文件:按 dump 所在目录拼;dump 在桶根时就在桶根(Storage 路径另按上面 CLI 的算法)
   const dumpDir = manifest.dump.key.includes("/") ? manifest.dump.key.slice(0, manifest.dump.key.lastIndexOf("/") + 1) : "";
   const db = manifest.database;
-  const extensions = db.extensions ?? [];
+  const extensions = extensionsInInstallOrder(db.extensions ?? []);
   // Google Drive 备份只有数据库:manifest 里即使带了 Storage 段,Drive 版也一律按没有 Storage 写,不自相矛盾
   const storage = source.kind === "drive" ? null : manifest.storage;
   // 授权 SQL 里有取自源库的 schema 和对象名,可能带反引号:围栏比 SQL 里最长的一串反引号还长,名字关不掉它
