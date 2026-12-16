@@ -355,7 +355,7 @@ async function ensureImage({ name: image, build }: SandboxImage): Promise<void> 
     outcome === "timeout"
       ? `docker ${verb} timed out after ${Math.round(IMAGE_REFRESH_TIMEOUT_MS / 1000)}s`
       : stderr.split("\n").map((line) => line.trim()).filter(Boolean).at(build ? -1 : 0) ?? `docker ${verb} failed`;
-  // 托管 worker 靠 "could not pull" / "docker" 认出这是演练环境的问题,不是备份恢复不了(schema-trial.ts):改措辞两边一起改
+  // 托管 worker 按这句的开头和镜像名认出是演练环境的问题,不是备份恢复不了(worker/src/drill-errors.ts):改措辞或镜像名两边一起改
   if (!present) throw new Error(`could not ${verb} ${build ? "Docker image " : ""}${image}: ${reason}`);
   log.warn(`Could not refresh ${image}; using the local copy (${reason})`);
 }
