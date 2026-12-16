@@ -15,6 +15,7 @@ import {
   sandboxDataVolumeTarget,
   sandboxImage,
 } from "../dist/drill.js";
+import { localPgRestoreMajor, sandboxMajorFor } from "../dist/pgbin.js";
 
 const x = promisify(execFile);
 const pgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
@@ -373,13 +374,15 @@ test(
       { name: "pg_cron", version: "1.6.4", schema: "pg_catalog" },
       { name: "supabase_vault", version: "0.3.1", schema: "vault" },
     ];
-    const { name: image, build } = sandboxImage({ database: { extensions } }, 17);
+    const { build } = sandboxImage({ database: { extensions } }, 17);
+    // 沙箱的主版本跟着本机 pg_restore 走(18+ 就不是 17)
+    const { name: image } = sandboxImage({ database: { extensions } }, sandboxMajorFor(17, await localPgRestoreMajor()));
     // 源库用自己的标签:用演练那个标签的话,演练的构建命令坏了也会退回这一份,测不出来
     const sourceImage = "backupdrill-test:pg17-postgis";
-    const building = x("docker", ["build", "--quiet", "--tag", sourceImage, "-"]);
+    const buildCommand = (await available("docker", ["buildx", "version"])) ? ["buildx", "build", "--load"] : ["build"];
+    const building = x("docker", [...buildCommand, "--quiet", "--tag", sourceImage, "-"]);
     building.child.stdin.end(build.dockerfile);
     await building;
-    await x("docker", ["rmi", "-f", image]);
     const { stdout: idOut } = await x("docker", [
       "run", "-d", "--rm", "-e", "POSTGRES_PASSWORD=seed", "-p", "127.0.0.1:0:5432", sourceImage,
     ]);
@@ -434,19 +437,15 @@ test(
           /^installed 3\/5; sandbox image cannot install: pg_cron, supabase_vault/
         );
       };
-      // 本地没有镜像:演练自己构建
-      assertPassed(await drillDump(dumpPath, manifest, "postgis"));
-      await x("docker", ["image", "inspect", image]);
-
-      // 构建失败(断网、apt 源出错):本地有上次构建的就用它,没有就说明原因。假的 docker 只拦构建和镜像检查
+      // 假的 docker 只拦构建和镜像检查,其余交给真的。镜像标签和真演练共用,测试不删它:"本地没有"靠假的检查结果
       const bin = mkdtempSync(join(tmpdir(), "bd-fake-docker-"));
       const path = process.env.PATH;
       const realDocker = (await x("sh", ["-c", "command -v docker"])).stdout.trim();
-      const failBuilds = (imagePresent) => {
+      const fakeDocker = ({ imagePresent, buildWorks }) => {
         writeFileSync(join(bin, "docker"), [
           "#!/bin/sh",
           'case "$1 $2" in',
-          '  "build "*|"buildx build") cat > /dev/null; echo "DEPRECATED: legacy builder" >&2; echo "E: Unable to fetch some archives" >&2; exit 1 ;;',
+          ...(buildWorks ? [] : ['  "build "*|"buildx build") cat > /dev/null; echo "DEPRECATED: legacy builder" >&2; echo "E: Unable to fetch some archives" >&2; exit 1 ;;']),
           ...(imagePresent ? [] : ['  "image inspect") exit 1 ;;']),
           "esac",
           `exec "${realDocker}" "$@"`,
@@ -454,9 +453,13 @@ test(
       };
       try {
         process.env.PATH = `${bin}:${path}`;
-        failBuilds(true);
+        // 本地没有镜像:演练自己构建(这时构建失败会直接抛错,不会退回旧镜像)
+        fakeDocker({ imagePresent: false, buildWorks: true });
+        assertPassed(await drillDump(dumpPath, manifest, "postgis"));
+        // 构建失败(断网、apt 源出错):本地有上次构建的就用它,没有就说明原因
+        fakeDocker({ imagePresent: true, buildWorks: false });
         assertPassed(await drillDump(dumpPath, manifest, "postgis-cached"));
-        failBuilds(false);
+        fakeDocker({ imagePresent: false, buildWorks: false });
         await assert.rejects(drillDump(dumpPath, manifest, "postgis-unbuilt"), {
           message: `could not build ${image}: E: Unable to fetch some archives`,
         });

@@ -318,7 +318,7 @@ async function ensureImage({ name: image, build }: SandboxImage): Promise<void> 
   // --force-rm:没有 buildx 的 Docker 用老构建器,构建失败会留下停掉的中间容器,每次演练攒一个
   // --load:用户选了 docker-container 这类 buildx 构建器时,不加它构建成功也不会出现在本地镜像里。
   // 老构建器不认 --load,没装 buildx 才用它
-  const buildx = build !== undefined && (await execFileAsync("docker", ["buildx", "version"]).then(() => true, () => false));
+  const buildx = build !== undefined && (await execFileAsync("docker", ["buildx", "version"], { timeout: 5_000 }).then(() => true, () => false));
   throwIfInterrupted();
   const buildCommand = buildx ? ["buildx", "build", "--load"] : ["build", "--force-rm"];
   const pull = spawn(
