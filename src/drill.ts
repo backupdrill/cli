@@ -114,15 +114,42 @@ interface Ephemeral {
   forgetInterruptCleanup: () => void;
 }
 
+/** 演练沙箱用的镜像 */
+export interface SandboxImage {
+  name: string;
+  /** 没有现成镜像时在本机构建:Dockerfile 的内容和它的基础镜像 */
+  build?: { dockerfile: string; base: string };
+}
+
+/** PostGIS 自己的几个扩展,和建在它上面的 pgrouting */
+const POSTGIS_FAMILY = /^(postgis|address_standardizer|pgrouting)/;
+
 /**
  * 沙箱镜像选择:alpine 镜像只带 contrib 扩展,装不了 pgvector——含 vector 列的
  * 备份在裸镜像里恢复必然硬崩("type vector does not exist")。manifest 记录了
  * vector 时换用 pgvector 官方镜像(同 major),其余维持轻量 alpine。major 由调用方给出
  * (sandboxMajorFor:源库与本机 pg_restore 取大者),不一定等于源库版本。
+ *
+ * PostGIS 同理(2026-12-16,真实用户:有 extensions.geometry 列的表建不出来,好备份被判演练失败)。
+ * postgis/postgis 官方镜像没有 arm64、也不带 pgvector,而两个扩展同时用很常见,所以在 pgvector 镜像上
+ * 用 PostgreSQL 官方 apt 源(镜像里已经配好)装一份,一个镜像覆盖两种情况。
  */
-function sandboxImage(manifest: Manifest, major: number): string {
-  const hasVector = (manifest.database.extensions ?? []).some((e) => e.name === "vector");
-  return hasVector ? `pgvector/pgvector:pg${major}` : `postgres:${major}-alpine`;
+export function sandboxImage(manifest: Manifest, major: number): SandboxImage {
+  const names = (manifest.database.extensions ?? []).map((e) => e.name);
+  const pgvectorImage = `pgvector/pgvector:pg${major}`;
+  if (names.some((name) => POSTGIS_FAMILY.test(name))) {
+    return {
+      name: `backupdrill-sandbox:pg${major}-postgis`,
+      build: {
+        base: pgvectorImage,
+        dockerfile:
+          `FROM ${pgvectorImage}\n` +
+          `RUN apt-get update && apt-get install -y --no-install-recommends ` +
+          `postgresql-${major}-postgis-3 postgresql-${major}-pgrouting && rm -rf /var/lib/apt/lists/*\n`,
+      },
+    };
+  }
+  return { name: names.includes("vector") ? pgvectorImage : `postgres:${major}-alpine` };
 }
 
 /**
@@ -270,19 +297,37 @@ async function killProcessTree(child: ChildProcess): Promise<void> {
   }
 }
 
-async function ensureImage(image: string): Promise<void> {
+async function ensureImage({ name: image, build }: SandboxImage): Promise<void> {
   const present = await execFileAsync("docker", ["image", "inspect", "--format", "{{.Id}}", image]).then(
     () => true,
     () => false
   );
   throwIfInterrupted();
-  log.step(present ? `Checking ${image} for updates…` : `Pulling ${image}…`);
-  const pull = spawn("docker", ["pull", "--quiet", image], { stdio: ["ignore", "ignore", "pipe"] });
+  log.step(
+    present
+      ? `Checking ${image} for updates…`
+      : build
+        ? `Building ${image} from ${build.base} (first time only, takes a minute or two)…`
+        : `Pulling ${image}…`
+  );
+  // 构建带 --pull:基础镜像出了新小版本就跟着重建,没变时全走缓存,和 pull 只比一次清单一样快。
+  // Dockerfile 从 stdin 给(没有构建上下文,不会把用户目录里的文件发给 Docker)
+  // --force-rm:没有 buildx 的 Docker 用老构建器,构建失败会留下停掉的中间容器,每次演练攒一个
+  const pull = spawn(
+    "docker",
+    build ? ["build", "--quiet", "--pull", "--force-rm", "--tag", image, "-"] : ["pull", "--quiet", image],
+    { stdio: [build ? "pipe" : "ignore", "ignore", "pipe"] }
+  );
+  // docker 没起来或提前退出时写 stdin 会报 EPIPE;失败原因由下面的 error / exit 给出
+  pull.stdin?.on("error", () => {});
+  pull.stdin?.end(build?.dockerfile);
   const forget = onInterrupt(() => killProcessTree(pull));
-  // 只留开头一段用来说明失败原因,其余照样读掉,别让吵闹的 docker 把内存撑大
+  // 只留一段用来说明失败原因,其余照样读掉,别让吵闹的 docker 把内存撑大。拉取的原因在第一行;
+  // 构建的在最后一行(前面是构建日志,老构建器第一行还固定是弃用提示)
   let stderr = "";
   pull.stderr?.on("data", (chunk) => {
-    if (stderr.length < 4096) stderr += chunk.toString();
+    if (build) stderr = (stderr + chunk.toString()).slice(-4096);
+    else if (stderr.length < 4096) stderr += chunk.toString();
   });
   let timer: NodeJS.Timeout | undefined;
   const outcome = await new Promise<"ok" | "failed" | "timeout">((resolve) => {
@@ -299,15 +344,17 @@ async function ensureImage(image: string): Promise<void> {
   forget();
   throwIfInterrupted();
   if (outcome === "ok") return;
+  const verb = build ? "build" : "pull";
   const reason =
     outcome === "timeout"
-      ? `docker pull timed out after ${Math.round(IMAGE_REFRESH_TIMEOUT_MS / 1000)}s`
-      : stderr.split("\n").map((line) => line.trim()).find(Boolean) ?? "docker pull failed";
-  if (!present) throw new Error(`could not pull ${image}: ${reason}`);
+      ? `docker ${verb} timed out after ${Math.round(IMAGE_REFRESH_TIMEOUT_MS / 1000)}s`
+      : stderr.split("\n").map((line) => line.trim()).filter(Boolean).at(build ? -1 : 0) ?? `docker ${verb} failed`;
+  if (!present) throw new Error(`could not ${verb} ${image}: ${reason}`);
   log.warn(`Could not refresh ${image}; using the local copy (${reason})`);
 }
 
-async function startEphemeralPostgres(image: string, major: number, resourceName?: string): Promise<Ephemeral> {
+async function startEphemeralPostgres(sandbox: SandboxImage, major: number, resourceName?: string): Promise<Ephemeral> {
+  const image = sandbox.name;
   const dataVolumeTarget = sandboxDataVolumeTarget(major);
   if (resourceName) {
     const existing = await execFileAsync("docker", ["volume", "ls", "--format", "{{.Name}}", "--filter", `name=^${resourceName}$`], { timeout: 10_000 });
@@ -318,7 +365,7 @@ async function startEphemeralPostgres(image: string, major: number, resourceName
   log.step(`Starting ephemeral ${image}…`);
   const resources = await dockerResources();
   const tuning = sandboxTuning(resources.memoryBytes, resources.cpus);
-  await ensureImage(image);
+  await ensureImage(sandbox);
   // 名字先定好:Ctrl+C 可能落在 docker run 还没返回 ID 的时候,按名字才删得掉
   const name = resourceName ?? `backupdrill-drill-${randomBytes(6).toString("hex")}`;
   // 沙箱里是恢复出来的生产数据。端口只绑 127.0.0.1,但同机的其他系统账号照样连得上,
@@ -1198,8 +1245,8 @@ export async function drillDump(
       // MISSING_EXTENSION_ERROR,2026-11-24 的告警就被误指成了 supabase_vault
       if (error instanceof PreDataRestoreError && error.sandboxTooOld) {
         throw new Error(
-          `restore failed: the drill sandbox (${image}) rejected "SET (pg_attver=…)". The sandbox needs the ` +
-            `November 2026 PostgreSQL security fix. Run "docker pull ${image}" and rerun the drill. Older pg_dump ` +
+          `restore failed: the drill sandbox (${image.name}) rejected "SET (pg_attver=…)". The sandbox needs the ` +
+            `November 2026 PostgreSQL security fix. Run "docker pull ${image.build?.base ?? image.name}" and rerun the drill. Older pg_dump ` +
             `versions can write this line when the source already has the fix. Use the latest minor version of ` +
             `pg_dump for new backups. All errors: ${message}`
         );

@@ -13,6 +13,7 @@ import {
   postDataResult,
   sampleStorageFiles,
   sandboxDataVolumeTarget,
+  sandboxImage,
 } from "../dist/drill.js";
 
 const x = promisify(execFile);
@@ -337,6 +338,96 @@ test(
     const ext = report.checks.find((c) => c.name === "sandbox extensions");
     assert.ok(ext?.pass, "extension pre-install must be reported");
     assert.match(ext.detail, /vector/);
+  }
+);
+
+test("sandbox image: PostGIS and pgvector pick an image that has them", () => {
+  const imageFor = (...names) =>
+    sandboxImage({ database: { extensions: names.map((name) => ({ name, version: "1", schema: "extensions" })) } }, 17);
+  assert.deepEqual(imageFor("pg_net", "supabase_vault"), { name: "postgres:17-alpine" });
+  assert.deepEqual(imageFor("vector"), { name: "pgvector/pgvector:pg17" });
+  for (const names of [["postgis"], ["vector", "postgis"], ["postgis_topology"], ["pgrouting"]]) {
+    const image = imageFor(...names);
+    assert.equal(image.name, "backupdrill-sandbox:pg17-postgis", names.join("+"));
+    assert.match(image.build.dockerfile, /^FROM pgvector\/pgvector:pg17\n/);
+    assert.match(image.build.dockerfile, /postgresql-17-postgis-3/);
+  }
+  // 旧 manifest 没有 extensions 字段
+  assert.deepEqual(sandboxImage({ database: {} }, 15), { name: "postgres:15-alpine" });
+});
+
+test(
+  "drill: restores a backup with PostGIS columns next to pgvector and extensions the sandbox lacks",
+  { skip: canRun ? false : "requires Docker + pg_dump" },
+  async () => {
+    // 2026-12-16 真实用户:public 表有 extensions.geometry(MultiPolygon,4326) 列,沙箱没有 PostGIS,
+    // 建表报 type "extensions.geometry" does not exist,好备份被判演练失败。
+    const extensions = [
+      { name: "postgis", version: "3.3.7", schema: "extensions" },
+      { name: "vector", version: "0.8.0", schema: "extensions" },
+      // 镜像里仍然装不上的:不能因为它们挡住演练
+      { name: "pg_cron", version: "1.6.4", schema: "pg_catalog" },
+      { name: "supabase_vault", version: "0.3.1", schema: "vault" },
+    ];
+    const { name: image, build } = sandboxImage({ database: { extensions } }, 17);
+    const building = x("docker", ["build", "--quiet", "--tag", image, "-"]);
+    building.child.stdin.end(build.dockerfile);
+    await building;
+    const { stdout: idOut } = await x("docker", [
+      "run", "-d", "--rm", "-e", "POSTGRES_PASSWORD=seed", "-p", "127.0.0.1:0:5432", image,
+    ]);
+    const id = idOut.trim();
+    const dumpPath = join(tmpdir(), `bd-test-postgis-${id.slice(0, 8)}.pgcustom`);
+    try {
+      let sha, bytes;
+      try {
+        const { stdout: portOut } = await x("docker", ["port", id, "5432/tcp"]);
+        const port = portOut.trim().split("\n")[0].split(":").pop().trim();
+        for (let i = 0; i < 60; i++) {
+          try {
+            await x("docker", ["exec", id, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-q"]);
+            break;
+          } catch {
+            await new Promise((r) => setTimeout(r, 500));
+          }
+        }
+        await x("docker", [
+          "exec", id, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c",
+          "create schema extensions; create extension postgis schema extensions; create extension vector schema extensions; " +
+          "create table regions(code text primary key, geom extensions.geometry(MultiPolygon,4326) not null, embedding extensions.vector(3)); " +
+          "insert into regions select 'r' || g, extensions.st_multi(extensions.st_makeenvelope(g, 0, g + 1, 1, 4326)), '[1,2,3]' from generate_series(1, 50) g; " +
+          "create index regions_geom_idx on regions using gist (geom); " +
+          "create view region_areas as select code, extensions.st_area(geom) as area from regions; " +
+          "alter table regions enable row level security; create policy read_all on regions for select using (extensions.st_isvalid(geom));",
+        ]);
+        await x(pgDump, [
+          "--format=custom", "--no-owner", "--no-privileges", "--schema=public",
+          "--dbname", `postgresql://postgres:seed@127.0.0.1:${port}/postgres`, "-f", dumpPath,
+        ]);
+        const buf = readFileSync(dumpPath);
+        bytes = buf.length;
+        sha = createHash("sha256").update(buf).digest("hex");
+      } finally {
+        await x("docker", ["rm", "-f", "-v", id]).catch(() => {});
+      }
+      const report = await drillDump(dumpPath, {
+        tool: "backupdrill-cli", toolVersion: "test", createdAt: "2026-12-16T00:00:00.000Z", projectName: "test",
+        database: {
+          serverVersion: "17.6", pgDumpVersion: "test", schemas: ["public"], tableCount: 1, estimatedRowTotal: 50,
+          tables: [{ schema: "public", name: "regions", estimatedRows: 50 }], extensions,
+        },
+        dump: { key: "seed/dump.pgcustom", format: "custom", bytes, sha256: sha },
+        storage: null,
+      }, "postgis");
+      assert.equal(report.pass, true, JSON.stringify(report.checks.filter((c) => !c.pass)));
+      assert.equal(report.restoredRowTotal, 50);
+      assert.match(
+        report.checks.find((c) => c.name === "sandbox extensions").detail,
+        /^installed 2\/4; sandbox image cannot install: pg_cron, supabase_vault/
+      );
+    } finally {
+      rmSync(dumpPath, { force: true });
+    }
   }
 );
 
