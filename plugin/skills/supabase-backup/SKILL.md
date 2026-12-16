@@ -99,7 +99,7 @@ report="$(mktemp "${TMPDIR:-/tmp}/backupdrill-backup.XXXXXX")" || exit 1; echo "
   npx -y backupdrill@2.18.3 drill )
 ```
 
-- It reads the latest snapshot from the bucket, restores it into a throwaway Postgres container, runs its checks and removes the container. It doesn't connect to the Supabase project. Before starting Postgres, `drill` checks Docker Hub and downloads any missing image layers. If the pull fails and a local image is available, `drill` uses it.
+- It reads the latest snapshot from the bucket, restores it into a throwaway Postgres container, runs its checks and removes the container. It doesn't connect to the Supabase project. Before starting Postgres, `drill` checks Docker Hub and downloads any missing image layers. For databases with PostGIS or pgRouting, it builds the image locally, which also needs PostgreSQL's apt repository and takes a minute or two the first time. If the pull or build fails and a local image is available, `drill` uses it.
 - `--snapshot <timestamp>` picks an older snapshot. `--verify-all-files` checksums every Storage file instead of a sample.
 - `--check-cmd "<command>"` runs the user's own test against the restored copy, with its connection string in `BACKUPDRILL_SANDBOX_URL`. It connects as a superuser, so it can check data and business rules but not row-level security.
 - stdout ends with `{"ok":...,"report":{...}}`. Go through the check lines. If the drill fails, quote the failing check as printed and don't guess at a cause it doesn't state.

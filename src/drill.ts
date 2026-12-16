@@ -357,7 +357,8 @@ async function ensureImage({ name: image, build }: SandboxImage): Promise<void> 
     outcome === "timeout"
       ? `docker ${verb} timed out after ${Math.round(IMAGE_REFRESH_TIMEOUT_MS / 1000)}s`
       : stderr.split("\n").map((line) => line.trim()).filter(Boolean).at(build ? -1 : 0) ?? `docker ${verb} failed`;
-  if (!present) throw new Error(`could not ${verb} ${image}: ${reason}`);
+  // 托管 worker 靠 "could not pull" / "docker" 认出这是演练环境的问题,不是备份恢复不了(schema-trial.ts):改措辞两边一起改
+  if (!present) throw new Error(`could not ${verb} ${build ? "Docker image " : ""}${image}: ${reason}`);
   log.warn(`Could not refresh ${image}; using the local copy (${reason})`);
 }
 
@@ -1254,7 +1255,11 @@ export async function drillDump(
       if (error instanceof PreDataRestoreError && error.sandboxTooOld) {
         throw new Error(
           `restore failed: the drill sandbox (${image.name}) rejected "SET (pg_attver=…)". The sandbox needs the ` +
-            `November 2026 PostgreSQL security fix. Run "docker pull ${image.build?.base ?? image.name}" and rerun the drill. Older pg_dump ` +
+            `November 2026 PostgreSQL security fix. ` +
+            (image.build
+              ? `Every drill tries to rebuild this image from ${image.build.base}; if it printed a "Could not refresh" warning, fix that and rerun the drill. `
+              : `Run "docker pull ${image.name}" and rerun the drill. `) +
+            `Older pg_dump ` +
             `versions can write this line when the source already has the fix. Use the latest minor version of ` +
             `pg_dump for new backups. All errors: ${message}`
         );

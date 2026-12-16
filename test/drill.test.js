@@ -362,7 +362,7 @@ test("sandbox image: PostGIS and pgvector pick an image that has them", () => {
 test(
   "drill: restores a backup with PostGIS columns next to pgvector and extensions the sandbox lacks",
   { skip: canRun ? false : "requires Docker + pg_dump" },
-  async () => {
+  async (t) => {
     // 2026-12-16 真实用户:public 表有 extensions.geometry(MultiPolygon,4326) 列,沙箱没有 PostGIS,
     // 建表报 type "extensions.geometry" does not exist,好备份被判演练失败。
     // pgrouting 排在它依赖的 postgis 前面、又在别的 schema:先装它会把 postgis 带进 public,geometry 就解析不到
@@ -445,7 +445,7 @@ test(
         writeFileSync(join(bin, "docker"), [
           "#!/bin/sh",
           'case "$1 $2" in',
-          ...(buildWorks ? [] : ['  "build "*|"buildx build") cat > /dev/null; echo "DEPRECATED: legacy builder" >&2; echo "E: Unable to fetch some archives" >&2; exit 1 ;;']),
+          ...(buildWorks ? [] : ['  "build "*|"buildx build") cat > /dev/null; echo "DEPRECATED: legacy builder" >&2; touch "$0.build-tried"; echo "E: Unable to fetch some archives" >&2; exit 1 ;;']),
           ...(imagePresent ? [] : ['  "image inspect") exit 1 ;;']),
           "esac",
           `exec "${realDocker}" "$@"`,
@@ -458,10 +458,15 @@ test(
         assertPassed(await drillDump(dumpPath, manifest, "postgis"));
         // 构建失败(断网、apt 源出错):本地有上次构建的就用它,没有就说明原因
         fakeDocker({ imagePresent: true, buildWorks: false });
+        const warnings = t.mock.method(console, "error", () => {});
         assertPassed(await drillDump(dumpPath, manifest, "postgis-cached"));
+        const printed = warnings.mock.calls.map((call) => call.arguments.join(" ")).join("\n");
+        warnings.mock.restore();
+        assert.ok(existsSync(join(bin, "docker.build-tried")), "the drill tried to refresh the local image");
+        assert.ok(printed.includes(`Could not refresh ${image}; using the local copy (E: Unable to fetch some archives)`), printed);
         fakeDocker({ imagePresent: false, buildWorks: false });
         await assert.rejects(drillDump(dumpPath, manifest, "postgis-unbuilt"), {
-          message: `could not build ${image}: E: Unable to fetch some archives`,
+          message: `could not build Docker image ${image}: E: Unable to fetch some archives`,
         });
       } finally {
         process.env.PATH = path;
