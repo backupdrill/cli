@@ -39,6 +39,16 @@ const ctx = {
   projectName: "demo",
 };
 
+test("手册里 postgis 先于 pgrouting 安装:反过来 CASCADE 会把 postgis 装进 pgrouting 的 schema", () => {
+  const extensions = [
+    { name: "pgrouting", version: "3.4.1", schema: "public" },
+    { name: "postgis", version: "3.3.7", schema: "extensions" },
+  ];
+  const doc = renderRecoveryDoc({ ...manifest, database: { ...manifest.database, extensions } }, ctx);
+  const postgis = doc.indexOf('create extension if not exists "postgis" schema "extensions"');
+  assert.ok(postgis > 0 && postgis < doc.indexOf('create extension if not exists "pgrouting" schema "public"'));
+});
+
 test("手册与 manifest 一致:对象键、校验和、扩展、快照坐标全部出现", () => {
   const doc = renderRecoveryDoc(manifest, ctx);
   assert.ok(doc.includes(manifest.dump.key), "dump 对象键");

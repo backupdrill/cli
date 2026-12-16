@@ -20,7 +20,7 @@ import {
 } from "../auth-restore.js";
 import { MAX_COPY_HEADER, parseCopyHeader, parseCreateSchemas, parseForeignKeys, unquoteIdent } from "../dump-sql.js";
 import { onInterrupt, stopOnInterrupt, throwIfInterrupted } from "../interrupt.js";
-import type { ExtensionInfo } from "../manifest.js";
+import { extensionsInInstallOrder, type ExtensionInfo } from "../manifest.js";
 import { isDeferrableForeignKey, notValidStatement, tableKey, type OrphanedForeignKey } from "../orphaned-foreign-keys.js";
 import {
   assertNoHostOverride,
@@ -1092,7 +1092,7 @@ END $bd$;
         // 扩展和今天的全量恢复一样装默认版本;装不上就失败(真实目标上用户能在控制台开,装了一半的副本才要人工收拾)。
         // 装在恢复事务里:失败时随事务一起回滚,重跑时目标是干净的
         await step("installing extensions on the target", async () => {
-          for (const { name, schema } of database.extensions) {
+          for (const { name, schema } of extensionsInInstallOrder(database.extensions)) {
             await send(`DO ${literal(`BEGIN
               EXECUTE pg_catalog.format('CREATE SCHEMA IF NOT EXISTS %I', ${literal(schema)});
               EXECUTE pg_catalog.format('CREATE EXTENSION IF NOT EXISTS %I SCHEMA %I CASCADE', ${literal(name)}, ${literal(schema)});
@@ -1122,7 +1122,7 @@ END $bd$;
       }
       if (!real) await step("preparing the drill sandbox", async () => {
         if (database.extensions.length) {
-          for (const { name, schema, version } of database.extensions) {
+          for (const { name, schema, version } of extensionsInInstallOrder(database.extensions)) {
             // 扩展各用一个子事务,装不上时外层回放仍可继续。标识符由服务端引用,manifest 里的值只作为字面量传入。
             // 先按源库记的版本装;沙箱没有这个版本时退回默认版本(全量演练也是按名字装默认版本)
             const exact = version === undefined ? "" : `

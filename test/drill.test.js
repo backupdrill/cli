@@ -13,7 +13,9 @@ import {
   postDataResult,
   sampleStorageFiles,
   sandboxDataVolumeTarget,
+  sandboxImage,
 } from "../dist/drill.js";
+import { localPgRestoreMajor, sandboxMajorFor } from "../dist/pgbin.js";
 
 const x = promisify(execFile);
 const pgDump = process.env.BACKUPDRILL_PG_DUMP || "pg_dump";
@@ -337,6 +339,150 @@ test(
     const ext = report.checks.find((c) => c.name === "sandbox extensions");
     assert.ok(ext?.pass, "extension pre-install must be reported");
     assert.match(ext.detail, /vector/);
+  }
+);
+
+test("sandbox image: PostGIS and pgvector pick an image that has them", () => {
+  const imageFor = (...names) =>
+    sandboxImage({ database: { extensions: names.map((name) => ({ name, version: "1", schema: "extensions" })) } }, 17);
+  assert.deepEqual(imageFor("pg_net", "supabase_vault"), { name: "postgres:17-alpine" });
+  assert.deepEqual(imageFor("vector"), { name: "pgvector/pgvector:pg17" });
+  // 名字像但不是 PostGIS 的,不为它多构建一个镜像
+  assert.deepEqual(imageFor("postgis_custom"), { name: "postgres:17-alpine" });
+  for (const names of [["postgis"], ["vector", "postgis"], ["postgis_topology"], ["pgrouting"]]) {
+    const image = imageFor(...names);
+    assert.equal(image.name, "backupdrill-sandbox:pg17-postgis", names.join("+"));
+    assert.match(image.build.dockerfile, /^FROM pgvector\/pgvector:pg17\n/);
+    assert.match(image.build.dockerfile, /postgresql-17-postgis-3/);
+  }
+  // 旧 manifest 没有 extensions 字段
+  assert.deepEqual(sandboxImage({ database: {} }, 15), { name: "postgres:15-alpine" });
+});
+
+test(
+  "drill: restores a backup with PostGIS columns next to pgvector and extensions the sandbox lacks",
+  { skip: canRun ? false : "requires Docker + pg_dump" },
+  async (t) => {
+    // 2026-12-16 真实用户:public 表有 extensions.geometry(MultiPolygon,4326) 列,沙箱没有 PostGIS,
+    // 建表报 type "extensions.geometry" does not exist,好备份被判演练失败。
+    // pgrouting 排在它依赖的 postgis 前面、又在别的 schema:先装它会把 postgis 带进 public,geometry 就解析不到
+    const extensions = [
+      { name: "pgrouting", version: "3.4.1", schema: "public" },
+      { name: "postgis", version: "3.3.7", schema: "extensions" },
+      { name: "vector", version: "0.8.0", schema: "extensions" },
+      // 镜像里仍然装不上的:不能因为它们挡住演练
+      { name: "pg_cron", version: "1.6.4", schema: "pg_catalog" },
+      { name: "supabase_vault", version: "0.3.1", schema: "vault" },
+    ];
+    const { build } = sandboxImage({ database: { extensions } }, 17);
+    // 沙箱的主版本跟着本机 pg_restore 走(18+ 就不是 17)
+    const { name: image } = sandboxImage({ database: { extensions } }, sandboxMajorFor(17, await localPgRestoreMajor()));
+    // 源库用自己的标签:用演练那个标签的话,演练的构建命令坏了也会退回这一份,测不出来
+    const sourceImage = "backupdrill-test:pg17-postgis";
+    const { BUILDX_BUILDER: _selectedBuilder, ...buildEnv } = process.env;
+    const building = x("docker", ["build", "--force-rm", "--quiet", "--tag", sourceImage, "-"], { env: buildEnv });
+    building.child.stdin.end(build.dockerfile);
+    await building;
+    const { stdout: idOut } = await x("docker", [
+      "run", "-d", "--rm", "-e", "POSTGRES_PASSWORD=seed", "-p", "127.0.0.1:0:5432", sourceImage,
+    ]);
+    const id = idOut.trim();
+    const dumpPath = join(tmpdir(), `bd-test-postgis-${id.slice(0, 8)}.pgcustom`);
+    try {
+      let sha, bytes;
+      try {
+        const { stdout: portOut } = await x("docker", ["port", id, "5432/tcp"]);
+        const port = portOut.trim().split("\n")[0].split(":").pop().trim();
+        for (let i = 0; i < 60; i++) {
+          try {
+            await x("docker", ["exec", id, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-q"]);
+            break;
+          } catch {
+            await new Promise((r) => setTimeout(r, 500));
+          }
+        }
+        await x("docker", [
+          "exec", id, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1", "-c",
+          "create schema extensions; create extension postgis schema extensions; create extension vector schema extensions; create extension pgrouting; " +
+          "create table regions(code text primary key, geom extensions.geometry(MultiPolygon,4326) not null, embedding extensions.vector(3)); " +
+          "insert into regions select 'r' || g, extensions.st_multi(extensions.st_makeenvelope(g, 0, g + 1, 1, 4326)), '[1,2,3]' from generate_series(1, 50) g; " +
+          "create index regions_geom_idx on regions using gist (geom); " +
+          "create view region_areas as select code, extensions.st_area(geom) as area from regions; " +
+          "alter table regions enable row level security; create policy read_all on regions for select using (extensions.st_isvalid(geom));",
+        ]);
+        await x(pgDump, [
+          "--format=custom", "--no-owner", "--no-privileges", "--schema=public",
+          "--dbname", `postgresql://postgres:seed@127.0.0.1:${port}/postgres`, "-f", dumpPath,
+        ]);
+        const buf = readFileSync(dumpPath);
+        bytes = buf.length;
+        sha = createHash("sha256").update(buf).digest("hex");
+      } finally {
+        await x("docker", ["rm", "-f", "-v", id]).catch(() => {});
+      }
+      const manifest = {
+        tool: "backupdrill-cli", toolVersion: "test", createdAt: "2026-12-16T00:00:00.000Z", projectName: "test",
+        database: {
+          serverVersion: "17.6", pgDumpVersion: "test", schemas: ["public"], tableCount: 1, estimatedRowTotal: 50,
+          tables: [{ schema: "public", name: "regions", estimatedRows: 50 }], extensions,
+        },
+        dump: { key: "seed/dump.pgcustom", format: "custom", bytes, sha256: sha },
+        storage: null,
+      };
+      const assertPassed = (report) => {
+        assert.equal(report.pass, true, JSON.stringify(report.checks.filter((c) => !c.pass)));
+        assert.equal(report.restoredRowTotal, 50);
+        assert.match(
+          report.checks.find((c) => c.name === "sandbox extensions").detail,
+          /^installed 3\/5; sandbox image cannot install: pg_cron, supabase_vault/
+        );
+      };
+      // 假的 docker 只拦构建和镜像检查,其余交给真的。镜像标签和真演练共用,测试不删它:"本地没有"靠假的检查结果
+      const bin = mkdtempSync(join(tmpdir(), "bd-fake-docker-"));
+      const path = process.env.PATH;
+      const realDocker = (await x("sh", ["-c", "command -v docker"])).stdout.trim();
+      const fakeDocker = ({ imagePresent, buildWorks }) => {
+        writeFileSync(join(bin, "docker"), [
+          "#!/bin/sh",
+          'case "$1 $2" in',
+          ...(buildWorks ? [] : ['  "build "*) cat > /dev/null; echo "DEPRECATED: legacy builder" >&2; touch "$0.build-tried"; echo "E: Unable to fetch some archives" >&2; exit 1 ;;']),
+          ...(imagePresent ? [] : ['  "image inspect") exit 1 ;;']),
+          "esac",
+          `exec "${realDocker}" "$@"`,
+        ].join("\n"), { mode: 0o755 });
+      };
+      try {
+        process.env.PATH = `${bin}:${path}`;
+        // 本地没有镜像:演练自己构建(这时构建失败会直接抛错,不会退回旧镜像)
+        // 用户给别的项目选了另一个构建器,也要用本机 Docker 自带的来构建
+        fakeDocker({ imagePresent: false, buildWorks: true });
+        const selectedBuilder = process.env.BUILDX_BUILDER;
+        process.env.BUILDX_BUILDER = "bd-test-no-such-builder";
+        try {
+          assertPassed(await drillDump(dumpPath, manifest, "postgis"));
+        } finally {
+          if (selectedBuilder === undefined) delete process.env.BUILDX_BUILDER;
+          else process.env.BUILDX_BUILDER = selectedBuilder;
+        }
+        // 构建失败(断网、apt 源出错):本地有上次构建的就用它,没有就说明原因
+        fakeDocker({ imagePresent: true, buildWorks: false });
+        const warnings = t.mock.method(console, "error", () => {});
+        assertPassed(await drillDump(dumpPath, manifest, "postgis-cached"));
+        const printed = warnings.mock.calls.map((call) => call.arguments.join(" ")).join("\n");
+        warnings.mock.restore();
+        assert.ok(existsSync(join(bin, "docker.build-tried")), "the drill tried to refresh the local image");
+        assert.ok(printed.includes(`Could not refresh ${image}; using the local copy (E: Unable to fetch some archives)`), printed);
+        fakeDocker({ imagePresent: false, buildWorks: false });
+        await assert.rejects(drillDump(dumpPath, manifest, "postgis-unbuilt"), {
+          message: `could not build Docker image ${image}: E: Unable to fetch some archives`,
+        });
+      } finally {
+        process.env.PATH = path;
+        rmSync(bin, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dumpPath, { force: true });
+    }
   }
 );
 

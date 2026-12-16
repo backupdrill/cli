@@ -6,7 +6,7 @@
 //    就不给凭据留入口;测试钉住内容与 manifest 一致。
 //  - 诚实边界:未覆盖项(Auth/秘密值/Edge Functions/平台配置)必须写明,
 //    不把部分恢复表述成完整项目恢复(PRD §2.2 禁用表述)。
-import type { Manifest } from "./manifest.js";
+import { extensionsInInstallOrder, type Manifest } from "./manifest.js";
 import type { Catalog, IncrementalManifest } from "./incr/format.js";
 import { reconcileSql } from "./incr/replay.js";
 import { recoveryGrantsSql } from "./grants.js";
@@ -464,6 +464,24 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
   });
 }
 
+/** 围栏比 SQL 里最长的一串反引号还长:SQL 里有取自源库的名字,可能带反引号,名字关不掉它 */
+function sqlFenceFor(...sql: string[]): string {
+  let longestBacktickRun = 2;
+  for (const run of sql.join("\n").matchAll(/`+/g)) longestBacktickRun = Math.max(longestBacktickRun, run[0].length);
+  return "`".repeat(longestBacktickRun + 1);
+}
+
+/** 手动恢复时先装扩展的 SQL;顺序和 CLI 恢复时一致 */
+function installExtensionsSql(extensions: Array<{ name: string; schema: string }>): string {
+  return extensionsInInstallOrder(extensions)
+    .map(
+      (e) =>
+        `create schema if not exists ${quoteSqlIdent(e.schema)};\n` +
+        `create extension if not exists ${quoteSqlIdent(e.name)} schema ${quoteSqlIdent(e.schema)} cascade;`
+    )
+    .join("\n");
+}
+
 /**
  * RECOVERY.md 全文。三种目标(自有桶、Google Drive、托管下载)共用这一份:恢复步骤、注意事项、授权 SQL
  * 完全相同,只有"文件在哪、怎么拿到"和 CLI 命令的来源参数不同。
@@ -478,7 +496,6 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext | Download
   const extensions = db.extensions ?? [];
   // Google Drive 备份只有数据库:manifest 里即使带了 Storage 段,Drive 版也一律按没有 Storage 写,不自相矛盾
   const storage = source.kind === "drive" ? null : manifest.storage;
-  // 授权 SQL 里有取自源库的 schema 和对象名,可能带反引号:围栏比 SQL 里最长的一串反引号还长,名字关不掉它
   const grantsSql = recoveryGrantsSql(db);
   // Storage 访问规则(2.16.0 起):记下来了就在第 6 步给出重建的 SQL,表达式取自源库,同样可能带反引号
   const recordedPolicies = manifest.storagePolicies?.status === "included" ? manifest.storagePolicies : null;
@@ -489,9 +506,6 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext | Download
         return reason ? [`${JSON.stringify(p.name)} ${reason}`] : [];
       })
     : [];
-  let longestBacktickRun = 0;
-  for (const run of `${grantsSql}\n${policiesSql ?? ""}`.matchAll(/`+/g)) longestBacktickRun = Math.max(longestBacktickRun, run[0].length);
-  const sqlFence = "`".repeat(Math.max(3, longestBacktickRun + 1));
   const mb = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
   // 归档格式跟随 dump 工具版本(允许比服务端新):pg_restore 必须 ≥ 两者较大值,
   // 只按服务端版本指引会让 PG17 的 pg_restore 读不了 PG18 pg_dump 写的归档。
@@ -504,15 +518,8 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext | Download
     parseInt(db.serverVersion, 10) || 0
   );
 
-  const extensionSql = extensions.length
-    ? extensions
-        .map(
-          (e) =>
-            `create schema if not exists ${quoteSqlIdent(e.schema)};\n` +
-            `create extension if not exists ${quoteSqlIdent(e.name)} schema ${quoteSqlIdent(e.schema)} cascade;`
-        )
-        .join("\n")
-    : "-- (this snapshot records no extensions)";
+  const extensionSql = extensions.length ? installExtensionsSql(extensions) : "-- (this snapshot records no extensions)";
+  const sqlFence = sqlFenceFor(grantsSql, policiesSql ?? "", extensionSql);
 
   // 文件在哪:清单里怎么称呼一个文件,第 3 步怎么拿到 dump
   const fileRef = (name: string) =>
@@ -825,9 +832,9 @@ policies based on the owner still give your users access.
    and use its **Session Pooler** connection string.
 2. Install the required extensions first (the dump references their types):
 
-\`\`\`sql
+${sqlFence}sql
 ${extensionSql}
-\`\`\`
+${sqlFence}
 
 ${restoreSteps}
 5. Set the grants for \`anon\`, \`authenticated\` and \`service_role\`. The dump
@@ -999,11 +1006,13 @@ export function renderIncrementalRecoveryDoc(
   const checkQueries = keyed.length
     ? "\n\n" + keyed.map((table) => {
         const query = reconcileSql(table);
-        const fence = "`".repeat(Math.max(3, ...[...query.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+        const fence = sqlFenceFor(query);
         return `   Table OID ${table.oid}, ${markdownCode(`${table.schema}.${table.name}`)}:\n\n${fence}sql\n${query};\n${fence}`;
       }).join("\n\n")
     : "\n   The query per table: `select <bucket of t>, count(*), sum(hashtextextended(row(<pk columns>)::text, 1)::numeric), " +
       "sum(hashtextextended(row(<pk columns>)::text, 3)::numeric) from only <table> t group by 1`.";
+  const extensionSql = installExtensionsSql(manifest.database.extensions);
+  const extensionFence = sqlFenceFor(extensionSql);
   const fullTables = manifest.tables.filter((t) => t.mode === "full").length;
   const rowsTables = manifest.tables.length - fullTables;
 
@@ -1079,7 +1088,11 @@ PostgreSQL major version. Every file is listed in a point's \`manifest.json\` wi
 
 \`\`\`bash
 pg_restore -l schema.pgcustom > schema.list            # this point's ${chain.meta.schema.key.replace(/[\r\n]/g, " ")}
-pg_restore --no-owner --no-privileges --section=pre-data -f pre-data.sql schema.pgcustom
+# CREATE SCHEMA goes first, with IF NOT EXISTS: public and the extensions' schemas are already there
+awk '$2 == 2615 && $4 == "SCHEMA"' schema.list > create-schemas.list
+awk '!($2 == 2615 && $4 == "SCHEMA")' schema.list > other-objects.list
+pg_restore --no-owner --no-privileges -L create-schemas.list -f - schema.pgcustom | sed 's/^CREATE SCHEMA /CREATE SCHEMA IF NOT EXISTS /' > pre-data.sql
+pg_restore --no-owner --no-privileges -L other-objects.list --section=pre-data -f - schema.pgcustom >> pre-data.sql
 pg_restore --no-owner --no-privileges --section=post-data -f post-data.sql schema.pgcustom
 gunzip -k *.copy.gz                                     # the full / rows / pk files you downloaded
 \`\`\`
@@ -1093,8 +1106,18 @@ visible to anyone else until then, and \`ROLLBACK\` (or closing \`psql\`) undoes
    \`manifest.json\` must hash to the \`chain.parent.manifestSha256\` written in the
    point after it. Check every point's status file as described above.
 2. **Tables.** \`BEGIN;\`${
+     manifest.database.extensions.length
+       ? ` Install the extensions first (the tables and views use their types and functions):
+
+${extensionFence}sql
+${extensionSql}
+${extensionFence}
+
+  `
+       : ""
+   }${
      authIncluded
-       ? ` First the Auth users, before anything that points at them: write them out
+       ? ` ${manifest.database.extensions.length ? "Then" : "First"} the Auth users, before anything that points at them: write them out
    with \`pg_restore -a -n auth -t users -t identities -f auth.sql auth.dump\` (outside the
    session; ${markdownCode(auth!.dump!.key)}), then \`\\i auth.sql\` and the SQL below, which voids
    password-reset and email-change links sent before the backup:
