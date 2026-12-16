@@ -523,6 +523,20 @@ test("增量点的 RECOVERY.md:新版 CLI 一条命令;旧 CLI / pg_restore 只�
   assert.match(doc, /type `ROLLBACK`, not `COMMIT`/);
   // 不含 Auth 的点不提 auth.dump
   assert.ok(!doc.includes("auth.dump"));
+  assert.ok(!doc.includes("create extension"));
+  // 有扩展的库:先装扩展(postgis 在 pgrouting 前),再放 Auth 用户,最后才是 pre-data
+  const withExtensions = renderIncrementalRecoveryDoc({
+    ...manifest,
+    database: { ...manifest.database, extensions: [
+      { name: "pgrouting", version: "3.4.1", schema: "public" },
+      { name: "postgis", version: "3.3.7", schema: "extensions" },
+    ] },
+    auth: { status: "included", dump: ref("p/demo/2026-01-03T00-00-00-000Z/auth.dump") },
+  }, { snapshot: "2026-01-03T00-00-00-000Z", bucket: "b", prefix: "p", projectName: "demo" });
+  const steps = ["`BEGIN;`", 'create extension if not exists "postgis" schema "extensions" cascade;',
+    'create extension if not exists "pgrouting" schema "public" cascade;', "Then the Auth users", "Then `\\i pre-data.sql`"]
+    .map((text) => withExtensions.indexOf(text));
+  assert.ok(steps.every((at, i) => at > 0 && (i === 0 || at > steps[i - 1])), String(steps));
 });
 
 test("replayChain:往真实目标回放必须带对账摘要;auth 和 onTransactionId 只给真实目标", async () => {

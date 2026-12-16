@@ -137,4 +137,5 @@ If the user asks for drills that run on their own, with alerts, and no CI to mai
 - `pg_dump` version errors: install the version 17 client as described above and point `BACKUPDRILL_PG_DUMP` at it.
 - Can't connect to the database: use the Session pooler string from the Connect button, not the Direct one, which resolves to IPv6 only. A paused project has to be resumed in the Supabase dashboard first.
 - Access denied on the bucket: the key needs to list, read and write objects in that bucket.
-- `drill` can't start a container: Docker isn't running.
+- `drill` can't start a container: check that Docker is running.
+- `could not build Docker image` or `could not pull`: Docker couldn't download something. Check the internet connection and the error printed after the image name, then run the drill again.

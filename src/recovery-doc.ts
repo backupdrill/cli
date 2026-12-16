@@ -464,6 +464,17 @@ export function renderRecoveryDoc(manifest: Manifest, ctx: RecoveryDocContext): 
   });
 }
 
+/** 手动恢复时先装扩展的 SQL;顺序和 CLI 恢复时一致 */
+function installExtensionsSql(extensions: Array<{ name: string; schema: string }>): string {
+  return extensionsInInstallOrder(extensions)
+    .map(
+      (e) =>
+        `create schema if not exists ${quoteSqlIdent(e.schema)};\n` +
+        `create extension if not exists ${quoteSqlIdent(e.name)} schema ${quoteSqlIdent(e.schema)} cascade;`
+    )
+    .join("\n");
+}
+
 /**
  * RECOVERY.md 全文。三种目标(自有桶、Google Drive、托管下载)共用这一份:恢复步骤、注意事项、授权 SQL
  * 完全相同,只有"文件在哪、怎么拿到"和 CLI 命令的来源参数不同。
@@ -504,15 +515,7 @@ export function renderRunbook(manifest: Manifest, ctx: RunbookContext | Download
     parseInt(db.serverVersion, 10) || 0
   );
 
-  const extensionSql = extensions.length
-    ? extensions
-        .map(
-          (e) =>
-            `create schema if not exists ${quoteSqlIdent(e.schema)};\n` +
-            `create extension if not exists ${quoteSqlIdent(e.name)} schema ${quoteSqlIdent(e.schema)} cascade;`
-        )
-        .join("\n")
-    : "-- (this snapshot records no extensions)";
+  const extensionSql = extensions.length ? installExtensionsSql(extensions) : "-- (this snapshot records no extensions)";
 
   // 文件在哪:清单里怎么称呼一个文件,第 3 步怎么拿到 dump
   const fileRef = (name: string) =>
@@ -1093,8 +1096,18 @@ visible to anyone else until then, and \`ROLLBACK\` (or closing \`psql\`) undoes
    \`manifest.json\` must hash to the \`chain.parent.manifestSha256\` written in the
    point after it. Check every point's status file as described above.
 2. **Tables.** \`BEGIN;\`${
+     manifest.database.extensions.length
+       ? ` Install the extensions first (the tables and views use their types and functions):
+
+\`\`\`sql
+${installExtensionsSql(manifest.database.extensions)}
+\`\`\`
+
+  `
+       : ""
+   }${
      authIncluded
-       ? ` First the Auth users, before anything that points at them: write them out
+       ? ` ${manifest.database.extensions.length ? "Then" : "First"} the Auth users, before anything that points at them: write them out
    with \`pg_restore -a -n auth -t users -t identities -f auth.sql auth.dump\` (outside the
    session; ${markdownCode(auth!.dump!.key)}), then \`\\i auth.sql\` and the SQL below, which voids
    password-reset and email-change links sent before the backup:

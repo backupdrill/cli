@@ -379,8 +379,7 @@ test(
     const { name: image } = sandboxImage({ database: { extensions } }, sandboxMajorFor(17, await localPgRestoreMajor()));
     // 源库用自己的标签:用演练那个标签的话,演练的构建命令坏了也会退回这一份,测不出来
     const sourceImage = "backupdrill-test:pg17-postgis";
-    const buildCommand = (await available("docker", ["buildx", "version"])) ? ["buildx", "build", "--load"] : ["build"];
-    const building = x("docker", [...buildCommand, "--quiet", "--tag", sourceImage, "-"]);
+    const building = x("docker", ["build", "--force-rm", "--quiet", "--tag", sourceImage, "-"]);
     building.child.stdin.end(build.dockerfile);
     await building;
     const { stdout: idOut } = await x("docker", [
@@ -445,7 +444,7 @@ test(
         writeFileSync(join(bin, "docker"), [
           "#!/bin/sh",
           'case "$1 $2" in',
-          ...(buildWorks ? [] : ['  "build "*|"buildx build") cat > /dev/null; echo "DEPRECATED: legacy builder" >&2; touch "$0.build-tried"; echo "E: Unable to fetch some archives" >&2; exit 1 ;;']),
+          ...(buildWorks ? [] : ['  "build "*) cat > /dev/null; echo "DEPRECATED: legacy builder" >&2; touch "$0.build-tried"; echo "E: Unable to fetch some archives" >&2; exit 1 ;;']),
           ...(imagePresent ? [] : ['  "image inspect") exit 1 ;;']),
           "esac",
           `exec "${realDocker}" "$@"`,
@@ -454,8 +453,16 @@ test(
       try {
         process.env.PATH = `${bin}:${path}`;
         // 本地没有镜像:演练自己构建(这时构建失败会直接抛错,不会退回旧镜像)
+        // 用户给别的项目选了另一个构建器,也要用本机 Docker 自带的来构建
         fakeDocker({ imagePresent: false, buildWorks: true });
-        assertPassed(await drillDump(dumpPath, manifest, "postgis"));
+        const selectedBuilder = process.env.BUILDX_BUILDER;
+        process.env.BUILDX_BUILDER = "bd-test-no-such-builder";
+        try {
+          assertPassed(await drillDump(dumpPath, manifest, "postgis"));
+        } finally {
+          if (selectedBuilder === undefined) delete process.env.BUILDX_BUILDER;
+          else process.env.BUILDX_BUILDER = selectedBuilder;
+        }
         // 构建失败(断网、apt 源出错):本地有上次构建的就用它,没有就说明原因
         fakeDocker({ imagePresent: true, buildWorks: false });
         const warnings = t.mock.method(console, "error", () => {});

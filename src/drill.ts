@@ -316,15 +316,13 @@ async function ensureImage({ name: image, build }: SandboxImage): Promise<void> 
   // 构建带 --pull:基础镜像出了新小版本就跟着重建,没变时全走缓存,和 pull 只比一次清单一样快。
   // Dockerfile 从 stdin 给(没有构建上下文,不会把用户目录里的文件发给 Docker)
   // --force-rm:没有 buildx 的 Docker 用老构建器,构建失败会留下停掉的中间容器,每次演练攒一个
-  // --load:用户选了 docker-container 这类 buildx 构建器时,不加它构建成功也不会出现在本地镜像里。
-  // 老构建器不认 --load,没装 buildx 才用它
-  const buildx = build !== undefined && (await execFileAsync("docker", ["buildx", "version"], { timeout: 5_000 }).then(() => true, () => false));
-  throwIfInterrupted();
-  const buildCommand = buildx ? ["buildx", "build", "--load"] : ["build", "--force-rm"];
+  // 用普通的 docker build:它固定交给本机 Docker 自带的构建器,构建完镜像就在本地、架构也对得上;
+  // docker buildx build 用的是用户选中的构建器,可能在远端。BUILDX_BUILDER 会把普通命令也指过去,所以去掉
+  const { BUILDX_BUILDER: _selectedBuilder, ...buildEnv } = process.env;
   const pull = spawn(
     "docker",
-    build ? [...buildCommand, "--quiet", "--pull", "--tag", image, "-"] : ["pull", "--quiet", image],
-    { stdio: [build ? "pipe" : "ignore", "ignore", "pipe"] }
+    build ? ["build", "--force-rm", "--quiet", "--pull", "--tag", image, "-"] : ["pull", "--quiet", image],
+    { stdio: [build ? "pipe" : "ignore", "ignore", "pipe"], env: buildEnv }
   );
   // docker 没起来或提前退出时写 stdin 会报 EPIPE;失败原因由下面的 error / exit 给出
   pull.stdin?.on("error", () => {});
@@ -1257,7 +1255,7 @@ export async function drillDump(
           `restore failed: the drill sandbox (${image.name}) rejected "SET (pg_attver=…)". The sandbox needs the ` +
             `November 2026 PostgreSQL security fix. ` +
             (image.build
-              ? `Every drill tries to rebuild this image from ${image.build.base}; if it printed a "Could not refresh" warning, fix that and rerun the drill. `
+              ? `The drill rebuilds this image from ${image.build.base}. If it printed a "Could not refresh" warning, fix the Docker error in that warning and rerun the drill. `
               : `Run "docker pull ${image.name}" and rerun the drill. `) +
             `Older pg_dump ` +
             `versions can write this line when the source already has the fix. Use the latest minor version of ` +
