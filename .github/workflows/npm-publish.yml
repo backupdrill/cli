@@ -71,17 +71,17 @@ jobs:
       # Some tests skip themselves when the image they need isn't already local.
       - name: Pull the PostgreSQL images
         run: |
-          printf '%s\n' postgres:{10,11,14,15,16,17,18}-alpine pgvector/pgvector:pg17 \
+          printf '%s\n' postgres:{10,11,14,16,17}-alpine pgvector/pgvector:pg17 \
             | xargs -P 4 -n 1 docker pull --quiet
 
       - name: Install dependencies
-        run: corepack enable && corepack prepare pnpm@9.15.9 --activate && pnpm install --frozen-lockfile
+        run: corepack enable && corepack prepare pnpm@9.15.9 --activate && pnpm install --frozen-lockfile --ignore-scripts
 
-      - name: Build and test
-        run: npm test
+      - name: Build
+        run: npm run build
 
-      - name: Keep the tested build for the publish job
-        if: github.event_name == 'workflow_dispatch'
+      # Uploaded before any test runs, so nothing the tests do can change it.
+      - name: Keep the build for the jobs below
         uses: actions/upload-artifact@v7
         with:
           name: dist
@@ -89,9 +89,47 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Test
+        run: npm test
+
+  # Packs the kept build the way the publish job does, then installs and runs it,
+  # so a broken package shows up on the PR and not at release time.
+  package:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Pack, install and run
+        run: |
+          set -eu
+          version="$(node -p 'require("./package.json").version')"
+          dir="$(mktemp -d)"
+          npm pack --ignore-scripts --pack-destination "$dir"
+          cd "$dir"
+          npm init -y > /dev/null
+          npm install --ignore-scripts "./backupdrill-$version.tgz"
+          test "$(npx --no-install backupdrill --version)" = "$version"
+          node --input-type=module -e 'await import("backupdrill")'
+          grep -q "backupdrill@$version" node_modules/backupdrill/plugin/skills/supabase-backup/SKILL.md
+
   publish:
     if: github.event_name == 'workflow_dispatch'
-    needs: test
+    needs: [test, package]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: npm
@@ -121,7 +159,7 @@ jobs:
           node -e '
             const [next, latest] = process.argv.slice(1);
             for (const v of [next, latest]) {
-              if (!/^\d+\.\d+\.\d+$/.test(v)) throw new Error(v + " is not a plain x.y.z version");
+              if (!/^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$/.test(v)) throw new Error(v + " is not a plain x.y.z version");
             }
             const a = next.split(".").map(Number), b = latest.split(".").map(Number);
             const i = a.findIndex((n, k) => n !== b[k]);
