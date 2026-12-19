@@ -167,7 +167,7 @@ Rough cost (Pro, Spend Cap OFF, backups = your only egress):
 | 10 GB | $0/month (within 250 GB) | ~$4.50/month |
 | 50 GB | ~$0/month | **~$112/month** ⚠ |
 
-Cost scales with **size × frequency**. Run `backupdrill estimate` to project it for *your* project, and prefer weekly (or a smaller scope) once your data is large. The compressed dump is smaller than raw DB size, so real DB egress is below the `estimate` upper bound; for Storage, `estimate` totals the file sizes from the current listing, and the next backup's egress depends on what it actually downloads.
+Cost scales with **size × frequency**. Run `backupdrill estimate` to project it for *your* project, and prefer weekly (or a smaller scope) once your data is large. The compressed dump is smaller than raw DB size, so one dump's real DB egress is below the `estimate` upper bound. If the database connection drops partway, `backupdrill backup` starts the dump over up to twice, and each attempt adds egress. For Storage, `estimate` totals the file sizes from the current listing, and the next backup's egress depends on what it actually downloads.
 
 ```bash
 backupdrill estimate --plan pro   # measures your DB + Storage, prints the projection + warnings
