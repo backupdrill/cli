@@ -15,3 +15,5 @@ The npm package ships `plugin/skills`, which is where Pi gets the skill. Pinning
 ## How publishing is authorized
 
 GitHub Actions publishes without an npm token. npm trusts exactly one combination for this package: the repository `backupdrill/cli`, the workflow file `npm-publish.yml` and the GitHub environment `npm`, which only accepts `feature/release-*` branches. `npm trust list backupdrill` shows it. Renaming any of the three stops publishing until the trusted publisher is changed on npm, which needs the npm account's passkey.
+
+Anyone who can push to this repository can publish a release. That is one maintainer today. Before giving anyone else write access, add required reviewers to the `npm` environment.

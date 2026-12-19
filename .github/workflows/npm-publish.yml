@@ -27,8 +27,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Separate from the publish job so that neither the tests nor the dependencies
-  # they run can ask for the credential that publishes to npm.
+  # Builds the files that get published and tests those same files. Separate from
+  # the publish job so that neither the tests nor any dependency, TypeScript
+  # included, can ask for the credential that publishes to npm.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -67,11 +68,26 @@ jobs:
           for tool in pg_dump pg_restore psql; do "/usr/lib/postgresql/17/bin/$tool" --version; done
           docker version
 
+      # Some tests skip themselves when the image they need isn't already local.
+      - name: Pull the PostgreSQL images
+        run: |
+          printf '%s\n' postgres:{10,11,14,15,16,17,18}-alpine pgvector/pgvector:pg17 \
+            | xargs -P 4 -n 1 docker pull --quiet
+
       - name: Install dependencies
         run: corepack enable && corepack prepare pnpm@9.15.9 --activate && pnpm install --frozen-lockfile
 
       - name: Build and test
         run: npm test
+
+      - name: Keep the tested build for the publish job
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
 
   publish:
     if: github.event_name == 'workflow_dispatch'
@@ -104,17 +120,25 @@ jobs:
           test "$GITHUB_REF" = "refs/heads/feature/release-$version" || { echo "package.json says $version, but this is $GITHUB_REF"; exit 1; }
           node -e '
             const [next, latest] = process.argv.slice(1);
-            if (!/^\d+\.\d+\.\d+$/.test(next)) throw new Error(next + " is not a plain x.y.z version");
+            for (const v of [next, latest]) {
+              if (!/^\d+\.\d+\.\d+$/.test(v)) throw new Error(v + " is not a plain x.y.z version");
+            }
             const a = next.split(".").map(Number), b = latest.split(".").map(Number);
             const i = a.findIndex((n, k) => n !== b[k]);
             if (i === -1 || a[i] < b[i]) throw new Error(next + " is not higher than " + latest);
           ' "$version" "$latest"
           echo "Publishing $version at $GITHUB_SHA; latest was $latest" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Build
-        run: corepack enable && corepack prepare pnpm@9.15.9 --activate && pnpm install --frozen-lockfile --ignore-scripts && npm run build
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
 
-      # prepublishOnly would build and test again next to the npm credential; the
-      # test job has already done both for this commit.
+      # The branch may have moved while the tests ran. prepublishOnly would build and
+      # test again next to the npm credential; the test job has already done both.
       - name: Publish
-        run: npm publish --ignore-scripts --tag latest
+        run: |
+          set -eu
+          head="$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_REF" | cut -f1)"
+          test "$head" = "$GITHUB_SHA" || { echo "the branch is now at ${head:-nothing}, the tested commit is $GITHUB_SHA"; exit 1; }
+          npm publish --ignore-scripts --tag latest
