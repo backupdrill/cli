@@ -1174,7 +1174,9 @@ process.stdin.on("data", (chunk) => {
   const match = /select '(backupdrill-[0-9a-f-]+:)'::pg_catalog\\.text OPERATOR\\(pg_catalog\\.\\|\\|\\) \\(/.exec(input);
   if (match && !answered) {
     answered = true;
-    process.stdout.write(match[1] + "x".repeat(64 * 1024 * 1024 + 16) + "\\n");
+    // 标记分两次写出:读的一方要拼起来才认得出
+    process.stdout.write(match[1].slice(0, 20));
+    setTimeout(() => process.stdout.write(match[1].slice(20) + "x".repeat(64 * 1024 * 1024 + 16) + "\\n"), 100);
   }
 });
 process.stdin.on("end", () => process.exit(0));
