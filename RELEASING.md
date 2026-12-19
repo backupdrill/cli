@@ -16,4 +16,6 @@ The npm package ships `plugin/skills`, which is where Pi gets the skill. Pinning
 
 GitHub Actions publishes without an npm token. npm trusts exactly one combination for this package: the repository `backupdrill/cli`, the workflow file `npm-publish.yml` and the GitHub environment `npm`, which only accepts `feature/release-*` branches. `npm trust list backupdrill` shows it. Renaming any of the three stops publishing until the trusted publisher is changed on npm, which needs the npm account's passkey.
 
+To set it up again, run `npm trust github backupdrill --repo backupdrill/cli --file npm-publish.yml --env npm --allow-publish`. Without `--allow-publish` the workflow can't publish directly. A new trusted publisher expires if nothing is published with it within 2 days, so do this on a release day. An expired one stays in the way until it is deleted: find its ID with `npm trust list backupdrill` and run `npm trust revoke backupdrill --id=<id>` first.
+
 Anyone who can push to this repository can publish a release. That is one maintainer today. Before giving anyone else write access, add required reviewers to the `npm` environment.
