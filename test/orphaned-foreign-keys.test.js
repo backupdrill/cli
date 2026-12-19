@@ -658,7 +658,10 @@ test(
     const previous = { tmp: process.env.TMPDIR, restore: process.env.BACKUPDRILL_PG_RESTORE };
     try {
       const [sourcePort, targetPort] = await Promise.all([startPostgres(ids, "postgres:11-alpine"), startPostgres(ids, "postgres:11-alpine")]);
-      const tools = (await x("docker", ["run", "-d", "--rm", "-v", `${work}:${work}`, "--entrypoint", "sleep", "postgres:16-alpine", "600"])).stdout.trim();
+      // 数据库端口只开在本机 127.0.0.1:Linux 上让工具容器直接用本机网络;Docker Desktop / OrbStack 的容器在虚拟机里,要走 host.docker.internal
+      const onLinux = process.platform === "linux";
+      const hostName = onLinux ? "127.0.0.1" : "host.docker.internal";
+      const tools = (await x("docker", ["run", "-d", "--rm", ...(onLinux ? ["--network", "host"] : []), "-v", `${work}:${work}`, "--entrypoint", "sleep", "postgres:16-alpine", "600"])).stdout.trim();
       ids.push(tools);
       const sourceUrl = `postgresql://postgres:pw@127.0.0.1:${sourcePort}/postgres`;
       const targetUrl = `postgresql://postgres:pw@localhost:${targetPort}/postgres`;
@@ -673,7 +676,7 @@ test(
          set session_replication_role = origin;`
       );
       const dumpPath = join(work, "source.pgcustom");
-      const viaHost = (url) => url.replace(/@(127\.0\.0\.1|localhost):/, "@host.docker.internal:");
+      const viaHost = (url) => url.replace(/@(127\.0\.0\.1|localhost):/, `@${hostName}:`);
       await x("docker", ["exec", tools, "pg_dump", "--format=custom", "--no-owner", "--no-privileges", "--schema=public", "--dbname", viaHost(sourceUrl), "-f", dumpPath]);
       const wrapper = join(work, "pg_restore");
       writeFileSync(
@@ -681,7 +684,7 @@ test(
         [
           "#!/bin/bash",
           "args=()",
-          'for a in "$@"; do a="${a//@localhost:/@host.docker.internal:}"; args+=("${a//@127.0.0.1:/@host.docker.internal:}"); done',
+          `for a in "$@"; do a="\${a//@localhost:/@${hostName}:}"; args+=("\${a//@127.0.0.1:/@${hostName}:}"); done`,
           `exec docker exec -i -e PGPASSWORD -e LC_ALL=C ${tools} pg_restore "\${args[@]}"`,
           "",
         ].join("\n")
