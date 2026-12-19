@@ -299,7 +299,7 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
   await t.test("a retry inside the redo can't skip the cleanup check either", async (t) => {
     droppingPgDump(t, { drops: 1, poolFull: true });
     const mem = memoryStore({ hangMainAbort: 2 });
-    await assert.rejects(runBackup(config, { store: mem.store, restartDroppedDump: true }), /still being cleaned up/);
+    await assert.rejects(runBackup(config, { store: mem.store, restartDroppedDump: true }), /cannot safely overwrite .* may still be running/);
     assert.equal(mem.uploads.length, 2);
     assert.equal(mem.files.has("dump.pgcustom"), false);
   });
@@ -318,7 +318,7 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
       await mem.land();
       wholeDump(manifest, mem);
       assert.equal(manifest.auth.status, "failed", JSON.stringify(manifest.auth));
-      assert.match(manifest.auth.reason, /still being cleaned up/);
+      assert.match(manifest.auth.reason, /cannot safely overwrite .* may still be running/);
     });
   }
 

@@ -1119,7 +1119,7 @@ function uploadTracker(file: string, guard: () => boolean) {
   const canRewrite = () => uploads.every((settled) => settled());
   const start = (body: Readable, upload: (body: Readable) => DumpUpload): DumpUpload => {
     if (guard() && !canRewrite()) {
-      throw new Error(`an interrupted upload of ${file} is still being cleaned up, so it cannot be written again safely`);
+      throw new Error(`cannot safely overwrite ${file} because the previous upload or its cleanup may still be running`);
     }
     let written = false;
     let cleaned = false;
@@ -1363,7 +1363,7 @@ export async function runBackup(
       await new Promise((resolve) => setTimeout(resolve, waitMs));
       // 旧的主 dump 上传还没清理完就不重导,按原来的错误报失败;旧的 auth.dump 没清理完只影响 Auth(写入口会拒绝,记 failed)
       if (!mainUploads.canRewrite()) {
-        log.warn("The interrupted upload is still being cleaned up, so the dump cannot be started over safely.");
+        log.warn("Not starting the dump over: the previous upload or its cleanup may still be running.");
         break;
       }
       redumping = true;
