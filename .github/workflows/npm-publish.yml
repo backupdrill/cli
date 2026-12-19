@@ -1,0 +1,120 @@
+# Tests every PR that touches the package version, the lockfile or this file, and
+# publishes a release to npm when started by hand on a release branch (see
+# RELEASING.md). There is no npm token: npm trusts this repository, this file name
+# and the "npm" environment, so renaming any of them breaks publishing until the
+# trusted publisher on npm is changed too.
+name: npm-publish
+
+on:
+  pull_request:
+    paths:
+      - package.json
+      - pnpm-lock.yaml
+      - .github/workflows/npm-publish.yml
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of the reviewed commit to publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One release at a time. A publish is never cancelled halfway.
+concurrency:
+  group: npm-publish-${{ github.event_name == 'workflow_dispatch' && 'release' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Separate from the publish job so that neither the tests nor the dependencies
+  # they run can ask for the credential that publishes to npm.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check the release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          REVIEWED_SHA: ${{ inputs.sha }}
+        run: |
+          test "$GITHUB_SHA" = "$REVIEWED_SHA" || { echo "the branch is at $GITHUB_SHA, the reviewed commit is $REVIEWED_SHA"; exit 1; }
+
+      # On a PR, test the branch head itself: that is the commit that gets published.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      # The tests that need a real database skip themselves when Docker or the
+      # PostgreSQL client is missing, so fail here instead.
+      - name: Install postgresql-client-17 (PGDG) and check Docker
+        run: |
+          set -eu
+          sudo install -d /usr/share/postgresql-common/pgdg
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            | sudo gpg --dearmor --yes -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-17
+          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
+          for tool in pg_dump pg_restore psql; do "/usr/lib/postgresql/17/bin/$tool" --version; done
+          docker version
+
+      - name: Install dependencies
+        run: corepack enable && corepack prepare pnpm@9.15.9 --activate && pnpm install --frozen-lockfile
+
+      - name: Build and test
+        run: npm test
+
+  publish:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      # --tag latest below skips npm's own guard against prereleases and lower
+      # versions, so both are refused here.
+      - name: Check the version
+        run: |
+          set -eu
+          version="$(node -p 'require("./package.json").version')"
+          latest="$(npm view backupdrill@latest version)"
+          test -n "$latest"
+          test "$GITHUB_REF" = "refs/heads/feature/release-$version" || { echo "package.json says $version, but this is $GITHUB_REF"; exit 1; }
+          node -e '
+            const [next, latest] = process.argv.slice(1);
+            if (!/^\d+\.\d+\.\d+$/.test(next)) throw new Error(next + " is not a plain x.y.z version");
+            const a = next.split(".").map(Number), b = latest.split(".").map(Number);
+            const i = a.findIndex((n, k) => n !== b[k]);
+            if (i === -1 || a[i] < b[i]) throw new Error(next + " is not higher than " + latest);
+          ' "$version" "$latest"
+          echo "Publishing $version at $GITHUB_SHA; latest was $latest" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build
+        run: corepack enable && corepack prepare pnpm@9.15.9 --activate && pnpm install --frozen-lockfile --ignore-scripts && npm run build
+
+      # prepublishOnly would build and test again next to the npm credential; the
+      # test job has already done both for this commit.
+      - name: Publish
+        run: npm publish --ignore-scripts --tag latest
