@@ -374,6 +374,9 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
   // 只有以随机标记开头的行才是我们要的回复,其余的行一旦确定不是标记就丢弃,不缓存;回复行也有上限
   let pending = "";
   let skipping = false;
+  // 当前这一行已经确认以标记开头。只在没确认时取 pending 的开头来比:pending 是一段段拼起来的,每取一次就要把
+  // 攒下的内容整个复制一遍,每来一块都取的话,几十 MB 的回复要读几十秒
+  let confirmed = false;
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
     let start = 0;
     for (let newline = chunk.indexOf("\n"); newline !== -1; newline = chunk.indexOf("\n", start)) {
@@ -391,17 +394,23 @@ async function openPsql(bin: string, databaseUrl: string, serviceFile: string) {
       }
       pending = "";
       skipping = false;
+      confirmed = false;
       start = newline + 1;
     }
     if (skipping) return;
     pending += chunk.slice(start);
-    const head = pending.slice(0, marker.length);
-    const isReply = marker.startsWith(head);
-    if (!isReply || pending.length > MAX_REPLY_CHARS) {
-      if (isReply && pending.length >= marker.length) {
-        oversized = true;
-        reply?.(undefined);
+    if (!confirmed) {
+      const head = pending.slice(0, marker.length);
+      if (!marker.startsWith(head)) {
+        pending = "";
+        skipping = true;
+        return;
       }
+      confirmed = head.length === marker.length;
+    }
+    if (pending.length > MAX_REPLY_CHARS) {
+      oversized = true;
+      reply?.(undefined);
       pending = "";
       skipping = true;
     }
