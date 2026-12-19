@@ -444,12 +444,13 @@ export function withTcpKeepalives(connString: string): string {
 
 /**
  * pg_dump 的连接中途被断(不是被拒、不是 SQL 错误):Supavisor/网络掐断、服务端重启等,重来一次大多能成。
+ * 服务端重启时 pg_dump 也会报还没起来、连接被拒(之前刚读过元数据,地址是对的),一样算。
  * 认证失败、权限不够、找不到表这类重来也没用的不算。只认 pg_dump 自己的报错:上传一侧也会报连接被重置,那不是源库断线
  */
 export function connectionDropped(error: unknown): boolean {
   const text = String((error as Error)?.message ?? error);
   if (!text.startsWith("pg_dump exited with code")) return false;
-  return /SSL connection has been closed unexpectedly|server closed the connection unexpectedly|could not receive data from server|connection to server was lost|Connection reset by peer|SSL SYSCALL error: EOF detected|terminating connection due to administrator command/i.test(
+  return /SSL connection has been closed unexpectedly|server closed the connection unexpectedly|could not receive data from server|connection to server was lost|Connection reset by peer|SSL SYSCALL error: EOF detected|terminating connection due to administrator command|the database system is (?:starting up|shutting down|in recovery mode|not yet accepting connections)|failed: Connection refused/i.test(
     text
   );
 }
@@ -480,14 +481,11 @@ async function streamPgDump(opts: {
   onFirstByte?: () => void;
   maxBytes?: number;
   signal?: AbortSignal;
-  endOnlyOnSuccess?: boolean;
-  /** endOnlyOnSuccess 时,上传流正常结束(整份归档都交给了上传)的那一刻 */
+  /** 上传流正常结束(整份归档都交给了上传)的那一刻 */
   onBodyEnded?: () => void;
-  /** 失败时等上传中止最多 5 秒(Auth 那些新路径用;主 dump 的老路径不传,照旧等到中止完成) */
-  boundedCleanup?: boolean;
   /**
    * 上传前改写 pg_dump 的输出(只有 auth.dump 用:抹掉待处理的 token,见 auth-archive.ts)。
-   * 字节数、sha256、大小上限都按改写后的内容算,和桶里的文件一致。要求同时传 endOnlyOnSuccess
+   * 字节数、sha256、大小上限都按改写后的内容算,和桶里的文件一致
    */
   rewrite?: (stdout: Readable) => Readable;
   /** 字节流副本(增量备份的在途解析用,见 IncrementalHooks.tap):成功才正常结束,失败带错结束 */
@@ -533,27 +531,25 @@ async function streamPgDump(opts: {
   dump.stderr.on("data", (d: Buffer) => {
     stderr += d.toString();
   });
-  // endOnlyOnSuccess(主 dump 和 auth.dump 都传):pg_dump 成功退出才结束上传流,失败就带错中断,上传因此完不成——
-  // 不在用户桶里留下一个空的或半截的归档,也不会晚到盖掉重导的那份
+  // pg_dump 成功退出才结束上传流,失败就带错中断,上传因此完不成——
+  // 不在用户桶里留下一个空的或半截的归档。失败后可能重导、写同一个键,半截的上传也就不会晚到、盖掉好的那份
   const output = opts.rewrite ? opts.rewrite(dump.stdout) : dump.stdout;
-  output.pipe(meter, { end: !opts.endOnlyOnSuccess });
-  if (opts.endOnlyOnSuccess) {
-    // 改写的那一步要把最后一段也交给 meter 才算完:pg_dump 0 退出 + 改写端读完,两样都到了才结束上传流
-    const rewriteFinished = opts.rewrite
-      ? new Promise<void>((resolve) => output.once("end", resolve))
-      : Promise.resolve();
-    dump.on("close", (code) => {
-      if (code === 0) {
-        void rewriteFinished.then(() => {
-          // 已经被叫停、上传流已销毁的,不算交完整了(end 对销毁的流不起作用)
-          if (meter.destroyed) return;
-          opts.onBodyEnded?.();
-          meter.end();
-        });
-      }
-      else meter.destroy(new Error(`pg_dump exited with code ${code}`));
-    });
-  }
+  output.pipe(meter, { end: false });
+  // 改写的那一步要把最后一段也交给 meter 才算完:pg_dump 0 退出 + 改写端读完,两样都到了才结束上传流
+  const rewriteFinished = opts.rewrite
+    ? new Promise<void>((resolve) => output.once("end", resolve))
+    : Promise.resolve();
+  dump.on("close", (code) => {
+    if (code === 0) {
+      void rewriteFinished.then(() => {
+        // 已经被叫停、上传流已销毁的,不算交完整了(end 对销毁的流不起作用)
+        if (meter.destroyed) return;
+        opts.onBodyEnded?.();
+        meter.end();
+      });
+    }
+    else meter.destroy(new Error(`pg_dump exited with code ${code}`));
+  });
   if (opts.rewrite) {
     // 改写失败 = 没能抹干净:这份归档绝不能上传成功。pg_dump 自己中途失败时改写端也会先报"归档被截断",
     // 那时等它退出(最多 2 秒),原因以 pg_dump 的报错为准(上面的 close 处理);否则停掉 pg_dump、带着改写的错误中止
@@ -611,11 +607,10 @@ async function streamPgDump(opts: {
     dump.kill("SIGKILL");
     meter.destroy();
     if (output !== dump.stdout) output.destroy();
-    // 被叫停时中止上传但不等它(可能正卡在那)。可叫停的调用(Auth、共享快照那次)自己失败时,
-    // 等中止最多 5 秒——中止本身也可能卡住,不能让调用方跟着卡。主 dump 的老路径照旧等中止完成
+    // 被叫停时中止上传但不等它(可能正卡在那)。自己失败时等中止最多 5 秒——
+    // 中止本身也可能卡住,不能让调用方跟着卡
     if (opts.signal?.aborted) void upload?.abort().catch(() => {});
-    else if (opts.signal || opts.boundedCleanup) await waitAtMost(upload?.abort() ?? Promise.resolve(), 5000);
-    else await upload?.abort().catch(() => {});
+    else await waitAtMost(upload?.abort() ?? Promise.resolve(), 5000);
     // 超限时先失败的往往是上传那一侧(流被 meter 报错中断),原因统一报成超限
     if (opts.maxBytes !== undefined && bytes > opts.maxBytes) {
       throw new AuthDumpTooLarge(`archive is larger than ${opts.maxBytes} bytes`);
@@ -869,7 +864,6 @@ async function dumpWithAuth(
     onFirstByte: () => markAuthStarted(),
     maxBytes: AUTH_DUMP_MAX_BYTES,
     signal: authAbort.signal,
-    endOnlyOnSuccess: true,
     // 2.11.1 起:待处理的找回密码、邮箱确认等 token 不进桶(见 auth-archive.ts)
     rewrite: scrubPendingAuthTokens,
   }).then(
@@ -902,10 +896,6 @@ async function dumpWithAuth(
         clearTimeout(mainStartWatchdog);
         markMainStarted();
       },
-      // 这一次可能因导入快照失败而重来,重来写的是同一个键:失败的这次绝不能"正常结束"上传——
-      // 否则它那份空的 PutObject 可能晚于重来的那份完成,把好的备份盖掉
-      endOnlyOnSuccess: true,
-      boundedCleanup: true,
     });
   } catch (error) {
     clearTimeout(mainStartWatchdog);
@@ -920,7 +910,7 @@ async function dumpWithAuth(
     if (!mainStarted) {
       // 重做的 Auth 和这次写同一个 auth.dump 键。这次的归档已经完整交给上传时,在途的写入可能晚于重做的那份落桶、
       // 把它盖掉(取消上传不保证请求没到),这时不重做,和以前一样这次不带 Auth。没交完整的上传流是带错中断的,
-      // 上传完不成(endOnlyOnSuccess),重做才安全
+      // 上传完不成(见 streamPgDump),重做才安全
       if (options.ownSnapshotFallback && !authBodyEnded) {
         log.warn(
           `The database dump couldn't start under the incremental snapshot (${shortReason(error)}); ` +
@@ -1023,8 +1013,6 @@ async function plainDumpAfterAuthReleased(
         tap: openTap(hooks),
         onReadEnd: () => (notices.releasableSent ? callHook(() => hooks?.onDumpReadEnd?.()) : notifyDumpReadEnd(hooks)),
         onFirstByte: () => (started = true),
-        endOnlyOnSuccess: true,
-        boundedCleanup: true,
       });
     } catch (error) {
       if (started || !connectionsFull(error) || attempt >= delays.length) throw error;
@@ -1100,9 +1088,6 @@ async function dumpUnderCallerSnapshot(
       tap: openTap(hooks),
       onReadEnd: () => notifyDumpReadEnd(hooks),
       onFirstByte: () => (started = true),
-      // 可能重来、写同一个键:失败的这次绝不能正常结束上传,免得晚到的空上传盖掉重来的那份
-      endOnlyOnSuccess: true,
-      boundedCleanup: true,
     });
     notifyDumpMode(hooks, "snapshot");
     return result;
@@ -1116,29 +1101,31 @@ async function dumpUnderCallerSnapshot(
 }
 
 /**
- * 记下一种上传每次有没有了结(之后再写同一个键才安全):确认写完了;或者正文没交完就中止、而且中止的清理也做完了。
- * 正文已经整份交出去的,中止了也不算了结:取消不保证请求没到,它可能晚于后一次落桶
+ * 盯着同一个文件的每次上传有没有了结,canRewrite() 说现在再写它安不安全。了结 = 确认写完了,或者正文没交完就中止了;
+ * 开始过中止的,还要等中止的清理做完(有的存储清理时会删文件)。正文整份交出去、又没确认写完的,中止了也不算了结:
+ * 取消不保证请求没到,它可能晚于后一次落桶。
+ * guard() 为真时(断线重导期间),没了结就拒绝再写——放在写入口,里层的各种重试、退回也绕不过去
  */
-function trackUpload(
-  upload: (body: Readable) => DumpUpload,
-  uploads: Array<{ settled: boolean }>
-): (body: Readable) => DumpUpload {
-  return (body) => {
-    const state = { settled: false };
-    uploads.push(state);
-    const started = upload(body);
-    started.done.then(() => (state.settled = true), () => {});
-    // 叫停回调和失败收尾可能各中止一次:只做一遍、都等同一次清理,免得第二次先返回就被当成清理完了
+function uploadTracker(file: string, guard: () => boolean) {
+  const uploads: Array<() => boolean> = [];
+  const canRewrite = () => uploads.every((settled) => settled());
+  const start = (body: Readable, upload: (body: Readable) => DumpUpload): DumpUpload => {
+    if (guard() && !canRewrite()) {
+      throw new Error(`an interrupted upload of ${file} is still being cleaned up, so it can't be written again safely`);
+    }
+    let written = false;
+    let cleaned = false;
+    // 叫停回调和失败收尾可能各中止一次:只做一遍、都等同一次清理
     let aborting: Promise<void> | null = null;
+    uploads.push(() => (aborting ? cleaned && (written || !body.readableEnded) : written));
+    const started = upload(body);
+    started.done.then(() => (written = true), () => {});
     return {
       done: started.done,
-      abort: () =>
-        (aborting ??= (async () => {
-          await started.abort();
-          if (!body.readableEnded) state.settled = true;
-        })()),
+      abort: () => (aborting ??= started.abort().then(() => void (cleaned = true))),
     };
   };
+  return { start, canRewrite };
 }
 
 /** pg_export_snapshot() 给出的快照号的样子;调用方传来的快照号先按它核 */
@@ -1291,15 +1278,16 @@ export async function runBackup(
   // Auth 导入不了它、主 dump 和 Auth 一起起不来),这次就不再用调用方的快照,改用引擎自己的快照,
   // 和不带钩子的备份一样照常出带 auth.dump 的全量(主库和 Auth 还是同一刻)。增量这一天不计数,客户这天的备份不缺 Auth
   const separateAuth = authInMainDump(authMode, db, false) === null;
-  // 每次主 dump、auth.dump 上传有没有了结:断线重导要写同一个键,没了结的旧上传会盖掉或删掉新的那份(见 trackUpload)
-  const authUploads: Array<{ settled: boolean }> = [];
-  const mainUploads: Array<{ settled: boolean }> = [];
+  // 断线重导和断掉的那次写同一组文件:没了结的旧上传会盖掉或删掉新的那份(见 uploadTracker)
+  let redumping = false;
+  const mainUploads = uploadTracker("the database dump", () => redumping);
+  const authUploads = uploadTracker("the Auth archive", () => redumping);
   const dumpWriter: DumpWriter = {
-    uploadDump: (body, relationBytes) => trackUpload((stream) => writer.uploadDump(stream, relationBytes), mainUploads)(body),
+    uploadDump: (body, relationBytes) => mainUploads.start(body, (stream) => writer.uploadDump(stream, relationBytes)),
   };
   const planTrackedAuth = async (snapshotId?: string): Promise<AuthPlan> => {
     const plan = await planAuth(writer, authMode, db, config.databaseUrl, snapshotId);
-    return plan.kind === "dump" ? { ...plan, upload: trackUpload(plan.upload, authUploads) } : plan;
+    return plan.kind === "dump" ? { ...plan, upload: (body) => authUploads.start(body, plan.upload) } : plan;
   };
   const ownSnapshotBackup = async (): Promise<{ main: { bytes: number; sha256: string }; auth?: AuthSection }> => {
     // 按当前元数据重新定(期间 auth 可能进了备份范围):这之后重读元数据、重算 Auth 都按这次的计划
@@ -1355,11 +1343,12 @@ export async function runBackup(
         callHook(() => hooks?.onSnapshotReleasable?.());
       }
       await new Promise((resolve) => setTimeout(resolve, waitMs));
-      // 断掉那次的上传还没清理完:它可能晚于重导的那份删掉同一个文件,不能再写,按原来的错误报失败
-      if (mainUploads.some((upload) => !upload.settled)) {
+      // 旧的主 dump 上传还没清理完就不重导,按原来的错误报失败;旧的 auth.dump 没清理完只影响 Auth(写入口会拒绝,记 failed)
+      if (!mainUploads.canRewrite()) {
         log.warn("The interrupted upload is still being cleaned up, so the dump can't be started over safely.");
         break;
       }
+      redumping = true;
       try {
         await refreshMetadata();
       } catch (next) {
@@ -1369,14 +1358,6 @@ export async function runBackup(
         continue;
       }
       try {
-        if (authUploads.some((upload) => !upload.settled)) {
-          // 之前的 auth.dump 可能晚到,或者它的清理还没做完:只重导数据库,Auth 如实记没备上
-          auth = {
-            status: "failed",
-            reason: "the database connection dropped during the dump, and the Auth archive's first upload hadn't settled when the dump was redone",
-          };
-          return await plainDumpAfterAuthReleased(config, dumpWriter, pgDumpBin, db.relationBytes, hooks, refreshBeforeRetry, { releasableSent: true });
-        }
         const again = await ownSnapshotBackup();
         if (again.auth) auth = again.auth;
         return again.main;
@@ -1421,8 +1402,6 @@ export async function runBackup(
         pgDumpBin,
         args: mainDumpArgs(config.schemas),
         upload: (body) => dumpWriter.uploadDump(body, db.relationBytes),
-        // 断线后会重导、写同一个键:失败这次绝不能正常结束上传,免得半截的转储盖掉重导的那份
-        endOnlyOnSuccess: true,
       }));
     }
   } catch (error) {
@@ -1921,7 +1900,6 @@ async function authDumpUnder(
       onBodyEnded: () => (bodyEnded = true),
       maxBytes: AUTH_DUMP_MAX_BYTES,
       signal: run.controller.signal,
-      endOnlyOnSuccess: true,
       rewrite: scrubPendingAuthTokens,
     });
     // TRUNCATE(和 VACUUM FULL、CLUSTER)换掉表的存储文件,不按快照可见性走:快照之后、pg_dump 锁表之前换过的话,

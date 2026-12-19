@@ -61,6 +61,7 @@ test("connectionDropped recognizes a connection cut mid-dump, not other failures
   assert.equal(connectionDropped(new Error(dropped)), true);
   assert.equal(connectionDropped(new Error("pg_dump exited with code 1: server closed the connection unexpectedly")), true);
   assert.equal(connectionDropped(new Error("pg_dump exited with code 1: could not receive data from server: Connection timed out")), true);
+  assert.equal(connectionDropped(new Error("pg_dump exited with code 1: FATAL:  the database system is starting up")), true);
   assert.equal(connectionDropped(new Error('pg_dump exited with code 1: FATAL: password authentication failed for user "postgres"')), false);
   assert.equal(connectionDropped(new Error("pg_dump exited with code 1: permission denied for table secrets")), false);
   assert.equal(connectionDropped(new Error("too many connections")), false);
@@ -81,9 +82,10 @@ test("sourceUnreachable: a database that is restarting or briefly unreachable, n
 /**
  * 主 dump 的前 drops 次只写出一小段就报断线退出,之后交给真的 pg_dump;auth.dump 不受影响。
  * slowDrop:断线前先等一会儿,让并行的 Auth 导出做完。
- * failSnapshot:导入共享快照的主 dump 等一会儿后一个字节没写就失败(不算在 drops 里)
+ * failSnapshot:第一次导入共享快照的主 dump 等一会儿后一个字节没写就失败(不算在 drops 里)。
+ * poolFull:断线之后的下一次主 dump 一个字节没写就报连接名额满
  */
-function droppingPgDump(t, { drops, message = "SSL connection has been closed unexpectedly", slowDrop = false, failSnapshot = false }) {
+function droppingPgDump(t, { drops, message = "SSL connection has been closed unexpectedly", slowDrop = false, failSnapshot = false, poolFull = false }) {
   const dir = mkdtempSync(join(tmpdir(), "bd-drop-"));
   const calls = join(dir, "calls");
   writeFileSync(calls, "");
@@ -94,7 +96,7 @@ function droppingPgDump(t, { drops, message = "SSL connection has been closed un
 case "$*" in
   *--table=auth.users*) echo auth >> "${calls}" ;;
   *--snapshot=*--schema=*)
-    if [ -n "${failSnapshot ? 1 : ""}" ]; then sleep 2; echo 'pg_dump: error: invalid snapshot identifier' >&2; exit 1; fi ;;
+    if [ -n "${failSnapshot ? 1 : ""}" ] && ! grep -q snapshot "${calls}"; then echo snapshot >> "${calls}"; sleep 2; echo 'pg_dump: error: invalid snapshot identifier' >&2; exit 1; fi ;;
 esac
 case "$*" in
   *--schema=*)
@@ -104,6 +106,10 @@ case "$*" in
       ${slowDrop ? "sleep 2" : ""}
       echo 'pg_dump: error: Dumping the contents of table "big" failed: PQgetCopyData() failed.' >&2
       echo 'pg_dump: detail: Error message from server: ${message}' >&2
+      exit 1
+    fi
+    if [ -n "${poolFull ? 1 : ""}" ] && [ "$(grep -c main "${calls}")" -eq ${drops + 1} ]; then
+      echo 'pg_dump: error: FATAL: too many connections for role "postgres"' >&2
       exit 1
     fi ;;
 esac
@@ -128,11 +134,12 @@ exec "${realPgDump}" "$@"
 /**
  * 只写的内存存储。uploads 记每次主 dump 上传的结局。第一次的 auth.dump 上传可以注入:
  *  - lateAuthWrite:正文收完了但不确认,直到 land() 才落进来(晚到的写入)
- *  - hangMainAbort:第一次主 dump 的中止永远做不完
- *  - onMainFailed:主 dump 的上传失败时调一次(趁重导之前改源库)
+ *  - hangMainAbort:第几次主 dump 的中止永远做不完
+ *  - onMainAbort:中止主 dump 上传时先做完它(趁重导之前改源库;没做完不会重导)
+ *  - cleanupAfterDone:第一次 auth.dump 一中止就报写完了,清理却要到 land() 才删文件
  *  - slowAuthCleanup:正文一直收不完(只读第一块),中止后的清理直到 land() 才删文件(像 Google Drive);第二次中止立刻返回
  */
-function memoryStore({ lateAuthWrite = false, slowAuthCleanup = false, hangMainAbort = false, onMainFailed } = {}) {
+function memoryStore({ lateAuthWrite = false, slowAuthCleanup = false, cleanupAfterDone = false, hangMainAbort = 0, onMainAbort } = {}) {
   const files = new Map();
   let authUploads = 0;
   let land;
@@ -145,6 +152,18 @@ function memoryStore({ lateAuthWrite = false, slowAuthCleanup = false, hangMainA
         done: new Promise((_, reject) => body.once("error", reject)),
         abort: async () => {
           if (++aborts > 1) return;
+          await landed;
+          files.delete("auth.dump");
+        },
+      };
+    }
+    if (first && cleanupAfterDone) {
+      let finish;
+      body.resume();
+      return {
+        done: new Promise((resolve) => (finish = resolve)),
+        abort: async () => {
+          finish();
           await landed;
           files.delete("auth.dump");
         },
@@ -182,13 +201,13 @@ function memoryStore({ lateAuthWrite = false, slowAuthCleanup = false, hangMainA
           uploads.push(upload);
           const done = collect("dump.pgcustom", body).then(
             () => void (upload.outcome = "completed"),
-            async (error) => {
+            (error) => {
               upload.outcome = "failed";
-              await onMainFailed?.();
               throw error;
             }
           );
-          return { done, abort: () => (hangMainAbort && uploads.length === 1 ? new Promise(() => {}) : Promise.resolve()) };
+          const hangs = uploads.length === hangMainAbort;
+          return { done, abort: async () => (hangs ? new Promise(() => {}) : onMainAbort?.()) };
         },
         uploadAuthDump,
         writeRecoveryDoc: async () => {},
@@ -241,7 +260,7 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
     const bin = droppingPgDump(t, { drops: 1, slowDrop: true });
     // 第一次断线之后、重导之前多一个用户:新归档和 manifest 都要有,证明 Auth 也重新导出了
     const mem = memoryStore({
-      onMainFailed: () => sql(databaseUrl, "insert into auth.users (id, email) values ('55555555-5555-5555-5555-555555555555', 'late@example.test')"),
+      onMainAbort: () => sql(databaseUrl, "insert into auth.users (id, email) values ('55555555-5555-5555-5555-555555555555', 'late@example.test')"),
     });
     const manifest = await runBackup({ ...config, auth: "default" }, { store: mem.store });
     assert.equal(bin.mainDumps(), 2);
@@ -252,17 +271,28 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
     assert.equal(createHash("sha256").update(mem.files.get("auth.dump")).digest("hex"), manifest.auth.dump.sha256);
   });
 
-  await t.test("the interrupted upload never finishes cleaning up: no second dump into the same file", async (t) => {
-    const bin = droppingPgDump(t, { drops: 1 });
-    const mem = memoryStore({ hangMainAbort: true });
-    await assert.rejects(runBackup({ ...config, auth: "default" }, { store: mem.store }), /SSL connection has been closed unexpectedly/);
-    assert.equal(bin.mainDumps(), 1);
+  for (const auth of ["off", "default"]) {
+    await t.test(`the interrupted upload never finishes cleaning up (auth ${auth}): no second dump into the same file`, async (t) => {
+      const bin = droppingPgDump(t, { drops: 1 });
+      const mem = memoryStore({ hangMainAbort: 1 });
+      await assert.rejects(runBackup({ ...config, auth }, { store: mem.store }), /SSL connection has been closed unexpectedly/);
+      assert.equal(bin.mainDumps(), 1);
+    });
+  }
+
+  await t.test("a retry inside the redo can't skip the cleanup check either", async (t) => {
+    droppingPgDump(t, { drops: 1, poolFull: true });
+    const mem = memoryStore({ hangMainAbort: 2 });
+    await assert.rejects(runBackup(config, { store: mem.store }), /still being cleaned up/);
+    assert.equal(mem.uploads.length, 2);
+    assert.equal(mem.files.has("dump.pgcustom"), false);
   });
 
   // 旧的 auth.dump 上传没了结时再写同一个键,会被它晚到的写入盖掉、或被它晚到的清理删掉:manifest 记的就对不上了
   for (const [name, storeOptions, dumpOptions] of [
     ["its upload still being confirmed", { lateAuthWrite: true }, { slowDrop: true }],
     ["its cancelled upload still cleaning up", { slowAuthCleanup: true }, { slowDrop: true }],
+    ["its upload confirmed while its cleanup still runs", { cleanupAfterDone: true }, { slowDrop: true }],
     ["its upload unconfirmed since an earlier fallback", { lateAuthWrite: true }, { failSnapshot: true }],
   ]) {
     await t.test(`with Auth, ${name}: the database is redone, Auth is reported as failed`, async (t) => {
@@ -272,7 +302,7 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
       await mem.land();
       wholeDump(manifest, mem);
       assert.equal(manifest.auth.status, "failed", JSON.stringify(manifest.auth));
-      assert.match(manifest.auth.reason, /hadn't settled/);
+      assert.match(manifest.auth.reason, /still being cleaned up/);
     });
   }
 
