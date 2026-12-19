@@ -448,12 +448,20 @@ export function withTcpKeepalives(connString: string): string {
  * 认证失败、权限不够、找不到表这类重来也没用的不算。只认 pg_dump 自己的报错:上传一侧也会报连接被重置,那不是源库断线
  */
 export function connectionDropped(error: unknown): boolean {
-  const text = String((error as Error)?.message ?? error);
-  if (!text.startsWith("pg_dump exited with code")) return false;
-  return /SSL connection has been closed unexpectedly|server closed the connection unexpectedly|could not receive data from server|connection to server was lost|Connection reset by peer|SSL SYSCALL error: EOF detected|terminating connection due to administrator command|the database system is (?:starting up|shutting down|in recovery mode|not yet accepting connections)|failed: Connection refused/i.test(
-    text
-  );
+  return DROPPED_CONNECTION.test(String((error as Error)?.message ?? error));
 }
+
+// 只认诊断行开头的说法:报错后面会回显 COPY 命令,带引号的表名列名可以含任何字样,不能拿整段来匹配。
+// "pg_dump exited with code" 是 streamPgDump 加的;pg_dump 15 起细节行是 "detail: ",14 及更早是 "error: "
+const DROPPED_CONNECTION = new RegExp(
+  "^(?:pg_dump exited with code \\d+: )?pg_dump: (?:error: |detail: )?" +
+    "(?:Error message from server: |query failed: |connection to server .*? failed: )?(?:FATAL: +)?" +
+    "(?:server closed the connection unexpectedly|SSL connection has been closed unexpectedly|SSL error: unexpected eof" +
+    "|SSL SYSCALL error: (?:EOF detected|Connection timed out|Connection reset by peer)|could not receive data from server" +
+    "|connection to server was lost|Connection reset by peer|Connection refused|terminating connection due to administrator command" +
+    "|the database system is (?:starting up|shutting down|in recovery mode|not yet accepting connections))",
+  "im"
+);
 
 /**
  * 断线后重读元数据时,源库一时连不上或又断了(正在重启、网络还没恢复):过一会儿再试有意义。
@@ -1111,7 +1119,7 @@ function uploadTracker(file: string, guard: () => boolean) {
   const canRewrite = () => uploads.every((settled) => settled());
   const start = (body: Readable, upload: (body: Readable) => DumpUpload): DumpUpload => {
     if (guard() && !canRewrite()) {
-      throw new Error(`an interrupted upload of ${file} is still being cleaned up, so it can't be written again safely`);
+      throw new Error(`an interrupted upload of ${file} is still being cleaned up, so it cannot be written again safely`);
     }
     let written = false;
     let cleaned = false;
@@ -1140,6 +1148,11 @@ export async function runBackup(
     storage?: StorageSyncOptions;
     /** 增量备份的调用方用(见 IncrementalHooks);不传时与之前逐字节一致 */
     incremental?: IncrementalHooks;
+    /**
+     * 主 dump 的连接中途被断时,这次备份里就整份重导(次数和间隔见 DROPPED_CONNECTION_RETRY_DELAYS_MS)。省略 = 不重导。
+     * 命令行打开它;自己会排队重跑失败备份的调用方别开:两层重试会相乘,对方的库会被一遍遍整库读
+     */
+    restartDroppedDump?: boolean;
   } = {}
 ): Promise<Manifest> {
   // 增量钩子:空的或不像快照号的 id 会让主 dump 不带 --snapshot 照常成功,却被报成导入了快照。调用方的错,开工前就拒绝
@@ -1229,12 +1242,17 @@ export async function runBackup(
   // 钩子路径改用引擎自己的快照、又没另备 auth.dump 时那次 planAuth 的结论(见 ownSnapshotBackup)
   let ownSnapshotAuth: AuthSection | undefined;
   // 只在元数据确实来自调用方快照时才需要;连接名额一时满了(刚放掉的 Auth 连接还没退出)稍等再试,和普通重导同一个规矩
+  // 最近一次重读元数据的错误:断线重导据此分清是源库连不上,还是上传那边的网络错误
+  let refreshError: unknown;
   const refreshMetadata = async (): Promise<{ relationBytes: number | null }> => {
     underSnapshot = false;
     await retryWhenConnectionsFull(async () => {
       db = await inspectDatabase(config.databaseUrl, config.schemas);
       grantsBeforeDump = await readGrants(config.databaseUrl, db.schemas);
       rolesBeforeDump = await readRoleNames(config.databaseUrl, db.schemas);
+    }).catch((error: unknown) => {
+      refreshError = error;
+      throw error;
     });
     // 主 dump 带不带 Auth、要不要提醒 token,都按重读的元数据重算(快照前后 auth 里的表变了,普通 dump 里的就跟着变)。
     // 结论不取决于主 dump 的(目标放不了、名字不普通、库太老),照旧
@@ -1330,9 +1348,9 @@ export async function runBackup(
   // 重导都按普通方式重读元数据,再用引擎自己的快照做(Auth 一起重做,主库和 Auth 还是同一刻)
   const redumpAfterDrop = async (firstError: unknown): Promise<{ bytes: number; sha256: string }> => {
     let error = firstError;
-    let retryable = connectionDropped(error);
-    for (const waitMs of DROPPED_CONNECTION_RETRY_DELAYS_MS) {
-      if (!retryable) break;
+    for (const waitMs of opts.restartDroppedDump ? DROPPED_CONNECTION_RETRY_DELAYS_MS : []) {
+      // 数据库可能正在重启:重读元数据时连不上也算断线,剩下的重试照用(里层的重试也会重读元数据)
+      if (!connectionDropped(error) && !(error === refreshError && sourceUnreachable(error))) break;
       log.warn(
         `Lost the connection to the database (${shortReason(error)}); ` +
           `starting the dump over in ${Math.round(waitMs / 1000)}s.`
@@ -1345,25 +1363,17 @@ export async function runBackup(
       await new Promise((resolve) => setTimeout(resolve, waitMs));
       // 旧的主 dump 上传还没清理完就不重导,按原来的错误报失败;旧的 auth.dump 没清理完只影响 Auth(写入口会拒绝,记 failed)
       if (!mainUploads.canRewrite()) {
-        log.warn("The interrupted upload is still being cleaned up, so the dump can't be started over safely.");
+        log.warn("The interrupted upload is still being cleaned up, so the dump cannot be started over safely.");
         break;
       }
       redumping = true;
       try {
         await refreshMetadata();
-      } catch (next) {
-        // 数据库可能正在重启:这次连不上也算一次,剩下的重试照用
-        error = next;
-        retryable = sourceUnreachable(next);
-        continue;
-      }
-      try {
         const again = await ownSnapshotBackup();
         if (again.auth) auth = again.auth;
         return again.main;
       } catch (next) {
         error = next;
-        retryable = connectionDropped(next);
       }
     }
     throw error;

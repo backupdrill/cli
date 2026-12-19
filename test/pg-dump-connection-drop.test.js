@@ -59,12 +59,20 @@ test("connectionDropped recognizes a connection cut mid-dump, not other failures
     'pg_dump exited with code 1: pg_dump: error: Dumping the contents of table "instagram_posts" failed: PQgetCopyData() failed.\n' +
     "pg_dump: detail: Error message from server: SSL connection has been closed unexpectedly";
   assert.equal(connectionDropped(new Error(dropped)), true);
-  assert.equal(connectionDropped(new Error("pg_dump exited with code 1: server closed the connection unexpectedly")), true);
-  assert.equal(connectionDropped(new Error("pg_dump exited with code 1: could not receive data from server: Connection timed out")), true);
-  assert.equal(connectionDropped(new Error("pg_dump exited with code 1: FATAL:  the database system is starting up")), true);
+  assert.equal(connectionDropped(new Error("pg_dump exited with code 1: pg_dump: error: query failed: server closed the connection unexpectedly")), true);
+  assert.equal(connectionDropped(new Error("pg_dump exited with code 1: pg_dump: error: could not receive data from server: Connection timed out")), true);
+  assert.equal(connectionDropped(new Error('pg_dump exited with code 1: pg_dump: error: connection to server at "db.example.com" (192.0.2.1), port 5432 failed: FATAL:  the database system is starting up')), true);
   assert.equal(connectionDropped(new Error('pg_dump exited with code 1: FATAL: password authentication failed for user "postgres"')), false);
   assert.equal(connectionDropped(new Error("pg_dump exited with code 1: permission denied for table secrets")), false);
   assert.equal(connectionDropped(new Error("too many connections")), false);
+  for (const detail of ["SSL error: unexpected eof while reading", "SSL SYSCALL error: Connection timed out"]) {
+    assert.equal(connectionDropped(new Error(dropped.replace("SSL connection has been closed unexpectedly", detail))), true, detail);
+  }
+  // 本地内存不够也报 PQgetCopyData() failed;回显的列名里可以有任何字样
+  const outOfMemory =
+    dropped.replace("SSL connection has been closed unexpectedly", "out of memory") +
+    '\npg_dump: detail: Command was: COPY public.t (id, "server closed the connection unexpectedly") TO stdout;';
+  assert.equal(connectionDropped(new Error(outOfMemory)), false);
   // 上传一侧的连接被重置不是源库断线
   assert.equal(connectionDropped(new Error("read ECONNRESET: Connection reset by peer")), false);
 });
@@ -236,23 +244,31 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
   await t.test("without Auth: the cut-off upload never completes, the second one does", async (t) => {
     const bin = droppingPgDump(t, { drops: 1 });
     const mem = memoryStore();
-    const manifest = await runBackup(config, { store: mem.store });
+    const manifest = await runBackup(config, { store: mem.store, restartDroppedDump: true });
     assert.equal(bin.mainDumps(), 2);
     assert.deepEqual(mem.uploads.map((u) => u.outcome), ["failed", "completed"]);
     wholeDump(manifest, mem);
   });
 
+  await t.test("library callers that schedule their own retries: one dump, then the original error", async (t) => {
+    const bin = droppingPgDump(t, { drops: 1 });
+    const mem = memoryStore();
+    await assert.rejects(runBackup(config, { store: mem.store }), /SSL connection has been closed unexpectedly/);
+    assert.equal(bin.mainDumps(), 1);
+    assert.equal(mem.files.has("dump.pgcustom"), false);
+  });
+
   await t.test("a third drop gives up, and no dump is left behind", async (t) => {
     const bin = droppingPgDump(t, { drops: 99 });
     const mem = memoryStore();
-    await assert.rejects(runBackup(config, { store: mem.store }), /SSL connection has been closed unexpectedly/);
+    await assert.rejects(runBackup(config, { store: mem.store, restartDroppedDump: true }), /SSL connection has been closed unexpectedly/);
     assert.equal(bin.mainDumps(), 3);
     assert.equal(mem.files.has("dump.pgcustom"), false);
   });
 
   await t.test("any other failure isn't retried", async (t) => {
     const bin = droppingPgDump(t, { drops: 99, message: "ERROR: permission denied for table big" });
-    await assert.rejects(runBackup(config, { store: memoryStore().store }), /permission denied/);
+    await assert.rejects(runBackup(config, { store: memoryStore().store, restartDroppedDump: true }), /permission denied/);
     assert.equal(bin.mainDumps(), 1);
   });
 
@@ -262,7 +278,7 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
     const mem = memoryStore({
       onMainAbort: () => sql(databaseUrl, "insert into auth.users (id, email) values ('55555555-5555-5555-5555-555555555555', 'late@example.test')"),
     });
-    const manifest = await runBackup({ ...config, auth: "default" }, { store: mem.store });
+    const manifest = await runBackup({ ...config, auth: "default" }, { store: mem.store, restartDroppedDump: true });
     assert.equal(bin.mainDumps(), 2);
     assert.equal(bin.authDumps(), 2);
     wholeDump(manifest, mem);
@@ -275,7 +291,7 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
     await t.test(`the interrupted upload never finishes cleaning up (auth ${auth}): no second dump into the same file`, async (t) => {
       const bin = droppingPgDump(t, { drops: 1 });
       const mem = memoryStore({ hangMainAbort: 1 });
-      await assert.rejects(runBackup({ ...config, auth }, { store: mem.store }), /SSL connection has been closed unexpectedly/);
+      await assert.rejects(runBackup({ ...config, auth }, { store: mem.store, restartDroppedDump: true }), /SSL connection has been closed unexpectedly/);
       assert.equal(bin.mainDumps(), 1);
     });
   }
@@ -283,7 +299,7 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
   await t.test("a retry inside the redo can't skip the cleanup check either", async (t) => {
     droppingPgDump(t, { drops: 1, poolFull: true });
     const mem = memoryStore({ hangMainAbort: 2 });
-    await assert.rejects(runBackup(config, { store: mem.store }), /still being cleaned up/);
+    await assert.rejects(runBackup(config, { store: mem.store, restartDroppedDump: true }), /still being cleaned up/);
     assert.equal(mem.uploads.length, 2);
     assert.equal(mem.files.has("dump.pgcustom"), false);
   });
@@ -298,7 +314,7 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
     await t.test(`with Auth, ${name}: the database is redone, Auth is reported as failed`, async (t) => {
       droppingPgDump(t, { drops: 1, ...dumpOptions });
       const mem = memoryStore(storeOptions);
-      const manifest = await runBackup({ ...config, auth: "default" }, { store: mem.store });
+      const manifest = await runBackup({ ...config, auth: "default" }, { store: mem.store, restartDroppedDump: true });
       await mem.land();
       wholeDump(manifest, mem);
       assert.equal(manifest.auth.status, "failed", JSON.stringify(manifest.auth));
@@ -319,6 +335,7 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
       const snapshotId = (await holder.query("select pg_export_snapshot() as id")).rows[0].id;
       const manifest = await runBackup({ ...config, auth }, {
         store: mem.store,
+        restartDroppedDump: true,
         incremental: {
           snapshotId,
           tap: (copy) => {

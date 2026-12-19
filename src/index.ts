@@ -107,7 +107,7 @@ program
           },
         },
       });
-      const manifest = await runBackup(config);
+      const manifest = await runBackup(config, { restartDroppedDump: true });
       const tables = `${manifest.database.tableCount} tables`;
       const partial = manifest.storage?.partial;
       // Storage 没备全时不说 "Backup complete":先说 Storage 的问题,再说数据库存好了
