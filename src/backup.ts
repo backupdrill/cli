@@ -454,6 +454,16 @@ export function connectionDropped(error: unknown): boolean {
   );
 }
 
+/**
+ * 断线后重读元数据时,源库一时连不上或又断了(正在重启、网络还没恢复):过一会儿再试有意义。
+ * 只用在连源库的查询上,不拿来判断上传的错误。08* 是连接类错误,57P01–57P03 是服务端正在关闭、崩溃恢复、还没起来
+ */
+export function sourceUnreachable(error: unknown): boolean {
+  const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
+  if (typeof code === "string" && /^(08...|57P0[123]|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)$/.test(code)) return true;
+  return /^(Connection terminated|timeout expired)/i.test(String(message ?? ""));
+}
+
 /** 主 dump 断线后整份重导前等多久(导出供测试调短);最多重导的次数 = 数组长度 */
 export const DROPPED_CONNECTION_RETRY_DELAYS_MS: number[] = [30_000, 120_000];
 
@@ -617,6 +627,9 @@ async function streamPgDump(opts: {
 
   return { bytes, sha256: hash.digest("hex") };
 }
+
+/** 主 dump 往哪写:只用到快照存储的这一个动作 */
+type DumpWriter = Pick<SnapshotWriter, "uploadDump">;
 
 type ReadableAuth = Extract<Awaited<ReturnType<typeof inspectAuth>>, { readable: true }>;
 
@@ -816,7 +829,7 @@ async function prepareAuthDump(
  */
 async function dumpWithAuth(
   config: BackupConfig,
-  writer: SnapshotWriter,
+  writer: DumpWriter,
   pgDumpBin: string,
   relationBytes: number | null,
   mode: AuthMode,
@@ -987,7 +1000,7 @@ function connectionsFull(error: unknown): boolean {
  */
 async function plainDumpAfterAuthReleased(
   config: BackupConfig,
-  writer: SnapshotWriter,
+  writer: DumpWriter,
   pgDumpBin: string,
   relationBytes: number | null,
   hooks?: IncrementalHooks,
@@ -1069,7 +1082,7 @@ const STORAGE_REASON_TEXT: Record<StorageNotCopiedReason, string> = {
  */
 async function dumpUnderCallerSnapshot(
   config: BackupConfig,
-  writer: SnapshotWriter,
+  writer: DumpWriter,
   pgDumpBin: string,
   relationBytes: number | null,
   hooks: IncrementalHooks,
@@ -1115,12 +1128,15 @@ function trackUpload(
     uploads.push(state);
     const started = upload(body);
     started.done.then(() => (state.settled = true), () => {});
+    // 叫停回调和失败收尾可能各中止一次:只做一遍、都等同一次清理,免得第二次先返回就被当成清理完了
+    let aborting: Promise<void> | null = null;
     return {
       done: started.done,
-      abort: async () => {
-        await started.abort();
-        if (!body.readableEnded) state.settled = true;
-      },
+      abort: () =>
+        (aborting ??= (async () => {
+          await started.abort();
+          if (!body.readableEnded) state.settled = true;
+        })()),
     };
   };
 }
@@ -1275,8 +1291,12 @@ export async function runBackup(
   // Auth 导入不了它、主 dump 和 Auth 一起起不来),这次就不再用调用方的快照,改用引擎自己的快照,
   // 和不带钩子的备份一样照常出带 auth.dump 的全量(主库和 Auth 还是同一刻)。增量这一天不计数,客户这天的备份不缺 Auth
   const separateAuth = authInMainDump(authMode, db, false) === null;
-  // 每次 auth.dump 上传有没有了结:断线重导要写同一个键,没了结的旧上传会盖掉或删掉新的那份(见 trackUpload)
+  // 每次主 dump、auth.dump 上传有没有了结:断线重导要写同一个键,没了结的旧上传会盖掉或删掉新的那份(见 trackUpload)
   const authUploads: Array<{ settled: boolean }> = [];
+  const mainUploads: Array<{ settled: boolean }> = [];
+  const dumpWriter: DumpWriter = {
+    uploadDump: (body, relationBytes) => trackUpload((stream) => writer.uploadDump(stream, relationBytes), mainUploads)(body),
+  };
   const planTrackedAuth = async (snapshotId?: string): Promise<AuthPlan> => {
     const plan = await planAuth(writer, authMode, db, config.databaseUrl, snapshotId);
     return plan.kind === "dump" ? { ...plan, upload: trackUpload(plan.upload, authUploads) } : plan;
@@ -1286,12 +1306,12 @@ export async function runBackup(
     const plan = await planTrackedAuth();
     authPlan = plan;
     if (plan.kind === "dump") {
-      return dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, plan, hooks, refreshBeforeRetry, { callerToldPlain: true });
+      return dumpWithAuth(config, dumpWriter, pgDumpBin, db.relationBytes, authMode, plan, hooks, refreshBeforeRetry, { callerToldPlain: true });
     }
     // 不另备 auth.dump(自己的快照也建不起来、目标放不了、auth 进了主 dump……):主 dump 按普通方式导,
     // Auth 先按这次的结论记;重试前重读元数据时照常重算(refreshMetadata)
     if (plan.kind === "settled") auth = ownSnapshotAuth = plan.section;
-    const main = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks, refreshBeforeRetry, { releasableSent: true });
+    const main = await plainDumpAfterAuthReleased(config, dumpWriter, pgDumpBin, db.relationBytes, hooks, refreshBeforeRetry, { releasableSent: true });
     return { main };
   };
   // 调用方的快照读元数据时就用不了:主 dump 不在那个快照里,Auth 也不去导入它。
@@ -1322,10 +1342,11 @@ export async function runBackup(
   // 重导都按普通方式重读元数据,再用引擎自己的快照做(Auth 一起重做,主库和 Auth 还是同一刻)
   const redumpAfterDrop = async (firstError: unknown): Promise<{ bytes: number; sha256: string }> => {
     let error = firstError;
+    let retryable = connectionDropped(error);
     for (const waitMs of DROPPED_CONNECTION_RETRY_DELAYS_MS) {
-      if (!connectionDropped(error)) break;
+      if (!retryable) break;
       log.warn(
-        `The database connection dropped during the dump (${shortReason(error)}); ` +
+        `Lost the connection to the database (${shortReason(error)}); ` +
           `starting the dump over in ${Math.round(waitMs / 1000)}s.`
       );
       // 还在调用方的快照里:重导不再用它,先说这次是 plain、快照可以放了
@@ -1334,21 +1355,34 @@ export async function runBackup(
         callHook(() => hooks?.onSnapshotReleasable?.());
       }
       await new Promise((resolve) => setTimeout(resolve, waitMs));
+      // 断掉那次的上传还没清理完:它可能晚于重导的那份删掉同一个文件,不能再写,按原来的错误报失败
+      if (mainUploads.some((upload) => !upload.settled)) {
+        log.warn("The interrupted upload is still being cleaned up, so the dump can't be started over safely.");
+        break;
+      }
       try {
         await refreshMetadata();
+      } catch (next) {
+        // 数据库可能正在重启:这次连不上也算一次,剩下的重试照用
+        error = next;
+        retryable = sourceUnreachable(next);
+        continue;
+      }
+      try {
         if (authUploads.some((upload) => !upload.settled)) {
           // 之前的 auth.dump 可能晚到,或者它的清理还没做完:只重导数据库,Auth 如实记没备上
           auth = {
             status: "failed",
             reason: "the database connection dropped during the dump, and the Auth archive's first upload hadn't settled when the dump was redone",
           };
-          return await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks, refreshBeforeRetry, { releasableSent: true });
+          return await plainDumpAfterAuthReleased(config, dumpWriter, pgDumpBin, db.relationBytes, hooks, refreshBeforeRetry, { releasableSent: true });
         }
         const again = await ownSnapshotBackup();
         if (again.auth) auth = again.auth;
         return again.main;
       } catch (next) {
         error = next;
+        retryable = connectionDropped(next);
       }
     }
     throw error;
@@ -1362,7 +1396,7 @@ export async function runBackup(
       ({ bytes, sha256 } = result.main);
       if (result.auth) auth = result.auth;
     } else if (authPlan.kind === "dump") {
-      const result = await dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, authPlan, hooks, refreshForPlain, {
+      const result = await dumpWithAuth(config, dumpWriter, pgDumpBin, db.relationBytes, authMode, authPlan, hooks, refreshForPlain, {
         // 用调用方的快照时,主 dump 起不来就改用引擎自己的快照(先按普通方式重读元数据和授权)
         ...(pinned
           ? {
@@ -1377,16 +1411,16 @@ export async function runBackup(
       ({ bytes, sha256 } = result.main);
       auth = result.auth;
     } else if (snapshotHooks) {
-      ({ bytes, sha256 } = await dumpUnderCallerSnapshot(config, writer, pgDumpBin, db.relationBytes, snapshotHooks, callerSnapshotId!, refreshForPlain));
+      ({ bytes, sha256 } = await dumpUnderCallerSnapshot(config, dumpWriter, pgDumpBin, db.relationBytes, snapshotHooks, callerSnapshotId!, refreshForPlain));
     } else if (hooks) {
       // 调用方的快照读不到:按普通方式导,副本和通知照常给调用方(plain 和"可以放快照"在上面读元数据之前就发过了,不再发第二次)
-      ({ bytes, sha256 } = await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks, refreshBeforeRetry, { releasableSent: true }));
+      ({ bytes, sha256 } = await plainDumpAfterAuthReleased(config, dumpWriter, pgDumpBin, db.relationBytes, hooks, refreshBeforeRetry, { releasableSent: true }));
     } else {
       ({ bytes, sha256 } = await streamPgDump({
         databaseUrl: config.databaseUrl,
         pgDumpBin,
         args: mainDumpArgs(config.schemas),
-        upload: (body) => writer.uploadDump(body, db.relationBytes),
+        upload: (body) => dumpWriter.uploadDump(body, db.relationBytes),
         // 断线后会重导、写同一个键:失败这次绝不能正常结束上传,免得半截的转储盖掉重导的那份
         endOnlyOnSuccess: true,
       }));

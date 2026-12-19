@@ -10,7 +10,8 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import pg from "pg";
 import {
-  DROPPED_CONNECTION_RETRY_DELAYS_MS, connectionDropped, pgDumpConnection, runBackup, withTcpKeepalives,
+  DROPPED_CONNECTION_RETRY_DELAYS_MS, connectionDropped, pgDumpConnection, runBackup, sourceUnreachable,
+  withTcpKeepalives,
 } from "../dist/backup.js";
 import { SETUP, sql, startPostgres } from "./auth-fixtures.js";
 
@@ -67,6 +68,16 @@ test("connectionDropped recognizes a connection cut mid-dump, not other failures
   assert.equal(connectionDropped(new Error("read ECONNRESET: Connection reset by peer")), false);
 });
 
+test("sourceUnreachable: a database that is restarting or briefly unreachable, not a query that failed", () => {
+  for (const code of ["57P03", "57P01", "08006", "ECONNREFUSED", "ECONNRESET"]) {
+    assert.equal(sourceUnreachable(Object.assign(new Error("x"), { code })), true, code);
+  }
+  assert.equal(sourceUnreachable(new Error("Connection terminated unexpectedly")), true);
+  for (const code of ["28P01", "42501", "42P01"]) {
+    assert.equal(sourceUnreachable(Object.assign(new Error("x"), { code })), false, code);
+  }
+});
+
 /**
  * 主 dump 的前 drops 次只写出一小段就报断线退出,之后交给真的 pg_dump;auth.dump 不受影响。
  * slowDrop:断线前先等一会儿,让并行的 Auth 导出做完。
@@ -81,6 +92,7 @@ function droppingPgDump(t, { drops, message = "SSL connection has been closed un
     wrapper,
     `#!/bin/sh
 case "$*" in
+  *--table=auth.users*) echo auth >> "${calls}" ;;
   *--snapshot=*--schema=*)
     if [ -n "${failSnapshot ? 1 : ""}" ]; then sleep 2; echo 'pg_dump: error: invalid snapshot identifier' >&2; exit 1; fi ;;
 esac
@@ -109,15 +121,18 @@ exec "${realPgDump}" "$@"
     DROPPED_CONNECTION_RETRY_DELAYS_MS.splice(0, Infinity, ...previousDelays);
     rmSync(dir, { recursive: true, force: true });
   });
-  return { mainDumps: () => readFileSync(calls, "utf8").split("\n").filter(Boolean).length };
+  const count = (kind) => readFileSync(calls, "utf8").split("\n").filter((line) => line === kind).length;
+  return { mainDumps: () => count("main"), authDumps: () => count("auth") };
 }
 
 /**
  * 只写的内存存储。uploads 记每次主 dump 上传的结局。第一次的 auth.dump 上传可以注入:
  *  - lateAuthWrite:正文收完了但不确认,直到 land() 才落进来(晚到的写入)
- *  - slowAuthCleanup:正文一直收不完(只读第一块),中止后的清理直到 land() 才删文件(像 Google Drive)
+ *  - hangMainAbort:第一次主 dump 的中止永远做不完
+ *  - onMainFailed:主 dump 的上传失败时调一次(趁重导之前改源库)
+ *  - slowAuthCleanup:正文一直收不完(只读第一块),中止后的清理直到 land() 才删文件(像 Google Drive);第二次中止立刻返回
  */
-function memoryStore({ lateAuthWrite = false, slowAuthCleanup = false } = {}) {
+function memoryStore({ lateAuthWrite = false, slowAuthCleanup = false, hangMainAbort = false, onMainFailed } = {}) {
   const files = new Map();
   let authUploads = 0;
   let land;
@@ -125,9 +140,11 @@ function memoryStore({ lateAuthWrite = false, slowAuthCleanup = false } = {}) {
   const uploadAuthDump = (body) => {
     const first = ++authUploads === 1;
     if (first && slowAuthCleanup) {
+      let aborts = 0;
       return {
         done: new Promise((_, reject) => body.once("error", reject)),
         abort: async () => {
+          if (++aborts > 1) return;
           await landed;
           files.delete("auth.dump");
         },
@@ -165,12 +182,13 @@ function memoryStore({ lateAuthWrite = false, slowAuthCleanup = false } = {}) {
           uploads.push(upload);
           const done = collect("dump.pgcustom", body).then(
             () => void (upload.outcome = "completed"),
-            (error) => {
+            async (error) => {
               upload.outcome = "failed";
+              await onMainFailed?.();
               throw error;
             }
           );
-          return { done, abort: async () => {} };
+          return { done, abort: () => (hangMainAbort && uploads.length === 1 ? new Promise(() => {}) : Promise.resolve()) };
         },
         uploadAuthDump,
         writeRecoveryDoc: async () => {},
@@ -219,14 +237,26 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
     assert.equal(bin.mainDumps(), 1);
   });
 
-  await t.test("with Auth: both archives are redone and Auth is included", async (t) => {
+  await t.test("with Auth: both archives are redone under a new snapshot", async (t) => {
     const bin = droppingPgDump(t, { drops: 1, slowDrop: true });
-    const mem = memoryStore();
+    // 第一次断线之后、重导之前多一个用户:新归档和 manifest 都要有,证明 Auth 也重新导出了
+    const mem = memoryStore({
+      onMainFailed: () => sql(databaseUrl, "insert into auth.users (id, email) values ('55555555-5555-5555-5555-555555555555', 'late@example.test')"),
+    });
     const manifest = await runBackup({ ...config, auth: "default" }, { store: mem.store });
     assert.equal(bin.mainDumps(), 2);
+    assert.equal(bin.authDumps(), 2);
     wholeDump(manifest, mem);
     assert.equal(manifest.auth.status, "included", JSON.stringify(manifest.auth));
+    assert.equal(manifest.auth.rows.users, 5);
     assert.equal(createHash("sha256").update(mem.files.get("auth.dump")).digest("hex"), manifest.auth.dump.sha256);
+  });
+
+  await t.test("the interrupted upload never finishes cleaning up: no second dump into the same file", async (t) => {
+    const bin = droppingPgDump(t, { drops: 1 });
+    const mem = memoryStore({ hangMainAbort: true });
+    await assert.rejects(runBackup({ ...config, auth: "default" }, { store: mem.store }), /SSL connection has been closed unexpectedly/);
+    assert.equal(bin.mainDumps(), 1);
   });
 
   // 旧的 auth.dump 上传没了结时再写同一个键,会被它晚到的写入盖掉、或被它晚到的清理删掉:manifest 记的就对不上了
