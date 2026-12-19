@@ -33,6 +33,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      dist-id: ${{ steps.dist.outputs.artifact-id }}
     steps:
       - name: Check the release
         if: github.event_name == 'workflow_dispatch'
@@ -80,8 +82,10 @@ jobs:
       - name: Build
         run: npm run build
 
-      # Uploaded before any test runs, so nothing the tests do can change it.
+      # Uploaded before any test runs, and fetched below by ID: a replaced upload
+      # gets a new ID, so what is published is always this one.
       - name: Keep the build for the jobs below
+        id: dist
         uses: actions/upload-artifact@v7
         with:
           name: dist
@@ -89,8 +93,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # --ignore-scripts skips pretest, which would compile again: the tests run on
+      # the files uploaded above.
       - name: Test
-        run: npm test
+        run: npm test --ignore-scripts
 
   # Packs the kept build the way the publish job does, then installs and runs it,
   # so a broken package shows up on the PR and not at release time.
@@ -111,7 +117,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: dist
+          artifact-ids: ${{ needs.test.outputs.dist-id }}
           path: dist
 
       - name: Pack, install and run
@@ -125,7 +131,9 @@ jobs:
           npm install --ignore-scripts "./backupdrill-$version.tgz"
           test "$(npx --no-install backupdrill --version)" = "$version"
           node --input-type=module -e 'await import("backupdrill")'
-          grep -q "backupdrill@$version" node_modules/backupdrill/plugin/skills/supabase-backup/SKILL.md
+          for file in SKILL.md assets/scheduled-backup.yml references/postgres-backup-basics.md; do
+            grep -q "backupdrill@$version" "node_modules/backupdrill/plugin/skills/supabase-backup/$file"
+          done
 
   publish:
     if: github.event_name == 'workflow_dispatch'
@@ -169,7 +177,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: dist
+          artifact-ids: ${{ needs.test.outputs.dist-id }}
           path: dist
 
       # The branch may have moved while the tests ran. prepublishOnly would build and
