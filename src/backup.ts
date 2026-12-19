@@ -523,8 +523,8 @@ async function streamPgDump(opts: {
   dump.stderr.on("data", (d: Buffer) => {
     stderr += d.toString();
   });
-  // endOnlyOnSuccess(auth.dump 用):pg_dump 成功退出才结束上传流,失败就带错中断,上传因此完不成——
-  // 不在用户桶里留下一个空的或半截的 auth.dump。主 dump 不传这个选项,行为与之前一致
+  // endOnlyOnSuccess(主 dump 和 auth.dump 都传):pg_dump 成功退出才结束上传流,失败就带错中断,上传因此完不成——
+  // 不在用户桶里留下一个空的或半截的归档,也不会晚到盖掉重导的那份
   const output = opts.rewrite ? opts.rewrite(dump.stdout) : dump.stdout;
   output.pipe(meter, { end: !opts.endOnlyOnSuccess });
   if (opts.endOnlyOnSuccess) {
@@ -834,8 +834,6 @@ async function dumpWithAuth(
      * (runBackup 改用引擎自己的快照照常做带 auth.dump 的全量)
      */
     ownSnapshotFallback?: () => Promise<{ main: { bytes: number; sha256: string }; auth: AuthSection }>;
-    /** 主 dump 中途失败时,auth.dump 已经整份交给上传、却还没确认写完:它可能晚到,同一个键这次不能再写 */
-    onAuthUploadUnsettled?: () => void;
   } = {}
 ): Promise<{ main: { bytes: number; sha256: string }; auth: AuthSection }> {
   const { shared, inspection } = plan;
@@ -849,7 +847,6 @@ async function dumpWithAuth(
   const authAbort = new AbortController();
   // 这次的 auth.dump 是不是已经完整交给了上传(pg_dump 正常结束、上传流已结束):改用自己的快照重做 Auth 前要看(见下)
   let authBodyEnded = false;
-  let authWritten = false;
   const authRun = streamPgDump({
     databaseUrl: config.databaseUrl,
     pgDumpBin,
@@ -863,10 +860,7 @@ async function dumpWithAuth(
     // 2.11.1 起:待处理的找回密码、邮箱确认等 token 不进桶(见 auth-archive.ts)
     rewrite: scrubPendingAuthTokens,
   }).then(
-    (result) => {
-      authWritten = true;
-      return { ok: true as const, ...result };
-    },
+    (result) => ({ ok: true as const, ...result }),
     (error: unknown) => ({ ok: false as const, error })
   );
   void authRun.finally(() => markAuthStarted());
@@ -933,7 +927,6 @@ async function dumpWithAuth(
       );
       return { main: plain, auth: authNotDone(mode, "snapshot_unavailable") };
     }
-    if (authBodyEnded && !authWritten) options.onAuthUploadUnsettled?.();
     throw error;
   }
 
@@ -1109,6 +1102,29 @@ async function dumpUnderCallerSnapshot(
   }
 }
 
+/**
+ * 记下一种上传每次有没有了结(之后再写同一个键才安全):确认写完了;或者正文没交完就中止、而且中止的清理也做完了。
+ * 正文已经整份交出去的,中止了也不算了结:取消不保证请求没到,它可能晚于后一次落桶
+ */
+function trackUpload(
+  upload: (body: Readable) => DumpUpload,
+  uploads: Array<{ settled: boolean }>
+): (body: Readable) => DumpUpload {
+  return (body) => {
+    const state = { settled: false };
+    uploads.push(state);
+    const started = upload(body);
+    started.done.then(() => (state.settled = true), () => {});
+    return {
+      done: started.done,
+      abort: async () => {
+        await started.abort();
+        if (!body.readableEnded) state.settled = true;
+      },
+    };
+  };
+}
+
 /** pg_export_snapshot() 给出的快照号的样子;调用方传来的快照号先按它核 */
 const SNAPSHOT_ID_PATTERN = /^[0-9A-F]+-[0-9A-F]+(?:-[0-9]+)?$/i;
 
@@ -1259,19 +1275,18 @@ export async function runBackup(
   // Auth 导入不了它、主 dump 和 Auth 一起起不来),这次就不再用调用方的快照,改用引擎自己的快照,
   // 和不带钩子的备份一样照常出带 auth.dump 的全量(主库和 Auth 还是同一刻)。增量这一天不计数,客户这天的备份不缺 Auth
   const separateAuth = authInMainDump(authMode, db, false) === null;
-  let authUploadUnsettled = false;
-  const onAuthUploadUnsettled = () => {
-    authUploadUnsettled = true;
+  // 每次 auth.dump 上传有没有了结:断线重导要写同一个键,没了结的旧上传会盖掉或删掉新的那份(见 trackUpload)
+  const authUploads: Array<{ settled: boolean }> = [];
+  const planTrackedAuth = async (snapshotId?: string): Promise<AuthPlan> => {
+    const plan = await planAuth(writer, authMode, db, config.databaseUrl, snapshotId);
+    return plan.kind === "dump" ? { ...plan, upload: trackUpload(plan.upload, authUploads) } : plan;
   };
   const ownSnapshotBackup = async (): Promise<{ main: { bytes: number; sha256: string }; auth?: AuthSection }> => {
     // 按当前元数据重新定(期间 auth 可能进了备份范围):这之后重读元数据、重算 Auth 都按这次的计划
-    const plan = await planAuth(writer, authMode, db, config.databaseUrl);
+    const plan = await planTrackedAuth();
     authPlan = plan;
     if (plan.kind === "dump") {
-      return dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, plan, hooks, refreshBeforeRetry, {
-        callerToldPlain: true,
-        onAuthUploadUnsettled,
-      });
+      return dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, plan, hooks, refreshBeforeRetry, { callerToldPlain: true });
     }
     // 不另备 auth.dump(自己的快照也建不起来、目标放不了、auth 进了主 dump……):主 dump 按普通方式导,
     // Auth 先按这次的结论记;重试前重读元数据时照常重算(refreshMetadata)
@@ -1284,7 +1299,7 @@ export async function runBackup(
   let useOwnSnapshot = Boolean(hooks && !pinned && separateAuth);
   let authPlan: AuthPlan = hooks && !pinned
     ? authInMainDump(authMode, db) ?? { kind: "settled", section: authNotDone(authMode, "snapshot_unavailable") }
-    : await planAuth(writer, authMode, db, config.databaseUrl, callerSnapshotId);
+    : await planTrackedAuth(callerSnapshotId);
   // 元数据在调用方的快照里读成了,Auth 却导入不了它(或连接一直排不上):同上,改用引擎自己的快照。
   // 先告诉调用方 plain、快照可以放了;元数据和授权按普通方式重读(之后的 dump 不在调用方的快照里)
   // refreshMetadata 会改它(重读元数据后重算 Auth),所以要在下面可能调用 refreshMetadata 之前就有值
@@ -1321,11 +1336,11 @@ export async function runBackup(
       await new Promise((resolve) => setTimeout(resolve, waitMs));
       try {
         await refreshMetadata();
-        if (authUploadUnsettled) {
-          // 上一次的 auth.dump 可能晚到,再写同一个键会和它撞上:只重导数据库,Auth 如实记没备上
+        if (authUploads.some((upload) => !upload.settled)) {
+          // 之前的 auth.dump 可能晚到,或者它的清理还没做完:只重导数据库,Auth 如实记没备上
           auth = {
             status: "failed",
-            reason: "the database connection dropped before the Auth archive's upload was confirmed, so it wasn't written again",
+            reason: "the database connection dropped during the dump, and the Auth archive's first upload hadn't settled when the dump was redone",
           };
           return await plainDumpAfterAuthReleased(config, writer, pgDumpBin, db.relationBytes, hooks, refreshBeforeRetry, { releasableSent: true });
         }
@@ -1348,7 +1363,6 @@ export async function runBackup(
       if (result.auth) auth = result.auth;
     } else if (authPlan.kind === "dump") {
       const result = await dumpWithAuth(config, writer, pgDumpBin, db.relationBytes, authMode, authPlan, hooks, refreshForPlain, {
-        onAuthUploadUnsettled,
         // 用调用方的快照时,主 dump 起不来就改用引擎自己的快照(先按普通方式重读元数据和授权)
         ...(pinned
           ? {

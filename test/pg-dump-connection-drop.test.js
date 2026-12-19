@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,9 +69,10 @@ test("connectionDropped recognizes a connection cut mid-dump, not other failures
 
 /**
  * 主 dump 的前 drops 次只写出一小段就报断线退出,之后交给真的 pg_dump;auth.dump 不受影响。
- * slowDrop:断线前先等一会儿,让并行的 Auth 导出做完
+ * slowDrop:断线前先等一会儿,让并行的 Auth 导出做完。
+ * failSnapshot:导入共享快照的主 dump 等一会儿后一个字节没写就失败(不算在 drops 里)
  */
-function droppingPgDump(t, { drops, message = "SSL connection has been closed unexpectedly", slowDrop = false }) {
+function droppingPgDump(t, { drops, message = "SSL connection has been closed unexpectedly", slowDrop = false, failSnapshot = false }) {
   const dir = mkdtempSync(join(tmpdir(), "bd-drop-"));
   const calls = join(dir, "calls");
   writeFileSync(calls, "");
@@ -78,6 +80,10 @@ function droppingPgDump(t, { drops, message = "SSL connection has been closed un
   writeFileSync(
     wrapper,
     `#!/bin/sh
+case "$*" in
+  *--snapshot=*--schema=*)
+    if [ -n "${failSnapshot ? 1 : ""}" ]; then sleep 2; echo 'pg_dump: error: invalid snapshot identifier' >&2; exit 1; fi ;;
+esac
 case "$*" in
   *--schema=*)
     echo main >> "${calls}"
@@ -106,19 +112,48 @@ exec "${realPgDump}" "$@"
   return { mainDumps: () => readFileSync(calls, "utf8").split("\n").filter(Boolean).length };
 }
 
-/** 只写的内存存储。uploads 记每次主 dump 上传的结局;holdAuth:auth.dump 收完了正文,但一直不确认写完 */
-function memoryStore({ holdAuth = false } = {}) {
+/**
+ * 只写的内存存储。uploads 记每次主 dump 上传的结局。第一次的 auth.dump 上传可以注入:
+ *  - lateAuthWrite:正文收完了但不确认,直到 land() 才落进来(晚到的写入)
+ *  - slowAuthCleanup:正文一直收不完(只读第一块),中止后的清理直到 land() 才删文件(像 Google Drive)
+ */
+function memoryStore({ lateAuthWrite = false, slowAuthCleanup = false } = {}) {
   const files = new Map();
+  let authUploads = 0;
+  let land;
+  const landed = new Promise((resolve) => (land = resolve));
+  const uploadAuthDump = (body) => {
+    const first = ++authUploads === 1;
+    if (first && slowAuthCleanup) {
+      return {
+        done: new Promise((_, reject) => body.once("error", reject)),
+        abort: async () => {
+          await landed;
+          files.delete("auth.dump");
+        },
+      };
+    }
+    const done = (async () => {
+      const chunks = [];
+      for await (const chunk of body) chunks.push(chunk);
+      if (first && lateAuthWrite) await landed;
+      files.set("auth.dump", Buffer.concat(chunks));
+    })();
+    return { done, abort: async () => {} };
+  };
   const uploads = [];
   const collect = async (name, body) => {
     const chunks = [];
     for await (const chunk of body) chunks.push(chunk);
-    if (holdAuth && name === "auth.dump") await new Promise(() => {});
     files.set(name, Buffer.concat(chunks));
   };
   return {
     files,
     uploads,
+    land: async () => {
+      land();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    },
     store: {
       createSnapshot: async () => ({
         dumpKey: "example/demo/snap/dump.pgcustom",
@@ -137,7 +172,7 @@ function memoryStore({ holdAuth = false } = {}) {
           );
           return { done, abort: async () => {} };
         },
-        uploadAuthDump: (body) => ({ done: collect("auth.dump", body), abort: async () => {} }),
+        uploadAuthDump,
         writeRecoveryDoc: async () => {},
         writeManifest: async () => {},
       }),
@@ -191,17 +226,25 @@ test("a connection dropped mid-dump: the whole dump starts over", { skip: canRun
     assert.equal(bin.mainDumps(), 2);
     wholeDump(manifest, mem);
     assert.equal(manifest.auth.status, "included", JSON.stringify(manifest.auth));
-    assert.equal(mem.files.get("auth.dump").length, manifest.auth.dump.bytes);
+    assert.equal(createHash("sha256").update(mem.files.get("auth.dump")).digest("hex"), manifest.auth.dump.sha256);
   });
 
-  await t.test("with Auth still being confirmed by the destination: the database is redone, Auth is reported as failed", async (t) => {
-    droppingPgDump(t, { drops: 1, slowDrop: true });
-    const mem = memoryStore({ holdAuth: true });
-    const manifest = await runBackup({ ...config, auth: "default" }, { store: mem.store });
-    wholeDump(manifest, mem);
-    assert.equal(manifest.auth.status, "failed");
-    assert.match(manifest.auth.reason, /upload was confirmed/);
-  });
+  // 旧的 auth.dump 上传没了结时再写同一个键,会被它晚到的写入盖掉、或被它晚到的清理删掉:manifest 记的就对不上了
+  for (const [name, storeOptions, dumpOptions] of [
+    ["its upload still being confirmed", { lateAuthWrite: true }, { slowDrop: true }],
+    ["its cancelled upload still cleaning up", { slowAuthCleanup: true }, { slowDrop: true }],
+    ["its upload unconfirmed since an earlier fallback", { lateAuthWrite: true }, { failSnapshot: true }],
+  ]) {
+    await t.test(`with Auth, ${name}: the database is redone, Auth is reported as failed`, async (t) => {
+      droppingPgDump(t, { drops: 1, ...dumpOptions });
+      const mem = memoryStore(storeOptions);
+      const manifest = await runBackup({ ...config, auth: "default" }, { store: mem.store });
+      await mem.land();
+      wholeDump(manifest, mem);
+      assert.equal(manifest.auth.status, "failed", JSON.stringify(manifest.auth));
+      assert.match(manifest.auth.reason, /hadn't settled/);
+    });
+  }
 
   for (const auth of ["off", "default"]) {
     await t.test(`under the caller's snapshot (auth ${auth}): the caller hears plain before the second dump`, async (t) => {
