@@ -6,6 +6,8 @@ Try this before a migration handover. It uses made-up bookings and three tempora
 
 On macOS or Linux, use Bash with PostgreSQL 17's `initdb`, `pg_ctl`, `psql`, `createdb`, `pg_dump` and `pg_restore` on your `PATH`. Run the whole block in a fresh terminal as a regular user. `initdb` refuses to run as root.
 
+Check `initdb --version` first. If your shell can't find it, look in `/usr/lib/postgresql/17/bin` on Debian or Ubuntu, or `$(brew --prefix postgresql@17)/bin` with Homebrew. Put that directory first on your `PATH`.
+
 The script creates a private temporary cluster with TCP disabled and stops it on exit. After the server stops, you can remove the temporary directory printed at the start.
 
 ## Two snapshots of the same app
@@ -42,7 +44,7 @@ LAB
 
 ## What we got
 
-Local run on PostgreSQL 17.12, 22 December 2026. Columns show the database, total bookings and the number of matches for B-102.
+These are the three query results from our local PostgreSQL 17.12 run on 22 December 2026. We've omitted the startup and shutdown messages. Columns show the database, total bookings and the number of matches for B-102.
 
 ```text
 source_demo|102|1
