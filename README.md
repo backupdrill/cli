@@ -10,6 +10,8 @@ Backups stream through the CLI on your machine (or your CI) straight to your buc
 
 🎥 Prefer watching? [Where do your backups actually go — explained in about a minute](https://backupdrill.com/guides/test-supabase-backup-restore#explainer-video).
 
+To see why a clean restore can still be missing recent data, try the [two-snapshot exercise](https://github.com/backupdrill/cli/tree/main/examples/restore-cutoff). It uses local PostgreSQL 17 without BackupDrill. For a full CLI run with generated data, see the [reproducible drill](https://github.com/backupdrill/cli/tree/main/examples/reproducible-drill).
+
 ## Why
 
 - Supabase's own database restore only brings back `storage.objects` **metadata**, not your actual Storage files.
