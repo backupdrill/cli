@@ -1,6 +1,6 @@
 # Which backup contains booking B-102?
 
-Try this before a migration handover. It uses made-up bookings and three temporary databases, one source and two restore targets.
+A restore can finish without errors and still miss the latest bookings. Try this before a migration handover to see how. It uses made-up bookings and three temporary databases, one source and two restore targets.
 
 ## Before you run it
 
@@ -44,7 +44,7 @@ LAB
 
 ## What we got
 
-These are the three query results from our local PostgreSQL 17.12 run on 22 December 2026. We've omitted the startup and shutdown messages. Columns show the database, total bookings and the number of matches for B-102.
+We ran this on PostgreSQL 17.12 on 22 December 2026. Here are the three query results without the rest of the terminal output. Columns show the database, total bookings and the number of matches for B-102.
 
 ```text
 source_demo|102|1
@@ -52,11 +52,11 @@ restore_a|100|0
 restore_b|102|1
 ```
 
-Both restores completed successfully. A contains every booking that existed at its snapshot time. If the handover needs all 102 bookings, only B will do.
+Only B contains B-102. A restored without errors too, but we exported it before that booking arrived. If the handover needs all 102 bookings, only B will do.
 
 ## Before a real handover
 
-Before the handover, agree on the last write the backup must include and pick a record from that point, like B-102 here. Restore the backup into an isolated database and look for that record. If the handover includes files, check those separately. Finding one booking doesn't prove every row, file or app workflow came back.
+Agree on the last write the backup must include and pick a record from that point, like B-102 here. Restore the backup into an isolated database and look for that record. If the handover includes files, check those separately. Finding one booking doesn't prove every row, file or app workflow came back.
 
 This exercise covers plain PostgreSQL only. It doesn't run BackupDrill or test a hosted Supabase project.
 
