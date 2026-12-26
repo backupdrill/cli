@@ -5,7 +5,7 @@ export type { AuthAndGrantsOptions, AuthAndGrantsResult } from "./backup.js";
 // verify-full:只导出**原子** API。刻意不导出裸 SUPABASE_SSL —— 它一旦和 connectionString
 // 搭配使用,URL 里的 sslmode=disable 又会把它覆盖掉,等于把这次修掉的绕过再放回去。
 export { SUPABASE_ROOT_CA, pgConnectOptions, PG_CLIENT_OPTIONS, normalizeConnectionTarget } from "./supabase-ca.js";
-export { runDrill, drillDump } from "./drill.js";
+export { runDrill, drillDump, SMALL_DRILL_SANDBOX_VERSION } from "./drill.js";
 export { runRestore, restoreStatus, finishRestore } from "./restore.js";
 export { fileRestoreRecords, restoreRecordKey } from "./restore-record.js";
 export type { RestoreRecord, RestoreRecordStore, RestorePhase } from "./restore-record.js";

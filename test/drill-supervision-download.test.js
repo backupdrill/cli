@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, access } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { s3SnapshotStore } from "../dist/snapshot-store.js";
 import { runDrill } from "../dist/drill.js";
 
 test("runDrill emits download size and storage phase, leaving supervised scratch for its owner", async () => {
@@ -26,6 +27,17 @@ test("runDrill emits download size and storage phase, leaving supervised scratch
   const config={projectName:"test",storage:{endpoint:`http://127.0.0.1:${server.address().port}`,region:"us-east-1",
     bucket:"backups",prefix:"prefix",accessKeyId:"test",secretAccessKey:"test",forcePathStyle:true}};
   try {
+    const charges = [];
+    const reader = await s3SnapshotStore(config, async (part, size) => { charges.push([part, size]); }).openSnapshot("test");
+    await reader.readManifest();
+    await reader.downloadDump(manifest, join(workdir, "main"));
+    await reader.downloadAuthDump({auth:{status:"included",dump:{key:"auth"}}}, join(workdir, "auth"));
+    for (const [part, expected] of [["manifest", Buffer.byteLength(JSON.stringify(manifest))], ["dump", data.length], ["auth", data.length]]) {
+      assert.equal(charges.filter(([k])=>k===part).reduce((sum,[,n])=>sum+n,0), expected);
+    }
+    const limited = await s3SnapshotStore(config, async () => { throw new Error("over budget"); }).openSnapshot("test");
+    await assert.rejects(limited.downloadDump(manifest, join(workdir, "over")), /over budget/);
+    assert.equal((await readFile(join(workdir, "over"))).length, 0);
     const events=[];
     await assert.rejects(runDrill(config,{snapshot:"test",supervision:{workdir,resourceName:`bd-drill-${randomUUID()}`,
       observe:async event=>{events.push(event);if(event.phase==="sandbox")throw new Error("stop before Docker");}}}),/stop before Docker/);

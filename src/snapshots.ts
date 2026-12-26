@@ -78,10 +78,17 @@ export async function resolveSnapshot(
 export async function getObjectText(
   s3: S3Client,
   bucket: string,
-  key: string
+  key: string,
+  charge?: (size: number) => Promise<void>
 ): Promise<string> {
   const res = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-  return res.Body!.transformToString();
+  if (!charge) return res.Body!.transformToString();
+  const chunks: Buffer[] = [];
+  for await (const chunk of res.Body as Readable) {
+    await charge(chunk.length);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /** 下载对象到本地文件,顺带算 sha256(验证读回的归档没被损坏)。 */
@@ -160,6 +167,8 @@ export async function downloadToFile(
   key: string,
   dest: string,
   opts: {
+    /** Optional backpressure shared by all requests of a supervised drill. */
+    charge?: (size: number) => Promise<void>;
     maxAttempts?: number;
     openFile?: (path: string) => Promise<WritableHandle>;
     /** 可选:调用方叫停时中止请求和写盘、不再重试(Auth 附加校验用;不传时行为与之前一致) */
@@ -212,7 +221,8 @@ export async function downloadToFile(
 
         const sink = new Writable({
           write(chunk: Buffer, _enc, cb) {
-            inFlight = writeFully(handle, chunk, written).then(
+            const write = () => writeFully(handle, chunk, written);
+            inFlight = (opts.charge ? opts.charge(chunk.length).then(write) : write()).then(
               (n) => {
                 hash.update(chunk.subarray(0, n));
                 written += n;

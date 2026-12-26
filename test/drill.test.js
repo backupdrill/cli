@@ -154,7 +154,7 @@ test(
 
     const workdir = mkdtempSync(join(tmpdir(), "bd-supervised-test-"));
     try {
-      for (const mode of ["pass", "abort-restore", "throw-cleanup", "hang-cleanup"]) {
+      for (const mode of ["pass", "small", "abort-restore", "throw-cleanup", "hang-cleanup"]) {
         const resourceName = `bd-drill-${randomUUID()}`;
         const phases = [];
         const observe = event => {
@@ -165,6 +165,15 @@ test(
             if (event.phase === "restore") {
               const mounts = JSON.parse((await x("docker", ["inspect", "--format", "{{json .Mounts}}", resourceName])).stdout);
               const volumes = mounts.filter(m => m.Type === "volume");
+              if (mode === "small") {
+                assert.equal(volumes.length, 0);
+                const cfg = JSON.parse((await x("docker", ["inspect", "--format", "{{json .HostConfig}}", resourceName])).stdout);
+                assert.equal(cfg.NanoCpus, 350000000);
+                assert.equal(cfg.Memory, 768 * 1024 ** 2);
+                assert.equal(cfg.MemorySwap, cfg.Memory);
+                assert.match(cfg.Tmpfs["/var/lib/postgresql/data"], /size=384m/);
+                return;
+              }
               assert.equal(volumes.length, 1, "no hidden anonymous volume");
               assert.equal(volumes[0].Name, resourceName);
               if (mode === "abort-restore") throw new Error("intentional observer abort");
@@ -172,7 +181,7 @@ test(
           })();
         };
         const run = drillDump(dumpPath, manifest, "supervised", [], {
-          supervision: {workdir, resourceName, observe},
+          supervision: {workdir, resourceName, observe, smallSandbox: mode === "small"},
         });
         if (mode === "abort-restore") await assert.rejects(run, /intentional observer abort/);
         else assert.equal((await run).pass, true);
