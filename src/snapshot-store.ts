@@ -115,6 +115,7 @@ function storageBaseOf(manifest: Manifest): string {
 }
 
 /** S3 兼容桶(S3 / R2 / B2 / Wasabi)。行为与抽出这层之前逐字一致。 */
+/** charge covers manifest and both database archives, not Storage verification. */
 export function s3SnapshotStore(
   config: BackupConfig,
   charge?: (part: "manifest" | "dump" | "auth", bytes: number) => Promise<void>

@@ -38,6 +38,20 @@ test("runDrill emits download size and storage phase, leaving supervised scratch
     const limited = await s3SnapshotStore(config, async () => { throw new Error("over budget"); }).openSnapshot("test");
     await assert.rejects(limited.downloadDump(manifest, join(workdir, "over")), /over budget/);
     assert.equal((await readFile(join(workdir, "over"))).length, 0);
+    await assert.rejects(limited.readManifest(), /over budget/);
+    requests.length = 0;
+    const aborting = await s3SnapshotStore(config, () => { throw new Error("The operation was aborted"); }).openSnapshot("test");
+    await assert.rejects(aborting.downloadDump(manifest, join(workdir,"abort")), /aborted/);
+    assert.equal(requests.length, 1);
+    const controller = new AbortController();
+    const cancelling = await s3SnapshotStore(config, async () => controller.abort()).openSnapshot("test");
+    await assert.rejects(cancelling.downloadAuthDump({auth:{status:"included",dump:{key:"auth"}}},
+      join(workdir,"cancel"), {signal: controller.signal}));
+    assert.equal((await readFile(join(workdir,"cancel"))).length, 0);
+    requests.length = 0;
+    await assert.rejects(runDrill(config,{snapshot:"test",supervision:{smallSandbox:true,workdir,
+      resourceName:`bd-drill-${randomUUID()}`,observe:async()=>{}}}),/regular sandbox/);
+    assert.equal(requests.length,1);
     const events=[];
     await assert.rejects(runDrill(config,{snapshot:"test",supervision:{workdir,resourceName:`bd-drill-${randomUUID()}`,
       observe:async event=>{events.push(event);if(event.phase==="sandbox")throw new Error("stop before Docker");}}}),/stop before Docker/);

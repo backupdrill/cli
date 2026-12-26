@@ -167,7 +167,7 @@ export async function downloadToFile(
   key: string,
   dest: string,
   opts: {
-    /** Optional backpressure shared by all requests of a supervised drill. */
+    /** Optional backpressure on this archive, including resumed responses. */
     charge?: (size: number) => Promise<void>;
     maxAttempts?: number;
     openFile?: (path: string) => Promise<WritableHandle>;
@@ -221,8 +221,17 @@ export async function downloadToFile(
 
         const sink = new Writable({
           write(chunk: Buffer, _enc, cb) {
-            const write = () => writeFully(handle, chunk, written);
-            inFlight = (opts.charge ? opts.charge(chunk.length).then(write) : write()).then(
+            const write = async () => {
+              if (opts.charge) {
+                try { await opts.charge(chunk.length); }
+                catch (error) {
+                  throw new NonRetryableDownloadError(error instanceof Error ? error.message : "read budget rejected");
+                }
+                if (opts.signal?.aborted) throw new NonRetryableDownloadError("download stopped by the caller");
+              }
+              return writeFully(handle, chunk, written);
+            };
+            inFlight = write().then(
               (n) => {
                 hash.update(chunk.subarray(0, n));
                 written += n;

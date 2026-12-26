@@ -382,6 +382,7 @@ async function startEphemeralPostgres(sandbox: SandboxImage, major: number, reso
       settings: [
         "fsync=off", "synchronous_commit=off", "full_page_writes=off",
         "wal_level=minimal", "max_wal_senders=0", "max_connections=20",
+        "max_wal_size=64MB", "min_wal_size=32MB",
         "shared_buffers=64MB", "maintenance_work_mem=64MB", "work_mem=4MB",
         "max_parallel_workers_per_gather=0", "max_parallel_maintenance_workers=0",
       ],
@@ -430,7 +431,7 @@ async function startEphemeralPostgres(sandbox: SandboxImage, major: number, reso
   // 删容器只有一份:正常收尾(drillDump 的 finally)和中断收尾(interrupt.ts)等的是同一个 promise。
   // 两边各发一次 docker rm 会撞上 "removal already in progress",后到的那个报删除失败,
   // 进程又在真正删完之前就退出了(信号测试抓到的竞争)。
-  let volumeName: string | null = resourceName ?? null;
+  let volumeName: string | null = small ? null : resourceName ?? null;
   let runSettled = false;
   started.then(
     () => (runSettled = true),
@@ -1446,6 +1447,11 @@ export async function runDrill(
   log.step(`Drilling snapshot ${snapshot}`);
 
   const manifest = parseManifest(await reader.readManifest());
+  // Storage verification uses a separate S3 client. Never let it bypass the
+  // small lane's per-snapshot download budget.
+  if (opts.supervision?.smallSandbox && manifest.storage?.files.length) {
+    throw new Error("Storage verification requires a regular sandbox");
+  }
 
   const workdir = opts.supervision?.workdir ?? await mkdtemp(join(tmpdir(), "backupdrill-"));
   const dumpPath = join(workdir, "dump.pgcustom");
