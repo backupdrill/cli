@@ -58,7 +58,11 @@ export function sampleStorageFiles<T>(files: T[], n: number): T[] {
 
 /** @internal 托管 worker 专用钩子;事件不携带客户数据或凭据,不属于稳定 CLI 契约。 */
 export type DrillPhase = "download" | "storage" | "sandbox" | "restore" | "verify" | "auth" | "cleanup";
+/** Worker checks this before opting in. Older engines ignore new supervision fields. */
+export const SMALL_DRILL_SANDBOX_VERSION = 1;
 export interface DrillSupervision {
+  /** Supervised workers only. Requires a cached image and bounds the temporary data directory. */
+  smallSandbox?: boolean;
   /** 仅 runDrill 使用:supervisor 独占的空临时目录,由 supervisor 清理。 */
   workdir: string;
   /** 每次尝试唯一;即使 docker run 被中断,supervisor 也能按名字清理。 */
@@ -360,19 +364,36 @@ async function ensureImage({ name: image, build }: SandboxImage): Promise<void> 
   log.warn(`Could not refresh ${image}; using the local copy (${reason})`);
 }
 
-async function startEphemeralPostgres(sandbox: SandboxImage, major: number, resourceName?: string): Promise<Ephemeral> {
+async function startEphemeralPostgres(sandbox: SandboxImage, major: number, resourceName?: string, small = false): Promise<Ephemeral> {
   const image = sandbox.name;
   const dataVolumeTarget = sandboxDataVolumeTarget(major);
-  if (resourceName) {
+  if (resourceName && !small) {
     const existing = await execFileAsync("docker", ["volume", "ls", "--format", "{{.Name}}", "--filter", `name=^${resourceName}$`], { timeout: 10_000 });
     if (existing.stdout.trim().split("\n").includes(resourceName)) {
       throw new Error("Supervised drill volume already exists; refusing to restore into a reused sandbox");
     }
   }
   log.step(`Starting ephemeral ${image}…`);
-  const resources = await dockerResources();
-  const tuning = sandboxTuning(resources.memoryBytes, resources.cpus);
-  await ensureImage(sandbox);
+  // Don't pull/build on a second lane while another job owns most of the bandwidth.
+  // --pull=never below fails closed on a cache miss. The regular lane refreshes images.
+  let tuning: SandboxTuning;
+  if (small) {
+    tuning = {
+      settings: [
+        "fsync=off", "synchronous_commit=off", "full_page_writes=off",
+        "wal_level=minimal", "max_wal_senders=0", "max_connections=20",
+        "max_wal_size=64MB", "min_wal_size=32MB",
+        "shared_buffers=64MB", "maintenance_work_mem=64MB", "work_mem=4MB",
+        "max_parallel_workers_per_gather=0", "max_parallel_maintenance_workers=0",
+      ],
+      shmSize: "128m",
+      restoreJobs: 1,
+    };
+  } else {
+    const resources = await dockerResources();
+    tuning = sandboxTuning(resources.memoryBytes, resources.cpus);
+    await ensureImage(sandbox);
+  }
   // 名字先定好:Ctrl+C 可能落在 docker run 还没返回 ID 的时候,按名字才删得掉
   const name = resourceName ?? `backupdrill-drill-${randomBytes(6).toString("hex")}`;
   // 沙箱里是恢复出来的生产数据。端口只绑 127.0.0.1,但同机的其他系统账号照样连得上,
@@ -388,7 +409,10 @@ async function startEphemeralPostgres(sandbox: SandboxImage, major: number, reso
       "--rm",
       "--name",
       name,
-      ...(resourceName ? ["--mount", `type=volume,source=${resourceName},target=${dataVolumeTarget}`] : []),
+      ...(small ? [
+        "--cpus=0.35", "--memory=768m", "--memory-swap=768m", "--pids-limit=128",
+        "--tmpfs", `${dataVolumeTarget}:rw,nosuid,nodev,size=384m`,
+      ] : resourceName ? ["--mount", `type=volume,source=${resourceName},target=${dataVolumeTarget}`] : []),
       "-e",
       "POSTGRES_PASSWORD",
       "-e",
@@ -407,7 +431,7 @@ async function startEphemeralPostgres(sandbox: SandboxImage, major: number, reso
   // 删容器只有一份:正常收尾(drillDump 的 finally)和中断收尾(interrupt.ts)等的是同一个 promise。
   // 两边各发一次 docker rm 会撞上 "removal already in progress",后到的那个报删除失败,
   // 进程又在真正删完之前就退出了(信号测试抓到的竞争)。
-  let volumeName: string | null = resourceName ?? null;
+  let volumeName: string | null = small ? null : resourceName ?? null;
   let runSettled = false;
   started.then(
     () => (runSettled = true),
@@ -459,7 +483,7 @@ async function startEphemeralPostgres(sandbox: SandboxImage, major: number, reso
   const containerId = stdout.trim();
   // postgres 镜像把数据目录声明成 VOLUME → 每次 run 都建一个匿名卷。生产实测 `--rm` **没有**把它
   // 带走(一次演练遗留 37.6 GB,三次失败把 59 GB 根盘灌满),所以记下卷名,销毁容器后显式删。
-  volumeName = resourceName ?? await execFileAsync("docker", [
+  volumeName = small ? null : resourceName ?? await execFileAsync("docker", [
     "inspect",
     "-f",
     '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{end}}{{end}}',
@@ -1180,7 +1204,7 @@ export async function drillDump(
   const toolMajor = await localPgRestoreMajor();
   const sandboxMajor = sandboxMajorFor(sourceMajor, toolMajor);
   const image = sandboxImage(manifest, sandboxMajor);
-  const pg = await startEphemeralPostgres(image, sandboxMajor, opts.supervision?.resourceName);
+  const pg = await startEphemeralPostgres(image, sandboxMajor, opts.supervision?.resourceName, opts.supervision?.smallSandbox);
   let pass = false; // 异常路径视为失败,供 finally 决定 --keep 是否保留沙箱
   try {
     if (sandboxMajor !== sourceMajor) {
@@ -1423,6 +1447,11 @@ export async function runDrill(
   log.step(`Drilling snapshot ${snapshot}`);
 
   const manifest = parseManifest(await reader.readManifest());
+  // Storage verification uses a separate S3 client. Never let it bypass the
+  // small lane's per-snapshot download budget.
+  if (opts.supervision?.smallSandbox && manifest.storage?.files.length) {
+    throw new Error("Storage verification requires a regular sandbox");
+  }
 
   const workdir = opts.supervision?.workdir ?? await mkdtemp(join(tmpdir(), "backupdrill-"));
   const dumpPath = join(workdir, "dump.pgcustom");

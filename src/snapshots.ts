@@ -78,10 +78,17 @@ export async function resolveSnapshot(
 export async function getObjectText(
   s3: S3Client,
   bucket: string,
-  key: string
+  key: string,
+  charge?: (size: number) => Promise<void>
 ): Promise<string> {
   const res = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-  return res.Body!.transformToString();
+  if (!charge) return res.Body!.transformToString();
+  const chunks: Buffer[] = [];
+  for await (const chunk of res.Body as Readable) {
+    await charge(chunk.length);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /** 下载对象到本地文件,顺带算 sha256(验证读回的归档没被损坏)。 */
@@ -160,6 +167,8 @@ export async function downloadToFile(
   key: string,
   dest: string,
   opts: {
+    /** Optional backpressure on this archive, including resumed responses. */
+    charge?: (size: number) => Promise<void>;
     maxAttempts?: number;
     openFile?: (path: string) => Promise<WritableHandle>;
     /** 可选:调用方叫停时中止请求和写盘、不再重试(Auth 附加校验用;不传时行为与之前一致) */
@@ -178,6 +187,7 @@ export async function downloadToFile(
   // 上一块的写还在途时 pipeline 就可能 reject(源先断)。重试前必须等它落定,否则 Range 用的
   // 是过期的 written,写完成后 written 又往前走,续传起点与磁盘错位(交叉审查 2026-09-12)。
   let inFlight: Promise<void> = Promise.resolve();
+  const budget: { failure?: unknown } = {};
   try {
     for (let attempt = 1; ; attempt++) {
       await inFlight.catch(() => {});
@@ -212,7 +222,18 @@ export async function downloadToFile(
 
         const sink = new Writable({
           write(chunk: Buffer, _enc, cb) {
-            inFlight = writeFully(handle, chunk, written).then(
+            const write = async () => {
+              if (opts.charge) {
+                try { await opts.charge(chunk.length); }
+                catch (error) {
+                  budget.failure = error;
+                  throw new NonRetryableDownloadError("read budget rejected");
+                }
+                if (opts.signal?.aborted) throw new NonRetryableDownloadError("download stopped by the caller");
+              }
+              return writeFully(handle, chunk, written);
+            };
+            inFlight = write().then(
               (n) => {
                 hash.update(chunk.subarray(0, n));
                 written += n;
@@ -239,6 +260,10 @@ export async function downloadToFile(
         }
         return { bytes: written, sha256: hash.digest("hex") };
       } catch (error) {
+        // A socket reset can reject pipeline before the pending charge settles.
+        // Its original rejection still wins over any retryable transport error.
+        await inFlight.catch(() => {});
+        if ("failure" in budget) throw budget.failure;
         if (
           error instanceof NonRetryableDownloadError ||
           opts.signal?.aborted ||

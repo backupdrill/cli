@@ -115,7 +115,11 @@ function storageBaseOf(manifest: Manifest): string {
 }
 
 /** S3 兼容桶(S3 / R2 / B2 / Wasabi)。行为与抽出这层之前逐字一致。 */
-export function s3SnapshotStore(config: BackupConfig): SnapshotStore {
+/** charge covers manifest and both database archives, not Storage verification. */
+export function s3SnapshotStore(
+  config: BackupConfig,
+  charge?: (part: "manifest" | "dump" | "auth", bytes: number) => Promise<void>
+): SnapshotStore {
   const storage = requireBucket(config);
   let client: S3Client | null = null;
   // 客户端推迟到第一次真正读写时才建:与抽层之前一致,配置错误先由前面的检查报出来
@@ -198,13 +202,17 @@ export function s3SnapshotStore(config: BackupConfig): SnapshotStore {
       const prefix = await resolveSnapshot(s3(), config, name);
       return {
         name: prefix.replace(/\/$/, "").split("/").pop()!,
-        readManifest: () => getObjectText(s3(), storage.bucket, `${prefix}manifest.json`),
-        downloadDump: (manifest, dest) => downloadToFile(s3(), storage.bucket, manifest.dump.key, dest),
+        readManifest: () => getObjectText(s3(), storage.bucket, `${prefix}manifest.json`,
+          charge && ((size) => charge("manifest", size))),
+        downloadDump: (manifest, dest) => downloadToFile(s3(), storage.bucket, manifest.dump.key, dest,
+          { charge: charge && ((size) => charge("dump", size)) }),
         downloadAuthDump: (manifest, dest, opts) => {
           if (manifest.auth?.status !== "included" || !manifest.auth.dump) {
             throw new Error("this snapshot has no Auth archive");
           }
-          return downloadToFile(s3(), storage.bucket, manifest.auth.dump.key, dest, { signal: opts?.signal });
+          return downloadToFile(s3(), storage.bucket, manifest.auth.dump.key, dest, {
+            signal: opts?.signal, charge: charge && ((size) => charge("auth", size)),
+          });
         },
         storageFiles: (manifest) => ({ s3: s3(), bucket: storage.bucket, base: storageBaseOf(manifest) }),
         chainObjects: () => ({
