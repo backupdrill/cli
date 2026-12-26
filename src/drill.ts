@@ -367,7 +367,7 @@ async function ensureImage({ name: image, build }: SandboxImage): Promise<void> 
 async function startEphemeralPostgres(sandbox: SandboxImage, major: number, resourceName?: string, small = false): Promise<Ephemeral> {
   const image = sandbox.name;
   const dataVolumeTarget = sandboxDataVolumeTarget(major);
-  if (resourceName) {
+  if (resourceName && !small) {
     const existing = await execFileAsync("docker", ["volume", "ls", "--format", "{{.Name}}", "--filter", `name=^${resourceName}$`], { timeout: 10_000 });
     if (existing.stdout.trim().split("\n").includes(resourceName)) {
       throw new Error("Supervised drill volume already exists; refusing to restore into a reused sandbox");

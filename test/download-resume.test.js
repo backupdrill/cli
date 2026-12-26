@@ -6,7 +6,7 @@ import { readFileSync, statSync, mkdtempSync, writeFileSync, existsSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { S3Client } from "@aws-sdk/client-s3";
-import { downloadToFile, writeFully } from "../dist/snapshots.js";
+import { getObjectText, downloadToFile, writeFully } from "../dist/snapshots.js";
 
 // 2026-09-12:12 GB dump 单条 HTTPS 流第 10 分钟被对端关掉,整次演练报废、无续传。
 // 这里用本地假桶 + 真 SDK 复现"半路掐断"并验证按 Range 续传后字节与哈希都对。
@@ -74,7 +74,12 @@ test("半路掐断 → 从已落盘字节续传(206),最终字节与 sha256 与�
   const b = await fakeBucket("cut-first");
   try {
     const dest = join(dir, "cut.bin");
-    const r = await downloadToFile(b.s3, "bucket", "dump", dest, { maxAttempts: 4 });
+    let chunks = 0, charged = 0;
+    const r = await downloadToFile(b.s3, "bucket", "dump", dest, {
+      maxAttempts: 4, charge: async bytes => { chunks++; charged += bytes; },
+    });
+    assert(chunks > 2);
+    assert.equal(charged, DATA.length);
     assert.equal(r.bytes, DATA.length);
     assert.equal(r.sha256, SHA, "hash must cover exactly the bytes on disk");
     assert.equal(statSync(dest).size, DATA.length);
@@ -299,4 +304,26 @@ test("重试耗尽:句柄在在途写落定之后才关闭,慢写不会撞上已
   } finally {
     await new Promise((r) => server.close(r));
   }
+});
+
+test("budget rejection wins over a concurrent socket reset, preserving the original error", async () => {
+  const b = await fakeBucket("cut-first");
+  const failure = Object.assign(new Error("aborted"), {code:"LIMIT"});
+  try {
+    await assert.rejects(downloadToFile(b.s3, "bucket", "dump", join(dir,"budget.bin"), {
+      charge: async () => { await new Promise(r=>setTimeout(r,75)); throw failure; }
+    }), e => e === failure);
+    assert.equal(b.requests.length,1);
+  } finally { await b.close(); }
+});
+
+test("manifest charging stops a multi-chunk body immediately", async () => {
+  const b = await fakeBucket("ok");
+  try {
+    let chunks = 0;
+    await assert.rejects(getObjectText(b.s3,"bucket","manifest",async()=>{
+      if (++chunks===2) throw new Error("over budget");
+    }),/over budget/);
+    assert.equal(chunks,2);
+  } finally { await b.close(); }
 });

@@ -187,6 +187,7 @@ export async function downloadToFile(
   // 上一块的写还在途时 pipeline 就可能 reject(源先断)。重试前必须等它落定,否则 Range 用的
   // 是过期的 written,写完成后 written 又往前走,续传起点与磁盘错位(交叉审查 2026-09-12)。
   let inFlight: Promise<void> = Promise.resolve();
+  const budget: { failure?: unknown } = {};
   try {
     for (let attempt = 1; ; attempt++) {
       await inFlight.catch(() => {});
@@ -225,7 +226,8 @@ export async function downloadToFile(
               if (opts.charge) {
                 try { await opts.charge(chunk.length); }
                 catch (error) {
-                  throw new NonRetryableDownloadError(error instanceof Error ? error.message : "read budget rejected");
+                  budget.failure = error;
+                  throw new NonRetryableDownloadError("read budget rejected");
                 }
                 if (opts.signal?.aborted) throw new NonRetryableDownloadError("download stopped by the caller");
               }
@@ -258,6 +260,10 @@ export async function downloadToFile(
         }
         return { bytes: written, sha256: hash.digest("hex") };
       } catch (error) {
+        // A socket reset can reject pipeline before the pending charge settles.
+        // Its original rejection still wins over any retryable transport error.
+        await inFlight.catch(() => {});
+        if ("failure" in budget) throw budget.failure;
         if (
           error instanceof NonRetryableDownloadError ||
           opts.signal?.aborted ||
